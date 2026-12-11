@@ -26,3 +26,16 @@ Investigación de la matemática y pipeline visual que transforma el video crudo
   - Confirmar la ecuación exacta de proyección correspondiente a `lens_model = 8.0` en `stitch_with_sym.dll` / `dual_fisheye_video_eis_win.dll` (y comparar con `Kemerd/OpenOSV`).
   - Verificar cómo `PanoDewarpParams` selecciona entre `native_refine`, `lens_guards` o `far_XX` según `extri_lens_mode` / distancia de costura.
 
+### [VERIFICADO] Validación multi-muestra (`OSV-001`..`OSV-008`) y extracción de shaders de costura/esfera
+- **Validación en 8 muestras** ([verify_osv_batch.py](../../../research/scripts/verify_osv_batch.py)):
+  - Las 8 grabaciones (`3840×3840@29.97` y `3000×3000@59.94`, hasta `9.8 GiB` usando `co64`) usan `lens_model = 8.0`, 24 perfiles en `pano_dewarp_params` e IMU a `1000 Hz` (`~34` cuaterniones/frame a `29.97 fps`, `~16–17` a `59.94 fps`).
+- **Shaders clave extraídos en `research/dumps/shaders/`**:
+  - `mtmd_panorama_044_0x116cb0.frag`: fórmula exacta de coordenadas esféricas equirectangulares (`theta = y * PI`, `phi = 2*PI - x * 2*PI`).
+  - `mtmd_panorama_022_0x0fc6d0.vert` + `023_0x0fd5f0.frag` / `025_0x102a60.frag`: renderizado dual-fisheye + tira central `tex2` + compensación de color `YCrCb` + mapa solar `tex4` + corrección de de-distorsión en perspectiva.
+  - `stitch_with_sym_182_0x28f5b0.comp` / `183_0x290980.comp`: warping por flujo óptico (`img_flow_l2r`, `flow_thre`, `blend_r`/`blend_l`) de las tiras de costura.
+- **Referencia externa**. `Kemerd/OpenOSV` documenta el modelo Kannala–Brandt de cinco términos y la interpolación SLERP de cuaterniones IMU.
+
+### [VERIFICADO] Primera panorámica de `OSV-001` y mezcla por bandas de `APP-001`
+
+El [informe de proyección y costura](model-8-and-seam.md) contiene el PoC sobre frames reales, la comparación de cuatro variantes y los offsets de los shaders de deformación y mezcla. La fórmula tangencial exacta y el ajuste de costura píxel a píxel siguen abiertos.
+

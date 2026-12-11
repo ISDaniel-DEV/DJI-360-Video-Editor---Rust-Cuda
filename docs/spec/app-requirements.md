@@ -29,4 +29,4 @@ Reconstruir una aplicación rápida, fiable y controlable para abrir, visualizar
 - **Aceleración GPU seleccionable (`ADR-005`)**:
   - **Modo CUDA**: ejecución completa en GPU NVIDIA (decodificación, stitching, estabilización/reframe y exportación acelerada), inspirado en la arquitectura de [Kemerd/OpenOSV](https://github.com/Kemerd/OpenOSV).
   - **Modo No-CUDA**: alternativa portátil (p. ej. `wgpu` sobre Vulkan/DX12/Metal + fallback CPU/FFmpeg) seleccionable por el usuario.
-- **Framework UI en Rust**: `[PENDIENTE — p. ej. egui/wgpu, iced, Slint o Tauri]`
+- **Framework UI del primer visor**. egui/eframe (`ADR-006`).

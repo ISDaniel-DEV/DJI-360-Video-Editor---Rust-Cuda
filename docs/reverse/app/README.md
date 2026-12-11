@@ -24,3 +24,12 @@ Notas de análisis sobre la aplicación original de DJI que edita archivos `.osv
   - Shell Windows: `ThumbnailProvider.dll`, `QuickLookDaemon.exe`, `QuickLookHelper.dll`.
 - **Impacto**: `oqb101_proto.dll`, `mtmd_mp4atomparser.dll`, `stitch_with_sym.dll` y `dual_fisheye_video_eis_win.dll` son los objetivos prioritarios para entender el parseo exacto de `djmd`, `camd`, calibración y EIS.
 
+### [VERIFICADO] Exports, arquitectura de stitching y shaders GLSL en `APP-001`
+- **Fuente**: [inspect_pe_dll.py](../../../research/scripts/inspect_pe_dll.py) y [extract_glsl_shaders.py](../../../research/scripts/extract_glsl_shaders.py) sobre `stitch_with_sym.dll`, `mtmd_panorama.dll`, `dual_fisheye_video_eis_win.dll` y `pano_selfcali.dll`.
+- **Pipeline real observado en DJI Studio**:
+  1. `dual_fisheye_video_eis_win.dll` (30 exports C++ mangled): calcula las mallas CPU deformadas por lente y calibración/rolling-shutter (`EisGetCpuMeshForPanoAndRollingShutterCalibrationCameraMaster/Slave`, `EisGetCpuMeshForEisFThetaCameraMaster/Slave`) y matrices de estabilización (`EisGetMatrixForEisAndHorizontal`, `DirectionLock`, `ForwardView`, `Protagonist`, `TiltRecovery`).
+  2. `stitch_with_sym.dll` (7,777 exports, **195 shaders GLSL** extraídos en `research/dumps/shaders/stitch_with_sym/`): implementa flujo óptico en la zona de solapamiento (`DisFlowOpt`, `CalcFlowThreshShader`), warping de costura y fusión multibanda (`BandBlendV2Shader`, `CompensateSeamsShader`).
+  3. `mtmd_panorama.dll` (6,007 exports, **59 shaders GLSL** extraídos en `research/dumps/shaders/mtmd_panorama/`): renderiza las dos texturas fisheye (`tex0`, `tex1`), la tira de costura (`tex2`), compensación `YCrCb` en transición (`CompensateFloatBuffer` / `gainmapTexUp` / `gainmapTexDn`), corrección de distorsión en reframe (`mtmd_panorama_022.vert`) y rotación esférica equirectangular (`mtmd_panorama_044.frag`).
+  4. `pano_selfcali.dll` (87 exports): autocalibración dinámica entre lentes (`pano_selfcali_feed_stereo_pair`, `uv2xyz_ftheta_without_distort`, `omni_param.fx`).
+
+

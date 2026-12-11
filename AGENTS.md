@@ -27,6 +27,7 @@ Antes de proponer cambios o investigar desde cero:
 - `app/` — Código fuente de la nueva aplicación editora de video 360°.
 
 ## 4. Reglas de rigor en ingeniería inversa
+- **Usa REA cuando aporte evidencia**. Para investigar binarios y flujos de DJI Studio, consulta [la guía local de REA](external/README.md) y usa sus capacidades de inspección o decompilación aplicables.
 - **Distingue hechos de hipótesis**: etiqueta claramente `[VERIFICADO]` (observado directamente en una muestra, binario o ejecución), `[HIPÓTESIS]` o `[PENDIENTE]`.
 - **Cita evidencia concreta**: incluye offsets hexadecimales, FourCCs de átomos, nombres de pistas/símbolos, o el ID de muestra de `samples/README.md` en cada hallazgo.
 - **No contamines `docs/spec/`**: solo pasa a `docs/spec/` aquello validado con muestras o código; mantén la exploración bruta en `docs/reverse/`.

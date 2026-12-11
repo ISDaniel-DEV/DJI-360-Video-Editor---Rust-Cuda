@@ -177,14 +177,22 @@ def read_track_samples(f: BinaryIO, trak_p: int, trak_e: int, count: int = 2) ->
     minf = find(mdia[0], mdia[1], b"minf")
     stbl = find(minf[0], minf[1], b"stbl")
     stsz_p, _ = find(stbl[0], stbl[1], b"stsz")
-    stco_p, _ = find(stbl[0], stbl[1], b"stco")
+    stco = find(stbl[0], stbl[1], b"stco")
+    co64 = find(stbl[0], stbl[1], b"co64")
 
     f.seek(stsz_p + 4)
     sample_sz, n_samples = struct.unpack(">II", f.read(8))
     sizes = [sample_sz] * n_samples if sample_sz else list(struct.unpack(f">{n_samples}I", f.read(n_samples * 4)))
-    f.seek(stco_p + 4)
-    n_chunks = struct.unpack(">I", f.read(4))[0]
-    offsets = list(struct.unpack(f">{n_chunks}I", f.read(n_chunks * 4)))
+    if stco is not None:
+        f.seek(stco[0] + 4)
+        n_chunks = struct.unpack(">I", f.read(4))[0]
+        offsets = list(struct.unpack(f">{n_chunks}I", f.read(n_chunks * 4)))
+    elif co64 is not None:
+        f.seek(co64[0] + 4)
+        n_chunks = struct.unpack(">I", f.read(4))[0]
+        offsets = list(struct.unpack(f">{n_chunks}Q", f.read(n_chunks * 8)))
+    else:
+        return []
 
     out = []
     for i in range(min(count, len(sizes), len(offsets))):

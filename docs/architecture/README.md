@@ -1,6 +1,8 @@
 # Arquitectura de la Nueva Aplicación (`app/`)
 
-> **Estado**: Lenguaje definido (**Rust**, `ADR-004`) y arquitectura dual de backend (**CUDA + No-CUDA seleccionable**, `ADR-005`). Pendiente elegir framework UI (`egui`, `iced`, `tauri`, `slint`) y validar especificación `.osv`.
+> **Estado**. El primer visor usa Rust y egui/eframe (`ADR-006`). La arquitectura objetivo ofrece CUDA y modo portátil (`ADR-005`). [Estado del visor](../../app/README.md)
+
+El reproductor valida que las dos pistas HEVC compartan cadencia y edición temporal. Un proceso FFmpeg entrega cada pareja en una sola imagen horizontal y Rust la consume desde una cola acotada. Un segundo proceso envía PCM a CPAL. Las muestras enviadas al dispositivo, ajustadas por su latencia, marcan la posición de vídeo mientras hay audio. La búsqueda reinicia ambos procesos y conserva la orientación de la cámara. [ADR-007](../context/DECISIONS.md#adr-007--sincronización-de-reproducción-con-el-dispositivo-de-audio)
 
 ## Principio clave: Backend de cómputo desacoplado (`ComputeBackend`)
 Para soportar tanto **CUDA completo** (estilo `Kemerd/OpenOSV`) como **modo No-CUDA** sin duplicar lógica de negocio:

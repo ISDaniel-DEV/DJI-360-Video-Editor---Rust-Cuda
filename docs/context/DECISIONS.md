@@ -44,3 +44,26 @@ Decisiones técnicas, de alcance y arquitectura (formato ADR ligero). Cualquier 
   2. **Backend No-CUDA**: renderizado portátil (`wgpu` / Vulkan / DX12 / OpenGL compute-fragment shaders + CPU/FFmpeg fallback).
 - **Consecuencias**: Las fórmulas de calibración, proyección fisheye -> equirectangular/reframe y matemáticas IMU deben definirse de forma agnóstica en `docs/spec/` para garantizar paridad visual entre ambos backends.
 
+## ADR-006 — Interfaz egui/eframe para el primer visor
+
+- **Fecha**. 2026-12-11.
+- **Decisión**. Usar egui/eframe para la ventana, los controles de cámara y la presentación de una textura generada por el visor. El primer ejecutable lee la calibración en Rust, decodifica con un proceso local FFmpeg y aplica en CPU la proyección radial del PoC.
+- **Consecuencias**. El visor permite comprobar la geometría sobre un fotograma real en Windows. El estado de la cámara y la proyección viven fuera del código de la ventana. Los backends previstos en ADR-005 podrán conservar esa separación.
+
+## ADR-007 — Sincronización de reproducción con el dispositivo de audio
+
+- **Fecha**. 2026-12-11.
+- **Decisión**. Obtener PCM con FFmpeg y enviarlo al dispositivo predeterminado mediante CPAL. Durante la reproducción con sonido, el visor selecciona el par de fotogramas a partir de las muestras enviadas al dispositivo y su latencia estimada.
+- **Consecuencias**. El audio tiene un margen de avance acotado si la decodificación de vídeo se retrasa. Pausar retiene la posición del PCM y buscar vuelve a abrir ambas decodificaciones desde el nuevo instante. Si no hay audio o la salida falla, el vídeo usa su reloj local.
+
+## ADR-008 — Backends GPU duales (`CUDA` vía `nvcuda.dll` PTX + `wgpu` Vulkan) y exportación 360° espacial
+- **Fecha**: 2026-12-11
+- **Estado**: Aceptada
+- **Contexto**: Cumplir `ADR-005` sin exigir CUDA Toolkit (`nvcc`) en compilación ni romper la portabilidad en equipos sin GPU NVIDIA, manteniendo paridad exacta con el modelo CPU.
+- **Decisión**:
+  - `app/src/backend.rs` abstrae el renderizado en `BackendEngine` con selector en tiempo real (`Auto`, `CUDA`, `wgpu`, `CPU`).
+  - `backend/cuda.rs` carga `nvcuda.dll` (`libloading`) dinámicamente y ejecuta un kernel PTX (`osv_project`) directamente en la GPU NVIDIA con caché de frame en VRAM (`frame_token`).
+  - `backend/wgpu_gpu.rs` ejecuta el mismo pipeline mediante compute shader WGSL (`wgpu` sobre Vulkan en Windows/Linux, Metal en macOS).
+  - `export.rs` reutiliza `BackendEngine`, añade selección de códec (`Auto`, `H.264/HEVC CPU`, `H.264/HEVC NVENC`) y soporta exportación equirectangular 360° inyectando átomos ISOBMFF `st3d` + `sv3d` (`svhd`/`proj`/`equi`) con reajuste de `stco`/`co64`.
+- **Consecuencias**: Compilación 100% autocontenida en Rust; aceleración GPU real tanto en el visor como en exportación.
+

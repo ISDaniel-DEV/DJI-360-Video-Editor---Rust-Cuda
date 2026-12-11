@@ -1,0 +1,17 @@
+[package]
+name = "reversedji"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1.25", features = ["derive"] }
+cpal = "0.15.3"
+eframe = { version = "0.31.1", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+image = { version = "0.25", default-features = false }
+libloading = "0.8"
+pollster = "0.4"
+prost = "0.13"
+rayon = "1"
+rfd = "0.15.3"
+wgpu = { version = "24", default-features = false, features = ["wgc", "wgsl"] }

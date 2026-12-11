@@ -1,0 +1,655 @@
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    ops::RangeInclusive,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+};
+
+use anyhow::{Context, Result, ensure};
+
+use crate::{
+    backend::{ActiveBackendKind, BackendEngine, ComputeBackend},
+    motion::{Rotation, Stabilization},
+    osv::{Clip, Source, find_ffmpeg},
+    projection::{Camera, StitchOptions},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportCodec {
+    #[default]
+    Auto,
+    H264Cpu,
+    H264Nvenc,
+    HevcCpu,
+    HevcNvenc,
+}
+
+impl ExportCodec {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::H264Cpu,
+        Self::H264Nvenc,
+        Self::HevcCpu,
+        Self::HevcNvenc,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automático (NVENC si CUDA)",
+            Self::H264Cpu => "H.264 (CPU libx264)",
+            Self::H264Nvenc => "H.264 NVENC (GPU NVIDIA)",
+            Self::HevcCpu => "HEVC H.265 (CPU libx265)",
+            Self::HevcNvenc => "HEVC NVENC (GPU NVIDIA)",
+        }
+    }
+
+    fn ffmpeg_args(self, active_backend: ActiveBackendKind) -> &'static [&'static str] {
+        let resolved = match self {
+            Self::Auto => {
+                if active_backend == ActiveBackendKind::Cuda && nvenc_h264_supported() {
+                    Self::H264Nvenc
+                } else {
+                    Self::H264Cpu
+                }
+            }
+            other => other,
+        };
+        match resolved {
+            Self::H264Nvenc => &[
+                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19", "-pix_fmt", "yuv420p",
+            ],
+            Self::HevcNvenc => &[
+                "-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p", "-tag:v",
+                "hvc1",
+            ],
+            Self::HevcCpu => &[
+                "-c:v", "libx265", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-tag:v",
+                "hvc1",
+            ],
+            Self::H264Cpu | Self::Auto => &[
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            ],
+        }
+    }
+}
+
+fn nvenc_h264_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut command = Command::new(find_ffmpeg());
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s",
+                "128x128",
+                "-r",
+                "30",
+                "-i",
+                "pipe:0",
+                "-frames:v",
+                "1",
+                "-c:v",
+                "h264_nvenc",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let Ok(mut child) = command.spawn() else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let frame = vec![0_u8; 128 * 128 * 3 / 2];
+            let _ = stdin.write_all(&frame);
+        }
+        child.wait().is_ok_and(|status| status.success())
+    })
+}
+
+pub struct ExportOptions {
+    pub frames: RangeInclusive<u32>,
+    pub size: [usize; 2],
+    pub stabilization: Stabilization,
+    pub stitch: StitchOptions,
+    pub backend: ComputeBackend,
+    pub codec: ExportCodec,
+    pub spatial_360: bool,
+}
+
+pub fn write_mp4(
+    input: &Path,
+    output: &Path,
+    options: ExportOptions,
+    camera_at: impl Fn(u32) -> Camera,
+    mut progress: impl FnMut(u32, u32) -> Result<()>,
+) -> Result<()> {
+    ensure!(!output.exists(), "El archivo de destino ya existe");
+    let source = Source::open(input)?;
+    let first = *options.frames.start();
+    let last = *options.frames.end();
+    ensure!(
+        first <= last && last < source.timing.frames,
+        "Intervalo de exportación vacío o inválido"
+    );
+    let total = last - first + 1;
+    let [width, height] = options.size;
+    let mut engine = BackendEngine::new(options.backend);
+    let codec_args = options.codec.ffmpeg_args(engine.active_kind());
+
+    let staged = StagedFile::create(output)?;
+    let mut command = Command::new(find_ffmpeg());
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        &format!("{width}x{height}"),
+        "-framerate",
+        &source.timing.fps(),
+        "-i",
+        "pipe:0",
+    ]);
+    if source.has_audio {
+        command
+            .args(["-ss", &format!("{:.6}", source.timing.seconds(first)), "-i"])
+            .arg(input);
+    }
+    command.args(["-map", "0:v:0"]);
+    if source.has_audio {
+        command.args(["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]);
+    }
+    command
+        .args(["-t", &format!("{:.6}", source.timing.seconds(total))])
+        .args(codec_args)
+        .args(["-movflags", "+faststart"])
+        .arg(&staged.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut encoder = Encoder(
+        command
+            .spawn()
+            .context("No se pudo iniciar el codificador FFmpeg")?,
+    );
+    let mut stdin = encoder.0.stdin.take().unwrap();
+    let mut stderr = encoder.0.stderr.take().unwrap();
+    let errors = thread::spawn(move || {
+        let mut details = String::new();
+        let _ = stderr.read_to_string(&mut details);
+        details
+    });
+    let decoder = source.decoder(input, first, || {})?;
+    let mut frame_token = 1_u64;
+    for frame in options.frames {
+        let clip = Clip {
+            lenses: source.lenses,
+            frame: decoder.first()?,
+        };
+        let camera = camera_at(frame);
+        let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
+            motion.correction(frame, options.stabilization)
+        });
+        let rgb = engine.render_rgb(
+            &clip,
+            frame_token,
+            camera,
+            rotation,
+            options.stitch,
+            width,
+            height,
+        );
+        frame_token += 1;
+        if let Err(error) = stdin.write_all(&rgb) {
+            drop(stdin);
+            let _ = encoder.0.wait();
+            let details = errors.join().unwrap_or_default();
+            anyhow::bail!(
+                "FFmpeg no pudo codificar el fotograma {frame}. {error}. {}",
+                details.trim()
+            );
+        }
+        progress(frame - first + 1, total)?;
+    }
+    drop(decoder);
+    drop(stdin);
+    let status = encoder.0.wait()?;
+    let details = errors.join().unwrap_or_default();
+    ensure!(
+        status.success(),
+        "FFmpeg no terminó la exportación. {}",
+        details.trim()
+    );
+
+    if options.spatial_360 {
+        let spatial_stage = StagedFile::create(output)?;
+        inject_spatial_360_atoms(&staged.0, &spatial_stage.0)?;
+        move_to_destination(&spatial_stage.0, output)?;
+    } else {
+        move_to_destination(&staged.0, output)?;
+    }
+    Ok(())
+}
+
+fn move_to_destination(src: &Path, output: &Path) -> Result<()> {
+    let mut video = File::open(src)?;
+    let mut dest = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .context("No se pudo crear el archivo MP4 de destino")?;
+    if let Err(error) = io::copy(&mut video, &mut dest).and_then(|_| dest.sync_all()) {
+        drop(dest);
+        let _ = fs::remove_file(output);
+        return Err(error).context("No se pudo guardar el archivo exportado");
+    }
+    Ok(())
+}
+
+fn build_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_spatial_boxes() -> Vec<u8> {
+    // st3d: version(1)=0, flags(3)=0, stereo_mode(1)=0 (monoscopic)
+    let st3d = build_box(b"st3d", &[0, 0, 0, 0, 0]);
+    // svhd: FullBox + "ReverseDJI\0"
+    let mut svhd_payload = vec![0, 0, 0, 0];
+    svhd_payload.extend_from_slice(b"ReverseDJI\0");
+    let svhd = build_box(b"svhd", &svhd_payload);
+    // prhd: FullBox + yaw(4)=0, pitch(4)=0, roll(4)=0
+    let prhd = build_box(b"prhd", &[0; 16]);
+    // equi: FullBox + bounds top/bottom/left/right = 0
+    let equi = build_box(b"equi", &[0; 20]);
+    let mut proj_payload = Vec::with_capacity(prhd.len() + equi.len());
+    proj_payload.extend_from_slice(&prhd);
+    proj_payload.extend_from_slice(&equi);
+    let proj = build_box(b"proj", &proj_payload);
+    let mut sv3d_payload = Vec::with_capacity(svhd.len() + proj.len());
+    sv3d_payload.extend_from_slice(&svhd);
+    sv3d_payload.extend_from_slice(&proj);
+    let sv3d = build_box(b"sv3d", &sv3d_payload);
+
+    let mut combined = Vec::with_capacity(st3d.len() + sv3d.len());
+    combined.extend_from_slice(&st3d);
+    combined.extend_from_slice(&sv3d);
+    combined
+}
+
+/// Injects `st3d` + `sv3d` (`svhd` + `proj` + `equi`) into the video track's sample entry
+/// and adjusts `stco`/`co64` offsets if `moov` precedes `mdat`.
+pub fn inject_spatial_360_atoms(src_path: &Path, dst_path: &Path) -> Result<()> {
+    let mut src = File::open(src_path)?;
+    let total_len = src.metadata()?.len();
+    let mut pos = 0_u64;
+    let mut moov_range = None;
+    let mut mdat_pos = None;
+    while pos + 8 <= total_len {
+        src.seek(SeekFrom::Start(pos))?;
+        let mut hdr = [0_u8; 8];
+        src.read_exact(&mut hdr)?;
+        let size32 = u32::from_be_bytes(hdr[0..4].try_into().unwrap());
+        let kind: [u8; 4] = hdr[4..8].try_into().unwrap();
+        let size = match size32 {
+            0 => total_len - pos,
+            1 => {
+                let mut ext = [0_u8; 8];
+                src.read_exact(&mut ext)?;
+                u64::from_be_bytes(ext)
+            }
+            n => u64::from(n),
+        };
+        ensure!(size >= 8 && pos + size <= total_len, "Caja MP4 inválida");
+        if &kind == b"moov" {
+            moov_range = Some((pos, size));
+        } else if &kind == b"mdat" && mdat_pos.is_none() {
+            mdat_pos = Some(pos);
+        }
+        pos += size;
+    }
+
+    let (moov_start, moov_size) = moov_range.context("Falta caja moov en MP4 exportado")?;
+    ensure!(moov_size <= 64 * 1024 * 1024, "Caja moov demasiado grande");
+    src.seek(SeekFrom::Start(moov_start))?;
+    let mut moov = vec![0_u8; moov_size as usize];
+    src.read_exact(&mut moov)?;
+
+    let spatial = build_spatial_boxes();
+    let delta = spatial.len();
+    let inserted = insert_spatial_into_moov(&mut moov, &spatial)?;
+    ensure!(inserted, "No se encontró entrada de muestra de vídeo en moov");
+
+    if mdat_pos.is_some_and(|mdat| moov_start < mdat) {
+        shift_chunk_offsets_in_moov(&mut moov, delta as u64)?;
+    }
+
+    let mut dst = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dst_path)?;
+    src.seek(SeekFrom::Start(0))?;
+    io::copy(&mut Read::by_ref(&mut src).take(moov_start), &mut dst)?;
+    dst.write_all(&moov)?;
+    src.seek(SeekFrom::Start(moov_start + moov_size))?;
+    io::copy(&mut src, &mut dst)?;
+    dst.flush()?;
+    Ok(())
+}
+
+fn box_span(buf: &[u8], off: usize, end: usize) -> Result<(usize, [u8; 4], usize)> {
+    ensure!(off + 8 <= end, "Caja MP4 truncada");
+    let sz32 = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
+    let kind: [u8; 4] = buf[off + 4..off + 8].try_into().unwrap();
+    ensure!(sz32 >= 8, "Tamaño extendido no soportado en moov");
+    let sz = sz32 as usize;
+    ensure!(off + sz <= end, "Caja MP4 fuera de límites");
+    Ok((off + 8, kind, off + sz))
+}
+
+fn add_box_size(buf: &mut [u8], off: usize, delta: usize) {
+    let old = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
+    let new = old + delta as u32;
+    buf[off..off + 4].copy_from_slice(&new.to_be_bytes());
+}
+
+fn find_child(buf: &[u8], start: usize, end: usize, target: &[u8; 4]) -> Result<Option<(usize, usize, usize)>> {
+    let mut cur = start;
+    while cur < end {
+        let (payload, kind, box_end) = box_span(buf, cur, end)?;
+        if &kind == target {
+            return Ok(Some((cur, payload, box_end)));
+        }
+        cur = box_end;
+    }
+    Ok(None)
+}
+
+fn insert_spatial_into_moov(moov: &mut Vec<u8>, spatial: &[u8]) -> Result<bool> {
+    let (moov_payload, _, moov_end) = box_span(moov, 0, moov.len())?;
+    let mut cur = moov_payload;
+    while cur < moov_end {
+        let (trak_p, kind, trak_end) = box_span(moov, cur, moov_end)?;
+        if &kind == b"trak" {
+            if let Some((mdia_off, mdia_p, mdia_end)) = find_child(moov, trak_p, trak_end, b"mdia")? {
+                if let Some((_, hdlr_p, hdlr_end)) = find_child(moov, mdia_p, mdia_end, b"hdlr")? {
+                    if hdlr_p + 12 <= hdlr_end && &moov[hdlr_p + 8..hdlr_p + 12] == b"vide" {
+                        let (minf_off, minf_p, minf_end) =
+                            find_child(moov, mdia_p, mdia_end, b"minf")?.context("Falta minf")?;
+                        let (stbl_off, stbl_p, stbl_end) =
+                            find_child(moov, minf_p, minf_end, b"stbl")?.context("Falta stbl")?;
+                        let (stsd_off, stsd_p, stsd_end) =
+                            find_child(moov, stbl_p, stbl_end, b"stsd")?.context("Falta stsd")?;
+                        ensure!(stsd_p + 16 <= stsd_end, "stsd truncado");
+                        let (entry_off, _entry_p, entry_end) =
+                            box_span(moov, stsd_p + 8, stsd_end)?;
+                        let delta = spatial.len();
+                        moov.splice(entry_end..entry_end, spatial.iter().copied());
+                        add_box_size(moov, entry_off, delta);
+                        add_box_size(moov, stsd_off, delta);
+                        add_box_size(moov, stbl_off, delta);
+                        add_box_size(moov, minf_off, delta);
+                        add_box_size(moov, mdia_off, delta);
+                        add_box_size(moov, cur, delta);
+                        add_box_size(moov, 0, delta);
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        cur = trak_end;
+    }
+    Ok(false)
+}
+
+fn shift_chunk_offsets_in_moov(moov: &mut [u8], delta: u64) -> Result<()> {
+    let (moov_p, _, moov_end) = box_span(moov, 0, moov.len())?;
+    let mut cur = moov_p;
+    while cur < moov_end {
+        let (trak_p, kind, trak_end) = box_span(moov, cur, moov_end)?;
+        if &kind == b"trak" {
+            if let Some((_, mdia_p, mdia_end)) = find_child(moov, trak_p, trak_end, b"mdia")? {
+                if let Some((_, minf_p, minf_end)) = find_child(moov, mdia_p, mdia_end, b"minf")? {
+                    if let Some((_, stbl_p, stbl_end)) = find_child(moov, minf_p, minf_end, b"stbl")? {
+                        let mut s = stbl_p;
+                        while s < stbl_end {
+                            let (p, k, e) = box_span(moov, s, stbl_end)?;
+                            if &k == b"stco" && p + 8 <= e {
+                                let count = u32::from_be_bytes(moov[p + 4..p + 8].try_into().unwrap()) as usize;
+                                for i in 0..count {
+                                    let off = p + 8 + i * 4;
+                                    if off + 4 <= e {
+                                        let val = u32::from_be_bytes(moov[off..off + 4].try_into().unwrap());
+                                        moov[off..off + 4].copy_from_slice(&(val + delta as u32).to_be_bytes());
+                                    }
+                                }
+                            } else if &k == b"co64" && p + 8 <= e {
+                                let count = u32::from_be_bytes(moov[p + 4..p + 8].try_into().unwrap()) as usize;
+                                for i in 0..count {
+                                    let off = p + 8 + i * 8;
+                                    if off + 8 <= e {
+                                        let val = u64::from_be_bytes(moov[off..off + 8].try_into().unwrap());
+                                        moov[off..off + 8].copy_from_slice(&(val + delta).to_be_bytes());
+                                    }
+                                }
+                            }
+                            s = e;
+                        }
+                    }
+                }
+            }
+        }
+        cur = trak_end;
+    }
+    Ok(())
+}
+
+struct Encoder(Child);
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct StagedFile(PathBuf);
+
+impl StagedFile {
+    fn create(output: &Path) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stage =
+            output.with_file_name(format!(".reversedji-{}-{serial}.mp4", std::process::id()));
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&stage)?;
+        Ok(Self(stage))
+    }
+}
+
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injects_st3d_and_sv3d_and_updates_faststart_stco() -> Result<()> {
+        let ftyp = build_box(b"ftyp", b"isom\0\0\x02\0isom");
+        let mut hdlr_payload = vec![0; 12];
+        hdlr_payload[8..12].copy_from_slice(b"vide");
+        let hdlr = build_box(b"hdlr", &hdlr_payload);
+
+        // Minimal avc1 entry (78 bytes header payload)
+        let entry = build_box(b"avc1", &vec![0_u8; 78]);
+        let mut stsd_payload = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        stsd_payload.extend_from_slice(&entry);
+        let stsd = build_box(b"stsd", &stsd_payload);
+
+        let mut stco_payload = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        let orig_offset_placeholder = 999_u32;
+        stco_payload.extend_from_slice(&orig_offset_placeholder.to_be_bytes());
+        let stco = build_box(b"stco", &stco_payload);
+
+        let mut stbl_payload = stsd;
+        stbl_payload.extend_from_slice(&stco);
+        let stbl = build_box(b"stbl", &stbl_payload);
+        let minf = build_box(b"minf", &stbl);
+        let mut mdia_payload = hdlr;
+        mdia_payload.extend_from_slice(&minf);
+        let mdia = build_box(b"mdia", &mdia_payload);
+        let trak = build_box(b"trak", &mdia);
+        let moov = build_box(b"moov", &trak);
+
+        let mdat_start = (ftyp.len() + moov.len()) as u32;
+        let mdat = build_box(b"mdat", b"hello");
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&ftyp);
+        raw.extend_from_slice(&moov);
+        raw.extend_from_slice(&mdat);
+        // Patch original stco entry to point to mdat_start + 8
+        let stco_pos = raw.windows(4).position(|w| w == b"stco").unwrap();
+        let data_off = (mdat_start + 8).to_be_bytes();
+        raw[stco_pos + 12..stco_pos + 16].copy_from_slice(&data_off);
+
+        let tmp = std::env::temp_dir();
+        let src = StagedFile::create(&tmp.join("spatial_in.mp4"))?;
+        let dst = StagedFile::create(&tmp.join("spatial_out.mp4"))?;
+        fs::write(&src.0, &raw)?;
+        inject_spatial_360_atoms(&src.0, &dst.0)?;
+
+        let out = fs::read(&dst.0)?;
+        let spatial_len = build_spatial_boxes().len() as u32;
+        assert!(out.windows(4).any(|w| w == b"st3d"));
+        assert!(out.windows(4).any(|w| w == b"sv3d"));
+        assert!(out.windows(4).any(|w| w == b"equi"));
+        let new_stco_pos = out.windows(4).position(|w| w == b"stco").unwrap();
+        let shifted = u32::from_be_bytes(out[new_stco_pos + 12..new_stco_pos + 16].try_into().unwrap());
+        assert_eq!(shifted, mdat_start + 8 + spatial_len);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requiere OSV-001 y FFmpeg"]
+    fn renders_a_reframed_range_with_audio() -> Result<()> {
+        let input =
+            PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?);
+        let output = StagedFile::create(&std::env::temp_dir().join("export.mp4"))?;
+        fs::remove_file(&output.0)?;
+        write_mp4(
+            &input,
+            &output.0,
+            ExportOptions {
+                frames: 73..=83,
+                size: [320, 180],
+                stabilization: Stabilization::Horizon,
+                stitch: StitchOptions::default(),
+                backend: ComputeBackend::Auto,
+                codec: ExportCodec::Auto,
+                spatial_360: false,
+            },
+            |index| Camera {
+                yaw: (index - 73) as f32 * 4.0,
+                ..Camera::default()
+            },
+            |_, _| Ok(()),
+        )?;
+        let check = Command::new(find_ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&output.0)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output()?;
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requiere OSV-001 y FFmpeg"]
+    fn renders_360_equirectangular_with_spatial_atoms() -> Result<()> {
+        let input =
+            PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?);
+        let output = StagedFile::create(&std::env::temp_dir().join("export360.mp4"))?;
+        fs::remove_file(&output.0)?;
+        write_mp4(
+            &input,
+            &output.0,
+            ExportOptions {
+                frames: 73..=78,
+                size: [640, 320],
+                stabilization: Stabilization::Horizon,
+                stitch: StitchOptions {
+                    use_tangent: true,
+                    use_occlusion: true,
+                    feather_tenths_deg: 40,
+                },
+                backend: ComputeBackend::Auto,
+                codec: ExportCodec::Auto,
+                spatial_360: true,
+            },
+            |_| Camera {
+                panorama: true,
+                ..Camera::default()
+            },
+            |_, _| Ok(()),
+        )?;
+        let bytes = fs::read(&output.0)?;
+        assert!(bytes.windows(4).any(|w| w == b"st3d"));
+        assert!(bytes.windows(4).any(|w| w == b"sv3d"));
+        assert!(bytes.windows(4).any(|w| w == b"equi"));
+        let check = Command::new(find_ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&output.0)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output()?;
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        Ok(())
+    }
+}
