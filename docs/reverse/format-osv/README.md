@@ -34,3 +34,18 @@ Investigación del contenedor `.osv`, árbol de átomos ISOBMFF/MP4, streams de 
   - `Xtra` (`205` B): contiene `WM/Category` apuntando a **`pb_file:dvtm_oq101.proto`** (correlacionado con `oqb101_proto.dll` en `APP-001`).
 - **Pendiente**: inspeccionar `stsd` completo de `hvc1`/`djmd`/`dbgi`, decodificar payloads de `djmd`, `dbgi`, `udta/meta/ilst` y `camd`, y extraer los descriptores protobuf de `oqb101_proto.dll`.
 
+### [VERIFICADO] Schemas Protobuf extraídos y decodificación real de `OSV-001`
+- **Fuente**:
+  - [extract_proto_descriptors.py](../../../research/scripts/extract_proto_descriptors.py) sobre `oqb101_proto.dll` y `library_proto.dll` (`APP-001`) -> generó `dvtm_oqb101.proto` (96 líneas, `package oqb101`) y `dvtm_library.proto` (1285 líneas).
+  - [inspect_osv_payloads.py](../../../research/scripts/inspect_osv_payloads.py) y [decode_osv_proto.py](../../../research/scripts/decode_osv_proto.py) sobre `OSV-001`.
+- **Pistas de video y audio (`OSV-001`)**:
+  - **Track 1 y Track 2 (`hvc1`)**: `3840x3840` cada una, `timescale=30000`, `stts=[(628, 1001)]` (`29.97` fps, 628 frames, `20.954 s`), `hvcC` **Main 10 (`profile=2`) 10-bit** (`bit_depth=10`, YUV420), `colr=nclx` (`00010001000100` — BT.709).
+  - **Track 3 (`mp4a`)**: AAC `48000` Hz, 982 muestras (`1024` ticks/muestra, `20.949 s`).
+- **Pistas `djmd` (Tracks 4 y 5) — Protobuf puro `.oqb101.ProductMeta`**:
+  - **Track 4 (`CAM meta` #1)**: `Sample 0` (`7,491 B`) incluye `clip_meta` + `stream_meta` (con **`pano_dewarp_params`** completo: 24 perfiles master/slave) + `frame_meta` (con **`IMU_attitude_after_fusion`** de alta frecuencia, `camera_attitude` y `camera_acc`). Muestras siguientes (`~922 B`) llevan `frame_meta`.
+  - **Track 5 (`CAM meta` #2)**: `Sample 0` (`309 B`) incluye `clip_meta` + `stream_meta` reducido (`shading_calib_mode_num`) + `frame_meta` de cámara (ISO, exposición, temperatura, `aec_ae`, sin `IMU_attitude_after_fusion`).
+- **Pistas `dbgi` (Tracks 6 y 7)**: Protobuf conforme a **`dbginfo_oq101.proto` (`2.0.2`)** con sensor **`OV68A40`** (`~8.9–9.5 KB/frame`).
+- **`moov/udta/meta/ilst` (`77,503 B`)**: contiene `©too` (`"Osmo 360"`), `covr` (`36,773 B` JPEG), `snal` (`36,773 B` JPEG) y `tnal` (`3,917 B` JPEG).
+- **Caja top-level `camd` (`0x166827c5`, `691,497 B`)**: es un **contenedor MP4 embebido completo** (`ftyp` + `free` + `mdat` `679,974 B` + `moov` `11,479 B` con 2 `trak`s) que almacena copias de los mensajes `dvtm_oq101.proto`.
+
+

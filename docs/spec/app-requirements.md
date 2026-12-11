@@ -24,5 +24,9 @@ Reconstruir una aplicación rápida, fiable y controlable para abrir, visualizar
 - [ ] Proyectos guardables, cola de exportación y presets.
 
 ## 3. Plataforma y restricciones técnicas
-- **Sistema operativo objetivo**: `[PENDIENTE — definir con el usuario]`
-- **Requisitos de rendimiento**: reproducción fluida (preferiblemente decodificación hardware + shaders GPU).
+- **Lenguaje de implementación**: **Rust** (`ADR-004`).
+- **Sistema operativo objetivo**: Windows x64 como prioridad inicial (con portabilidad deseable vía Rust/wgpu).
+- **Aceleración GPU seleccionable (`ADR-005`)**:
+  - **Modo CUDA**: ejecución completa en GPU NVIDIA (decodificación, stitching, estabilización/reframe y exportación acelerada), inspirado en la arquitectura de [Kemerd/OpenOSV](https://github.com/Kemerd/OpenOSV).
+  - **Modo No-CUDA**: alternativa portátil (p. ej. `wgpu` sobre Vulkan/DX12/Metal + fallback CPU/FFmpeg) seleccionable por el usuario.
+- **Framework UI en Rust**: `[PENDIENTE — p. ej. egui/wgpu, iced, Slint o Tauri]`

@@ -1,13 +1,19 @@
 # Arquitectura de la Nueva Aplicación (`app/`)
 
-> **Estado**: Pendiente de definir stack tecnológico tras inspeccionar el formato `.osv` y confirmar plataforma objetivo.
+> **Estado**: Lenguaje definido (**Rust**, `ADR-004`) y arquitectura dual de backend (**CUDA + No-CUDA seleccionable**, `ADR-005`). Pendiente elegir framework UI (`egui`, `iced`, `tauri`, `slint`) y validar especificación `.osv`.
 
-## Módulos lógicos previstos
-Independientemente del lenguaje/framework elegido, el editor se dividirá en módulos desacoplados:
+## Principio clave: Backend de cómputo desacoplado (`ComputeBackend`)
+Para soportar tanto **CUDA completo** (estilo `Kemerd/OpenOSV`) como **modo No-CUDA** sin duplicar lógica de negocio:
+- Un *trait* de renderizado/procesamiento abstrae subida de frames, muestreo de texturas/buffers dual-fisheye, aplicación de calibración + cuaternión IMU, proyección equirectangular/perspectiva y descarga/codificación de salida.
+- El usuario podrá elegir el backend (`Auto`, `CUDA`, `wgpu / Portable GPU`, `CPU`) desde preferencias/CLI.
 
-1. **`demuxer/`**: Lectura de `.osv` (video streams, audio, calibración y paquetes IMU).
-2. **`calibration-imu/`**: Parser de parámetros de lente e integrador/filtro de cuaterniones IMU para estabilización y horizonte.
-3. **`renderer/` (GPU)**: Decodificación hardware + shaders de proyección dual-fisheye -> esfera 360° -> equirectangular / cámara perspectiva (reframe).
-4. **`timeline/`**: Modelo de proyecto, cortes (trim), keyframes de cámara (yaw/pitch/roll/FOV) e interpolación.
-5. **`exporter/`**: Renderizado offline y muxing con metadatos espaciales 360° o salida plana.
-6. **`ui/`**: Reproductor interactivo 360°, controles de reframe, timeline y diálogo de exportación.
+## Módulos lógicos previstos (Workspace / Crates Rust)
+
+1. **`osv-demux` (Rust puro / FFI FFmpeg)**: Lectura del contenedor `.osv` (cajas ISOBMFF/MP4, streams `hvc1`, audio `mp4a`, pistas `djmd`/`dbgi`, `udta` y `camd`).
+2. **`osv-imu` (Rust puro)**: Decodificador Protobuf (`dvtm_oq101.proto`), parser de calibración de lentes e integrador/filtro de cuaterniones IMU para estabilización y nivelación de horizonte.
+3. **`osv-render-core`**: Modelo matemático unificado (lente fisheye -> esfera 3D -> equirectangular / cámara perspectiva reframe) compartido como fuente de verdad.
+4. **`osv-backend-cuda`**: Implementación CUDA (NVDEC + kernels CUDA de stitching/EIS/color + NVENC).
+5. **`osv-backend-wgpu` (No-CUDA)**: Implementación portátil en `wgpu` (WGSL compute/fragment shaders sobre DX12/Vulkan/Metal) + fallback CPU si es necesario.
+6. **`osv-timeline`**: Modelo de proyecto, cortes (trim), keyframes de cámara (yaw/pitch/roll/FOV) e interpolación.
+7. **`osv-exporter`**: Pipeline de exportación offline (360° con `sv3d`/`st3d` o plano reencuadrado).
+8. **`osv-app` (UI)**: Reproductor interactivo 360°, selector de backend CUDA/No-CUDA, controles de reframe, timeline y cola de exportación.
