@@ -1,0 +1,52 @@
+# === Muestras multimedia y binarios pesados (NUNCA subir a Git) ===
+samples/osv/*
+!samples/osv/.gitkeep
+samples/exports/*
+!samples/exports/.gitkeep
+samples/app-binaries/*
+!samples/app-binaries/.gitkeep
+
+# Extensiones binarias típicas de video, firmware y apps
+*.osv
+*.lrf
+*.lrv
+*.mp4
+*.mov
+*.insv
+*.apk
+*.aab
+*.ipa
+*.xapk
+*.bin
+*.img
+*.so
+*.dylib
+*.dll
+*.exe
+*.dmp
+*.pcap
+*.pcapng
+*.zip
+*.7z
+*.tar
+*.gz
+
+# === Dumps temporales de investigación ===
+research/dumps/*
+!research/dumps/.gitkeep
+
+# === Entornos y cachés comunes ===
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+node_modules/
+dist/
+build/
+target/
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*
+!.env.example
