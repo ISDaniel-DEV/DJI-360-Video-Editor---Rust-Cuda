@@ -21,6 +21,7 @@ Antes de proponer cambios o investigar desde cero:
 - `docs/spec/` — **Fuente de verdad consolidada** para implementar la nueva app (`osv-container-spec.md`, `calibration-imu-spec.md`, `app-requirements.md`).
 - `docs/architecture/` — Diseño técnico de la nueva app editora (stack, módulos, pipeline GPU/video).
 - `samples/` — Muestras locales (`.osv`, exportaciones oficiales, APKs/IPAs/binarios). **Ignorado en Git**; catalogar solo metadatos en `samples/README.md`.
+- `external/` — Repositorios externos clonados localmente (como `external/rea/`, *Reverse Engineer Anything*). **Ignorado en Git** salvo `external/README.md`.
 - `research/` — Scripts exploratorios (`scripts/`) y volcados temporales (`dumps/`).
 - `tools/` — Utilidades CLI reutilizables del proyecto (inspectores `.osv`, extractores).
 - `app/` — Código fuente de la nueva aplicación editora de video 360°.

@@ -19,6 +19,7 @@ ReverseDJI/
 │   ├── spec/                   # Especificaciones consolidadas y verificadas (fuente de verdad)
 │   └── architecture/           # Diseño técnico de la nueva aplicación editora
 ├── samples/                    # Muestras locales (.osv, exportaciones de referencia, binarios; ignorados en Git)
+├── external/                   # Repositorios externos de apoyo (p. ej. external/rea; ignorados en Git)
 ├── research/                   # Scripts exploratorios PoC y dumps de inspección
 ├── tools/                      # Utilidades CLI o inspectores reutilizables del proyecto
 └── app/                        # Código fuente de la nueva aplicación editora 360

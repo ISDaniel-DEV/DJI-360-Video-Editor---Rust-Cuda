@@ -1,3 +1,7 @@
+# === Repositorios externos clonados localmente ===
+external/*
+!external/README.md
+
 # === Muestras multimedia y binarios pesados (NUNCA subir a Git) ===
 samples/osv/*
 !samples/osv/.gitkeep
