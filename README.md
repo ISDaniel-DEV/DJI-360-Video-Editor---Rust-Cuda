@@ -94,16 +94,60 @@ Ten en cuenta antes de usarlo en producción que todavía faltan ajustes y hay f
 
 ---
 
-## Cómo compilar y ejecutar en Windows
+## Cómo compilar y generar la carpeta portable del `.exe` (Windows)
 
-Requisitos: **Rust** (toolchain MSVC o `x86_64-pc-windows-gnullvm`) y **`ffmpeg.exe`** con soporte HEVC junto al ejecutable (o en `PATH` / variable `REVERSE_DJI_FFMPEG`).
+El binario compilado (`reversedji.exe`, ~`14.6 MB`) enlaza únicamente contra librerías estándar de Windows (y carga `nvcuda.dll` o Vulkan dinámicamente si tu GPU los soporta). Para funcionar de forma totalmente portable sin instalar nada más, **solo necesita dos archivos en la misma carpeta**: `reversedji.exe` y `ffmpeg.exe` (con soporte HEVC; `ffmpeg.exe` no se sube a GitHub porque pesa ~`100 MB` y `.gitignore` bloquea los `.exe`).
+
+### 1. Requisitos previos
+- **Rust** (`cargo` + toolchain `x86_64-pc-windows-msvc` o `x86_64-pc-windows-gnullvm`).
+- **`ffmpeg.exe`** para Windows (por ejemplo, una build *essentials*/*full* reciente con `HEVC` / `libx264` / `AAC`).
+
+### 2. Compilar el ejecutable `--release`
+
+Desde la raíz del repositorio:
 
 ```powershell
 cargo build --release --locked --manifest-path app/Cargo.toml
-cargo run --release --locked --manifest-path app/Cargo.toml
 ```
 
-También puedes pasar un archivo `.OSV` o proyecto `.rdji` como argumento al abrirlo. Consulta más detalles técnicos de uso en [`app/README.md`](app/README.md).
+Esto generará el binario optimizado en:
+`app\target\release\reversedji.exe`
+
+*(Nota sobre el workspace de desarrollo local: si usas la toolchain portátil aislada en `research\dumps\rust-toolchain` o un directorio `--target-dir` alternativo como `app\target\autosave` cuando el `.exe` anterior esté abierto, el ejecutable aparecerá en `app\target\<target-dir>\release\reversedji.exe`.)*
+
+### 3. Crear la carpeta final lista para usar / distribuir
+
+Crea una carpeta nueva (por ejemplo `DJI-360-Editor`) y copia dentro **únicamente** `reversedji.exe` y `ffmpeg.exe`:
+
+```powershell
+New-Item -ItemType Directory -Force "dist\DJI-360-Editor" | Out-Null
+Copy-Item "app\target\release\reversedji.exe" "dist\DJI-360-Editor\reversedji.exe"
+Copy-Item "RUTA\A\TU\ffmpeg.exe" "dist\DJI-360-Editor\ffmpeg.exe"
+```
+
+Con eso ya tienes la carpeta portable completa:
+
+```text
+DJI-360-Editor/
+├── reversedji.exe
+└── ffmpeg.exe
+```
+
+Orden en que `reversedji.exe` busca FFmpeg al arrancar (`find_ffmpeg` en [`app/src/osv.rs`](app/src/osv.rs)):
+1. Variable de entorno `REVERSE_DJI_FFMPEG` (si está definida).
+2. `ffmpeg.exe` junto a `reversedji.exe` en esa misma carpeta (**recomendado para modo portable**).
+3. `ffmpeg.exe` disponible en el `PATH` del sistema.
+
+### 4. Ejecutar directamente
+
+Haz doble clic sobre `reversedji.exe` (o ábrelo desde consola pasando un `.OSV` o `.rdji`):
+
+```powershell
+.\dist\DJI-360-Editor\reversedji.exe
+.\dist\DJI-360-Editor\reversedji.exe "D:\DCIM\CAM_001\archivo.OSV"
+```
+
+Consulta más detalles de controles y atajos en [`app/README.md`](app/README.md).
 
 ---
 
