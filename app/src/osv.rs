@@ -5,7 +5,10 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::Path,
     process::{Child, Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
     thread,
     time::Duration,
 };
@@ -19,9 +22,191 @@ use crate::{
     projection::Lens,
 };
 
+struct Nv12Buffer {
+    data: Vec<u8>,
+    pool: Option<SyncSender<Vec<u8>>>,
+}
+
+impl PartialEq for Nv12Buffer {
+    fn eq(&self, other: &Self) -> bool {
+        self.data == other.data
+    }
+}
+
+impl Drop for Nv12Buffer {
+    fn drop(&mut self) {
+        if let Some(pool) = &self.pool {
+            let data = std::mem::take(&mut self.data);
+            if !data.is_empty() {
+                let _ = pool.try_send(data);
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Nv12Frame {
+    width: u32,
+    height: u32,
+    buf: Arc<Nv12Buffer>,
+}
+
+impl Nv12Frame {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf.data
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub enum VideoFrame {
+    #[cfg_attr(not(test), allow(dead_code))]
+    Rgb24(RgbImage),
+    Nv12(Nv12Frame),
+}
+
+impl VideoFrame {
+    #[cfg(test)]
+    pub fn from_nv12(width: u32, height: u32, data: Vec<u8>) -> Result<Self> {
+        ensure!(width >= 4 && width % 4 == 0 && height >= 2 && height % 2 == 0);
+        let expected = width as usize * height as usize * 3 / 2;
+        ensure!(data.len() == expected, "Tamaño NV12 inválido");
+        Ok(Self::Nv12(Nv12Frame {
+            width,
+            height,
+            buf: Arc::new(Nv12Buffer { data, pool: None }),
+        }))
+    }
+
+    pub fn width(&self) -> u32 {
+        match self {
+            Self::Rgb24(img) => img.width(),
+            Self::Nv12(f) => f.width,
+        }
+    }
+
+    pub fn height(&self) -> u32 {
+        match self {
+            Self::Rgb24(img) => img.height(),
+            Self::Nv12(f) => f.height,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    pub fn is_nv12(&self) -> bool {
+        matches!(self, Self::Nv12(_))
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::Rgb24(img) => img.as_raw().len(),
+            Self::Nv12(f) => f.buf.data.len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn as_rgb(&self) -> Option<&RgbImage> {
+        match self {
+            Self::Rgb24(img) => Some(img),
+            Self::Nv12(_) => None,
+        }
+    }
+
+    pub fn sample_rgb_at(&self, [u, v]: [f32; 2], offset: u32, lens_width: u32) -> [f32; 3] {
+        match self {
+            Self::Rgb24(img) => {
+                let x = u as u32;
+                let y = v as u32;
+                let dx = u - x as f32;
+                let dy = v - y as f32;
+                let right = (x + 1).min(lens_width - 1) + offset;
+                let below = (y + 1).min(img.height() - 1);
+                let x = x + offset;
+                let tl = img.get_pixel(x, y).0;
+                let tr = img.get_pixel(right, y).0;
+                let bl = img.get_pixel(x, below).0;
+                let br = img.get_pixel(right, below).0;
+                std::array::from_fn(|c| {
+                    let top = tl[c] as f32 * (1.0 - dx) + tr[c] as f32 * dx;
+                    let bot = bl[c] as f32 * (1.0 - dx) + br[c] as f32 * dx;
+                    top * (1.0 - dy) + bot * dy
+                })
+            }
+            Self::Nv12(f) => {
+                let stride = f.width as usize;
+                let data = &f.buf.data;
+                if f.width < 2 || f.height < 2 || data.len() < stride * f.height as usize * 3 / 2 {
+                    return [0.0, 0.0, 0.0];
+                }
+                let actual_lens_w = (f.width / 2).max(1);
+                let max_x = lens_width.min(actual_lens_w).max(1) - 1;
+                let max_y = f.height - 1;
+                let safe_off = offset.min(f.width.saturating_sub(actual_lens_w));
+                let x = (u.max(0.0) as u32).min(max_x);
+                let y = (v.max(0.0) as u32).min(max_y);
+                let dx = (u - x as f32).clamp(0.0, 1.0);
+                let dy = (v - y as f32).clamp(0.0, 1.0);
+                let x0 = (x + safe_off) as usize;
+                let right = ((x + 1).min(max_x) + safe_off) as usize;
+                let y0 = y as usize * stride;
+                let y1 = (y + 1).min(max_y) as usize * stride;
+                let yf = {
+                    let top =
+                        f32::from(data[y0 + x0]) * (1.0 - dx) + f32::from(data[y0 + right]) * dx;
+                    let bot =
+                        f32::from(data[y1 + x0]) * (1.0 - dx) + f32::from(data[y1 + right]) * dx;
+                    top * (1.0 - dy) + bot * dy
+                };
+
+                let cw = (actual_lens_w / 2).max(1);
+                let ch = (f.height / 2).max(1);
+                let lens_uv_x = (safe_off / 2) as usize;
+                let cu = (u * 0.5).clamp(0.0, (cw - 1) as f32);
+                let cv = (v * 0.5).clamp(0.0, (ch - 1) as f32);
+                let cx0 = cu as u32;
+                let cy0 = cv as u32;
+                let cdx = cu - cx0 as f32;
+                let cdy = cv - cy0 as f32;
+                let cx1 = (cx0 + 1).min(cw - 1);
+                let cy1 = (cy0 + 1).min(ch - 1);
+                let uv_base = stride * f.height as usize;
+                let r0 = uv_base + cy0 as usize * stride;
+                let r1 = uv_base + cy1 as usize * stride;
+                let px0 = (lens_uv_x + cx0 as usize) * 2;
+                let px1 = (lens_uv_x + cx1 as usize) * 2;
+
+                let u_top = f32::from(data[r0 + px0]) * (1.0 - cdx)
+                    + f32::from(data[r0 + px1]) * cdx;
+                let u_bot = f32::from(data[r1 + px0]) * (1.0 - cdx)
+                    + f32::from(data[r1 + px1]) * cdx;
+                let uf = u_top * (1.0 - cdy) + u_bot * cdy;
+
+                let v_top = f32::from(data[r0 + px0 + 1]) * (1.0 - cdx)
+                    + f32::from(data[r0 + px1 + 1]) * cdx;
+                let v_bot = f32::from(data[r1 + px0 + 1]) * (1.0 - cdx)
+                    + f32::from(data[r1 + px1 + 1]) * cdx;
+                let vf = v_top * (1.0 - cdy) + v_bot * cdy;
+
+                // BT.709 limited range (tv, bt709) -> RGB [0, 255]
+                let ys = (yf - 16.0) * 1.164_383_6;
+                let cb = uf - 128.0;
+                let cr = vf - 128.0;
+                [
+                    (ys + 1.792_741_1 * cr).clamp(0.0, 255.0),
+                    (ys - 0.213_248_6 * cb - 0.532_909_3 * cr).clamp(0.0, 255.0),
+                    (ys + 2.112_401_8 * cb).clamp(0.0, 255.0),
+                ]
+            }
+        }
+    }
+}
+
 pub struct Clip {
     pub lenses: [Lens; 2],
-    pub frame: RgbImage,
+    pub frame: VideoFrame,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -45,8 +230,107 @@ impl Timing {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum PreviewQuality {
+    Original,
+    #[default]
+    High,
+    Medium,
+    Low,
+}
+
+impl PreviewQuality {
+    pub const ALL: [Self; 4] = [Self::Original, Self::High, Self::Medium, Self::Low];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original (nativo)",
+            Self::High => "Alta (864p)",
+            Self::Medium => "Media (640p)",
+            Self::Low => "Baja (432p)",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::High => "Alta · 864p",
+            Self::Medium => "Media · 640p",
+            Self::Low => "Baja · 432p",
+        }
+    }
+
+    pub fn source_max_dim(self) -> u32 {
+        match self {
+            Self::Original => 3840,
+            Self::High => 864,
+            Self::Medium => 640,
+            Self::Low => 432,
+        }
+    }
+
+    pub fn viewport_max_dim(self) -> f32 {
+        match self {
+            Self::Original => 2160.0,
+            Self::High => 960.0,
+            Self::Medium => 720.0,
+            Self::Low => 480.0,
+        }
+    }
+}
+
+pub fn cuda_decode_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        let mut command = Command::new(find_ffmpeg());
+        command
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-f",
+                "rawvideo",
+                "-pixel_format",
+                "nv12",
+                "-video_size",
+                "64x64",
+                "-framerate",
+                "30",
+                "-i",
+                "pipe:0",
+                "-vf",
+                "hwupload_cuda,scale_cuda=32:32:format=nv12,hwdownload,format=nv12",
+                "-frames:v",
+                "1",
+                "-f",
+                "null",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x0800_0000);
+        }
+        let Ok(mut child) = command.spawn() else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let frame = vec![0_u8; 64 * 64 * 3 / 2];
+            let _ = stdin.write_all(&frame);
+        }
+        child.wait().is_ok_and(|status| status.success())
+    })
+}
+
 pub struct Source {
     pub lenses: [Lens; 2],
+    raw_lenses: [Lens; 2],
+    raw_dimensions: (u32, u32),
     pub timing: Timing,
     pub has_audio: bool,
     pub motion: Option<Motion>,
@@ -55,8 +339,12 @@ pub struct Source {
 
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_quality(path, PreviewQuality::High)
+    }
+
+    pub fn open_with_quality(path: &Path, quality: PreviewQuality) -> Result<Self> {
         let (calibration, tracks, has_audio, motion, digital_focal) = read_calibration(path)?;
-        let mut lenses = [
+        let mut raw_lenses = [
             Lens::from_calibration(calibration.master.context("Falta la calibración maestra")?)?,
             Lens::from_calibration(
                 calibration
@@ -64,7 +352,7 @@ impl Source {
                     .context("Falta la calibración secundaria")?,
             )?,
         ];
-        for (track, lens) in tracks.iter().rev().zip(&mut lenses) {
+        for (track, lens) in tracks.iter().rev().zip(&mut raw_lenses) {
             if track.dimensions == (3000, 3000) && lens.dimensions == (3840, 3840) {
                 let focal = digital_focal
                     .filter(|value| (800.0..=860.0).contains(value))
@@ -89,22 +377,32 @@ impl Source {
             slave.dimensions == master.dimensions,
             "Las dos lentes tienen tamaños diferentes"
         );
-        let (width, height) = master.dimensions;
-        let scale = (864.0 / f64::from(width.max(height))).min(1.0);
+        let mut source = Self {
+            lenses: raw_lenses.clone(),
+            raw_lenses,
+            raw_dimensions: master.dimensions,
+            timing: master.timing,
+            has_audio,
+            motion,
+            preview: master.dimensions,
+        };
+        source.set_preview_quality(quality);
+        Ok(source)
+    }
+
+    pub fn set_preview_quality(&mut self, quality: PreviewQuality) {
+        let (width, height) = self.raw_dimensions;
+        let max_dim = f64::from(quality.source_max_dim());
+        let scale = (max_dim / f64::from(width.max(height))).min(1.0);
         let preview = (
             ((f64::from(width) * scale / 2.0).round() as u32 * 2).max(2),
             ((f64::from(height) * scale / 2.0).round() as u32 * 2).max(2),
         );
-        for lens in &mut lenses {
+        self.preview = preview;
+        self.lenses = self.raw_lenses.clone();
+        for lens in &mut self.lenses {
             lens.resize(preview);
         }
-        Ok(Self {
-            lenses,
-            timing: master.timing,
-            has_audio,
-            motion,
-            preview,
-        })
     }
 
     pub fn decoder(
@@ -114,6 +412,47 @@ impl Source {
         wake: impl Fn() + Send + 'static,
     ) -> Result<Decoder> {
         Decoder::start(path, self.preview, self.timing, first, wake)
+    }
+}
+
+#[cfg(windows)]
+fn large_stdout_pipe(size: u32) -> Option<(File, Stdio)> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut std::ffi::c_void,
+        inherit_handle: i32,
+    }
+
+    unsafe extern "system" {
+        fn CreatePipe(
+            read_pipe: *mut *mut std::ffi::c_void,
+            write_pipe: *mut *mut std::ffi::c_void,
+            security_attributes: *const SecurityAttributes,
+            size: u32,
+        ) -> i32;
+        fn SetHandleInformation(object: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
+    }
+
+    let sa = SecurityAttributes {
+        length: std::mem::size_of::<SecurityAttributes>() as u32,
+        security_descriptor: std::ptr::null_mut(),
+        inherit_handle: 1,
+    };
+    let mut read_raw = std::ptr::null_mut();
+    let mut write_raw = std::ptr::null_mut();
+    unsafe {
+        if CreatePipe(&mut read_raw, &mut write_raw, &sa, size) == 0 {
+            return None;
+        }
+        let read_owned = OwnedHandle::from_raw_handle(read_raw);
+        let write_owned = OwnedHandle::from_raw_handle(write_raw);
+        if SetHandleInformation(read_raw, 1, 0) == 0 {
+            return None;
+        }
+        Some((File::from(read_owned), Stdio::from(write_owned)))
     }
 }
 
@@ -136,8 +475,8 @@ pub(crate) fn find_ffmpeg() -> OsString {
 }
 
 pub struct Decoder {
-    child: Child,
-    receiver: Receiver<Result<RgbImage>>,
+    child: Option<Child>,
+    receiver: Option<Receiver<Result<VideoFrame>>>,
 }
 
 impl Decoder {
@@ -150,9 +489,20 @@ impl Decoder {
     ) -> Result<Self> {
         let mut command = Command::new(find_ffmpeg());
         let (width, height) = preview;
-        let filters = format!(
-            "[0:v:1]scale={width}:{height}[m];[0:v:0]scale={width}:{height}[s];[m][s]hstack=shortest=1[out]"
-        );
+        let use_cuda = cuda_decode_supported();
+        let filters = if use_cuda {
+            format!(
+                "[0:v:1]scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[m];\
+                 [0:v:0]scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[s];\
+                 [m][s]hstack=shortest=1[out]"
+            )
+        } else {
+            format!(
+                "[0:v:1]scale={width}:{height}:flags=fast_bilinear,format=nv12[m];\
+                 [0:v:0]scale={width}:{height}:flags=fast_bilinear,format=nv12[s];\
+                 [m][s]hstack=shortest=1[out]"
+            )
+        };
         // Seek between the requested PTS and its predecessor so time-base rounding
         // cannot make FFmpeg start one frame late.
         let seek = if first == 0 {
@@ -171,9 +521,28 @@ impl Decoder {
                 "-filter_complex_threads",
                 "2",
                 "-threads",
-                "8",
+                if use_cuda { "2" } else { "0" },
+            ]);
+        if use_cuda {
+            command.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        } else {
+            command.args(["-hwaccel", "auto"]);
+        }
+        #[cfg(windows)]
+        let pipe_pair = large_stdout_pipe(4 * 1024 * 1024);
+        #[cfg(not(windows))]
+        let pipe_pair: Option<(File, Stdio)> = None;
+        let (pipe_reader, stdout_cfg) = match pipe_pair {
+            Some((r, w)) => (Some(r), w),
+            None => (None, Stdio::piped()),
+        };
+
+        command
+            .args([
+                "-ss",
+                &format!("{seek:.6}"),
+                "-i",
             ])
-            .args(["-hwaccel", "auto", "-ss", &format!("{seek:.6}"), "-i"])
             .arg(path)
             .args([
                 "-filter_complex",
@@ -183,17 +552,17 @@ impl Decoder {
                 "-fps_mode",
                 "passthrough",
                 "-frames:v",
-                &(timing.frames - first).to_string(),
+                &timing.frames.saturating_sub(first).to_string(),
                 "-threads",
                 "1",
                 "-pix_fmt",
-                "rgb24",
+                "nv12",
                 "-f",
                 "rawvideo",
                 "pipe:1",
             ])
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(stdout_cfg)
             .stderr(Stdio::piped());
         #[cfg(windows)]
         {
@@ -203,7 +572,10 @@ impl Decoder {
         let mut child = command.spawn().context(
         "No se pudo ejecutar FFmpeg. Coloca ffmpeg junto al visor o configura REVERSE_DJI_FFMPEG.",
     )?;
-        let mut stdout = child.stdout.take().unwrap();
+        let mut stdout: Box<dyn Read + Send> = match pipe_reader {
+            Some(file) => Box::new(file),
+            None => Box::new(child.stdout.take().unwrap()),
+        };
         let mut stderr = child.stderr.take().unwrap();
         let diagnostics = thread::spawn(move || {
             let mut tail = VecDeque::new();
@@ -218,9 +590,16 @@ impl Decoder {
                 .to_owned()
         });
         let (sender, receiver) = mpsc::sync_channel(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(6);
+        let frame_w = width * 2;
+        let byte_len = frame_w as usize * height as usize * 3 / 2;
         thread::spawn(move || {
             for index in first..timing.frames {
-                let mut pixels = vec![0; width as usize * height as usize * 6];
+                let mut pixels = recycle_rx
+                    .try_recv()
+                    .ok()
+                    .filter(|b| b.len() == byte_len)
+                    .unwrap_or_else(|| vec![0; byte_len]);
                 if let Err(error) = stdout.read_exact(&mut pixels) {
                     let details = diagnostics.join().unwrap_or_default();
                     let _ = sender.send(Err(anyhow::anyhow!(
@@ -229,24 +608,39 @@ impl Decoder {
                     wake();
                     return;
                 }
-                let frame = RgbImage::from_raw(width * 2, height, pixels).unwrap();
+                let frame = VideoFrame::Nv12(Nv12Frame {
+                    width: frame_w,
+                    height,
+                    buf: Arc::new(Nv12Buffer {
+                        data: pixels,
+                        pool: Some(recycle_tx.clone()),
+                    }),
+                });
                 if sender.send(Ok(frame)).is_err() {
                     return;
                 }
                 wake();
             }
         });
-        Ok(Self { child, receiver })
+        Ok(Self {
+            child: Some(child),
+            receiver: Some(receiver),
+        })
     }
 
-    pub fn first(&self) -> Result<RgbImage> {
+    pub fn first(&self) -> Result<VideoFrame> {
         self.receiver
+            .as_ref()
+            .context("El decodificador ya fue cerrado")?
             .recv()
             .context("El decodificador no entregó el primer par")?
     }
 
-    pub fn poll(&self) -> Result<Option<RgbImage>> {
-        match self.receiver.try_recv() {
+    pub fn poll(&self) -> Result<Option<VideoFrame>> {
+        let Some(receiver) = &self.receiver else {
+            return Ok(None);
+        };
+        match receiver.try_recv() {
             Ok(frame) => frame.map(Some),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => bail!("El decodificador se cerró antes de tiempo"),
@@ -256,8 +650,17 @@ impl Decoder {
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Disconnect the channel first so the reader thread unblocks if waiting to send,
+        // then reap the child process off the UI thread so rapid seeks/steps never stall Windows.
+        drop(self.receiver.take());
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = thread::Builder::new()
+                .name("ffmpeg-reap".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
 }
 
@@ -358,18 +761,31 @@ fn first_djmd(file: &mut File, tables: Atom, media: &[Atom]) -> Result<Vec<u8>> 
     read_sample(file, media, offset, size)
 }
 
-fn read_sample(file: &mut File, media: &[Atom], offset: u64, size: u32) -> Result<Vec<u8>> {
+fn read_range_into(
+    file: &mut File,
+    media: &[Atom],
+    offset: u64,
+    size: usize,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     ensure!(
         size > 0
-            && size <= 1024 * 1024
+            && size <= 16 * 1024 * 1024
             && media.iter().any(|atom| offset >= atom.payload
                 && offset <= atom.end
-                && u64::from(size) <= atom.end - offset),
+                && size as u64 <= atom.end - offset),
         "Una muestra djmd no está dentro de mdat o tiene un tamaño inválido"
     );
     file.seek(SeekFrom::Start(offset))?;
-    let mut bytes = vec![0; size as usize];
-    file.read_exact(&mut bytes)?;
+    out.resize(size, 0);
+    file.read_exact(out)?;
+    Ok(())
+}
+
+fn read_sample(file: &mut File, media: &[Atom], offset: u64, size: u32) -> Result<Vec<u8>> {
+    ensure!(size <= 1024 * 1024, "Muestra djmd demasiado grande");
+    let mut bytes = Vec::new();
+    read_range_into(file, media, offset, size as usize, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -443,22 +859,36 @@ fn read_motion(
         "Entradas stsc de djmd inválidas"
     );
     let mut orientations = Vec::with_capacity(samples.len());
-    let mut index = 0;
+    let mut chunk_buf = Vec::new();
+    let mut index = 0_usize;
     let mut run = 0;
     let mut previous = None;
-    for (chunk, mut offset) in chunks.into_iter().enumerate() {
+    for (chunk, offset) in chunks.into_iter().enumerate() {
         if runs
             .get(run + 1)
             .is_some_and(|entry| entry.0 as usize == chunk + 1)
         {
             run += 1;
         }
-        for _ in 0..runs[run].1 {
-            let size = *samples
-                .get(index)
-                .context("El mapa djmd excede el total de muestras")?;
-            let raw = read_sample(file, media, offset, size)?;
-            let product = Product::decode(raw.as_slice()).context("Muestra djmd inválida")?;
+        let count = runs[run].1 as usize;
+        let end_idx = index.checked_add(count).context("El mapa djmd excede el total de muestras")?;
+        let chunk_samples = samples
+            .get(index..end_idx)
+            .context("El mapa djmd excede el total de muestras")?;
+        let mut total_bytes = 0_usize;
+        for &size in chunk_samples {
+            ensure!(size > 0 && size <= 1024 * 1024, "Tamaño djmd inválido");
+            total_bytes = total_bytes
+                .checked_add(size as usize)
+                .context("Chunk djmd demasiado grande")?;
+        }
+        read_range_into(file, media, offset, total_bytes, &mut chunk_buf)?;
+        let mut cursor = 0_usize;
+        for &size in chunk_samples {
+            let next = cursor + size as usize;
+            let raw = &chunk_buf[cursor..next];
+            cursor = next;
+            let product = Product::decode(raw).context("Muestra djmd inválida")?;
             let Some(frame) = product.frame else {
                 return Ok(None);
             };
@@ -480,7 +910,6 @@ fn read_motion(
                 return Ok(None);
             };
             orientations.push(rotation);
-            offset += u64::from(size);
             index += 1;
         }
     }
@@ -846,5 +1275,12 @@ mod tests {
         let last = source.decoder(path, source.timing.frames - 1, || {})?;
         assert_eq!(last.first()?.dimensions(), (1728, 864));
         Ok(())
+    }
+
+    #[test]
+    fn sample_rgb_at_clamps_out_of_bounds_lens_coords() {
+        let frame = VideoFrame::from_nv12(1280, 640, vec![128_u8; 1280 * 640 * 3 / 2]).unwrap();
+        let px = frame.sample_rgb_at([3500.0, 2613.0], 3840, 3840);
+        assert!(px.iter().all(|c| c.is_finite()));
     }
 }

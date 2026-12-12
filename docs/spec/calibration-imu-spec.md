@@ -7,7 +7,8 @@
 - **Localización [VERIFICADO]**. La primera muestra del primer `djmd` contiene `stream_meta.pano_dewarp_params`, con 24 perfiles en `OSV-001` a `OSV-008`.
 - **Intrínsecos por perfil [VERIFICADO]**. `fx`, `fy`, `cx`, `cy`, `width` y `height` se expresan en las coordenadas de la calibración. Los perfiles `native_refine_master` y `native_refine_slave` de `OSV-001` incluyen `k1..k5`, `lens_model = 8.0` y 14 puntos `occlusion_pt_x/y`. Cada perfil contiene el mismo par tangencial en `p` (campo 20) y `tangent_coeff` (campo 27).
 - **Extrínsecos [VERIFICADO]**. `OSV-001` contiene ángulos `yaw/pitch/roll` y `cam_extri_q` con campos explícitos `w, x, y, z`. El PoC `OSV-001` obtiene una panorámica aplicando la rotación directa de rig a lente al rayo de entrada.
-- **Modo 6K `3000×3000` [VERIFICADO en `osv.rs`/`projection.rs`]**. Cuando las pistas de vídeo son `3000×3000` con calibración `3840×3840`, `convert_osmo_6k` reescala `cx/cy` y `occlusion_pt` respecto a `1920` con factor `3000.0 / 3776.0` y toma `focal` de `clip_meta.digital_focal_length`.
+- **Modo 6K `3000×3000` [VERIFICADO en `osv.rs`/`projection.rs` sobre `OSV-002`]**. Cuando las pistas de vídeo son `3000×3000` con calibración `3840×3840`, `convert_osmo_6k` aplica `resize((3000, 3000))` (escala `3000/3840 = 0.78125`) preservando los `fx/fy` reales calibrados en fábrica por lente (reduce el error MAD en costura de `24.16` a `10.43`, y `6.39` con alineación).
+- **Costura centrada, oclusión y compensación de brillo [VERIFICADO]**. Mezcla simétrica centrada en `theta1 - theta0` con `use_tangent: true`, `use_occlusion: true`, `feather_tenths_deg: 30` y tabla azimutal de 32 sectores (`compute_seam_bins` -> `GpuParams::seam_bins`) en CPU, `wgpu` WGSL y `CUDA` PTX.
 
 ## 2. Formato de telemetría IMU / Giroscopio
 - **Frecuencia declarada [VERIFICADO]**. `clip_meta.imu_sampling_rate` declara 1000 Hz en las ocho muestras.

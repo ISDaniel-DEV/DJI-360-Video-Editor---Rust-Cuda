@@ -1,0 +1,705 @@
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::{
+    backend::ComputeBackend,
+    export::ExportCodec,
+    motion::Stabilization,
+    osv::PreviewQuality,
+    projection::{Camera, StitchOptions},
+    timeline::{ClipEdits, TimelineClip, TimelineProject, TimelineTrack},
+};
+
+const MAGIC: &str = "RDJI-PROJECT-V1";
+const MAX_RECENTS: usize = 10;
+
+pub struct SavedProject {
+    pub media_paths: Vec<PathBuf>,
+    pub timeline: TimelineProject,
+    pub playhead_sec: f64,
+    pub timeline_zoom: f32,
+    pub selected_clip_idx: Option<usize>,
+    pub preview_quality: PreviewQuality,
+    pub backend: ComputeBackend,
+    pub export_codec: ExportCodec,
+    pub volume: f32,
+    pub stitch: StitchOptions,
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\p"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('p') => out.push('|'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn backend_to_id(b: ComputeBackend) -> usize {
+    match b {
+        ComputeBackend::Auto => 0,
+        ComputeBackend::Cuda => 1,
+        ComputeBackend::Wgpu => 2,
+        ComputeBackend::Cpu => 3,
+    }
+}
+
+fn id_to_backend(id: usize) -> ComputeBackend {
+    match id {
+        1 => ComputeBackend::Cuda,
+        2 => ComputeBackend::Wgpu,
+        3 => ComputeBackend::Cpu,
+        _ => ComputeBackend::Auto,
+    }
+}
+
+fn quality_to_id(q: PreviewQuality) -> usize {
+    match q {
+        PreviewQuality::Original => 0,
+        PreviewQuality::High => 1,
+        PreviewQuality::Medium => 2,
+        PreviewQuality::Low => 3,
+    }
+}
+
+fn id_to_quality(id: usize) -> PreviewQuality {
+    match id {
+        0 => PreviewQuality::Original,
+        1 => PreviewQuality::High,
+        3 => PreviewQuality::Low,
+        _ => PreviewQuality::Medium,
+    }
+}
+
+fn codec_to_id(c: ExportCodec) -> usize {
+    match c {
+        ExportCodec::Auto => 0,
+        ExportCodec::H264Cpu => 1,
+        ExportCodec::H264Nvenc => 2,
+        ExportCodec::HevcCpu => 3,
+        ExportCodec::HevcNvenc => 4,
+    }
+}
+
+fn id_to_codec(id: usize) -> ExportCodec {
+    match id {
+        1 => ExportCodec::H264Cpu,
+        2 => ExportCodec::H264Nvenc,
+        3 => ExportCodec::HevcCpu,
+        4 => ExportCodec::HevcNvenc,
+        _ => ExportCodec::Auto,
+    }
+}
+
+fn stab_to_id(s: Stabilization) -> usize {
+    match s {
+        Stabilization::Off => 0,
+        Stabilization::Smooth => 1,
+        Stabilization::Horizon => 2,
+        Stabilization::Direction => 3,
+    }
+}
+
+fn id_to_stab(id: usize) -> Stabilization {
+    match id {
+        0 => Stabilization::Off,
+        1 => Stabilization::Smooth,
+        2 => Stabilization::Horizon,
+        _ => Stabilization::Direction,
+    }
+}
+
+pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
+    let mut buf = String::new();
+    buf.push_str(MAGIC);
+    buf.push('\n');
+    let sel_str = project
+        .selected_clip_idx
+        .map_or_else(|| "-1".to_owned(), |i| i.to_string());
+    buf.push_str(&format!(
+        "META|{:.6}|{:.4}|{sel_str}|{}|{}|{}|{:.4}|{},{},{},{}\n",
+        project.playhead_sec,
+        project.timeline_zoom,
+        quality_to_id(project.preview_quality),
+        backend_to_id(project.backend),
+        codec_to_id(project.export_codec),
+        project.volume,
+        u8::from(project.stitch.use_tangent),
+        u8::from(project.stitch.use_occlusion),
+        u8::from(project.stitch.use_seam_align),
+        project.stitch.feather_tenths_deg,
+    ));
+
+    for media in &project.media_paths {
+        buf.push_str(&format!("MEDIA|{}\n", escape(&media.to_string_lossy())));
+    }
+
+    for track in &project.timeline.tracks {
+        buf.push_str(&format!(
+            "TRACK|{}|{}|{}\n",
+            escape(&track.name),
+            u8::from(track.hidden),
+            u8::from(track.muted),
+        ));
+    }
+
+    for (track_idx, track) in project.timeline.tracks.iter().enumerate() {
+        for clip in &track.clips {
+            buf.push_str(&format!(
+                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
+                clip.timeline_start,
+                clip.in_time,
+                clip.out_time,
+                clip.source_duration,
+                clip.source_frames,
+                clip.fps,
+                clip.edits.aspect_index,
+                stab_to_id(clip.edits.stabilization),
+                clip.edits.easing,
+                escape(&clip.path.to_string_lossy()),
+                clip.edits.volume,
+                u8::from(clip.edits.limit_enabled),
+                clip.edits.limit_db,
+                clip.edits.reverb_mix,
+                clip.edits.opacity,
+                clip.edits.scale,
+                clip.edits.pos_x,
+                clip.edits.pos_y,
+            ));
+            for (&frame, cam) in &clip.edits.keyframes {
+                buf.push_str(&format!(
+                    "KEYFRAME|{frame}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{}\n",
+                    cam.yaw,
+                    cam.pitch,
+                    cam.fov,
+                    cam.roll,
+                    cam.correction,
+                    u8::from(cam.panorama),
+                ));
+            }
+        }
+    }
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("rdji.tmp");
+    if fs::write(&tmp, &buf).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, buf).with_context(|| format!("No se pudo guardar {}", path.display()))
+}
+
+pub fn load_project(path: &Path) -> Result<SavedProject> {
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("No se pudo leer el proyecto {}", path.display()))?;
+    let mut lines = raw.lines();
+    let first = lines.next().context("Archivo de proyecto vacío")?;
+    ensure!(first.trim() == MAGIC, "Formato de proyecto .rdji incompatible");
+
+    let mut media_paths = Vec::new();
+    let mut tracks: Vec<TimelineTrack> = Vec::new();
+    let mut playhead_sec = 0.0_f64;
+    let mut timeline_zoom = 1.0_f32;
+    let mut selected_clip_idx = None;
+    let mut preview_quality = PreviewQuality::Medium;
+    let mut backend = ComputeBackend::Auto;
+    let mut export_codec = ExportCodec::Auto;
+    let mut volume = 1.0_f32;
+    let mut stitch = StitchOptions::default();
+
+    let mut next_id = 1_u64;
+    let mut last_clip_loc: Option<(usize, usize)> = None;
+
+    for line in lines {
+        let parts: Vec<&str> = line.split('|').collect();
+        match parts.first().copied() {
+            Some("META") if parts.len() >= 9 => {
+                playhead_sec = parts[1].parse().unwrap_or(0.0);
+                timeline_zoom = parts[2].parse().unwrap_or(1.0);
+                selected_clip_idx = parts[3].parse::<isize>().ok().filter(|&v| v >= 0).map(|v| v as usize);
+                preview_quality = id_to_quality(parts[4].parse().unwrap_or(2));
+                backend = id_to_backend(parts[5].parse().unwrap_or(0));
+                export_codec = id_to_codec(parts[6].parse().unwrap_or(0));
+                volume = parts[7].parse().unwrap_or(1.0);
+                let st: Vec<&str> = parts[8].split(',').collect();
+                if st.len() >= 4 {
+                    stitch = StitchOptions {
+                        use_tangent: st[0] != "0",
+                        use_occlusion: st[1] != "0",
+                        use_seam_align: st[2] != "0",
+                        feather_tenths_deg: st[3].parse().unwrap_or(35),
+                    };
+                }
+            }
+            Some("MEDIA") if parts.len() >= 2 => {
+                media_paths.push(PathBuf::from(unescape(parts[1])));
+            }
+            Some("TRACK") if parts.len() >= 4 => {
+                tracks.push(TimelineTrack {
+                    name: unescape(parts[1]),
+                    hidden: parts[2] != "0",
+                    muted: parts[3] != "0",
+                    clips: Vec::new(),
+                });
+            }
+            Some("CLIP") if parts.len() >= 12 => {
+                let ti: usize = parts[1].parse().unwrap_or(0);
+                while tracks.len() <= ti {
+                    let num = tracks.len() + 1;
+                    tracks.push(TimelineTrack {
+                        name: format!("V{num}"),
+                        hidden: false,
+                        muted: false,
+                        clips: Vec::new(),
+                    });
+                }
+                let clip = TimelineClip {
+                    id: next_id,
+                    path: PathBuf::from(unescape(parts[11])),
+                    source_duration: parts[5].parse().unwrap_or(1.0),
+                    source_frames: parts[6].parse().unwrap_or(1),
+                    fps: parts[7].parse().unwrap_or(30.0),
+                    timeline_start: parts[2].parse().unwrap_or(0.0),
+                    in_time: parts[3].parse().unwrap_or(0.0),
+                    out_time: parts[4].parse().unwrap_or(1.0),
+                    edits: ClipEdits {
+                        aspect_index: parts[8].parse().unwrap_or(0),
+                        stabilization: id_to_stab(parts[9].parse().unwrap_or(3)),
+                        easing: parts[10].parse().unwrap_or(1),
+                        keyframes: BTreeMap::new(),
+                        volume: parts
+                            .get(12)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 2.0),
+                        limit_enabled: parts.get(13).is_some_and(|s| *s != "0"),
+                        limit_db: parts
+                            .get(14)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(-1.0)
+                            .clamp(-24.0, 0.0),
+                        reverb_mix: parts
+                            .get(15)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .clamp(0.0, 1.0),
+                        opacity: parts
+                            .get(16)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.0, 1.0),
+                        scale: parts
+                            .get(17)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(1.0)
+                            .clamp(0.15, 1.0),
+                        pos_x: parts
+                            .get(18)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .clamp(-1.0, 1.0),
+                        pos_y: parts
+                            .get(19)
+                            .and_then(|s| s.parse::<f32>().ok())
+                            .unwrap_or(0.0)
+                            .clamp(-1.0, 1.0),
+                    },
+                };
+                next_id += 1;
+                tracks[ti].clips.push(clip);
+                last_clip_loc = Some((ti, tracks[ti].clips.len() - 1));
+            }
+            Some("KEYFRAME") if parts.len() >= 8 => {
+                if let Some((ti, ci)) = last_clip_loc {
+                    let frame: u32 = parts[1].parse().unwrap_or(0);
+                    let cam = Camera {
+                        yaw: parts[2].parse().unwrap_or(0.0),
+                        pitch: parts[3].parse().unwrap_or(0.0),
+                        fov: parts[4].parse().unwrap_or(80.0),
+                        roll: parts[5].parse().unwrap_or(0.0),
+                        correction: parts[6].parse().unwrap_or(0.0),
+                        panorama: parts[7] != "0",
+                    };
+                    tracks[ti].clips[ci].edits.keyframes.insert(frame, cam);
+                }
+            }
+            Some("") | None => {}
+            Some(other) => bail!("Etiqueta desconocida en proyecto: {other}"),
+        }
+    }
+
+    let mut timeline = if tracks.is_empty() {
+        TimelineProject::new()
+    } else {
+        TimelineProject::from_parts(tracks, next_id)
+    };
+    for ti in 0..timeline.tracks.len() {
+        timeline.tracks[ti]
+            .clips
+            .sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+    }
+
+    Ok(SavedProject {
+        media_paths,
+        timeline,
+        playhead_sec,
+        timeline_zoom,
+        selected_clip_idx,
+        preview_quality,
+        backend,
+        export_codec,
+        volume,
+        stitch,
+    })
+}
+
+fn recent_store_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
+            return Some(PathBuf::from(local).join("ReverseDJI").join("recent_projects.txt"));
+        }
+    }
+    std::env::var_os("HOME").map(|home| {
+        PathBuf::from(home)
+            .join(".config")
+            .join("reversedji")
+            .join("recent_projects.txt")
+    })
+}
+
+fn same_path_ci(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+pub fn load_recent_projects() -> Vec<PathBuf> {
+    let Some(store) = recent_store_path() else {
+        return Vec::new();
+    };
+    let Ok(content) = fs::read_to_string(store) else {
+        return Vec::new();
+    };
+    content
+        .lines()
+        .map(|l| PathBuf::from(l.trim()))
+        .filter(|p| !p.as_os_str().is_empty() && p.is_file())
+        .take(MAX_RECENTS)
+        .collect()
+}
+
+pub fn record_recent_project(project_path: &Path) {
+    let Some(store) = recent_store_path() else {
+        return;
+    };
+    let mut items = load_recent_projects();
+    items.retain(|p| !same_path_ci(p, project_path));
+    items.insert(0, project_path.to_path_buf());
+    items.truncate(MAX_RECENTS);
+    if let Some(parent) = store.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body: String = items
+        .iter()
+        .map(|p| format!("{}\n", p.to_string_lossy()))
+        .collect();
+    let _ = fs::write(store, body);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct WorkspaceLayout {
+    pub library_width: f32,
+    pub inspector_width: f32,
+    pub timeline_height: f32,
+}
+
+fn layout_store_path() -> Option<PathBuf> {
+    recent_store_path().and_then(|p| p.parent().map(|dir| dir.join("layout.txt")))
+}
+
+pub fn load_workspace_layout() -> Option<WorkspaceLayout> {
+    let path = layout_store_path()?;
+    let raw = fs::read_to_string(path).ok()?;
+    parse_workspace_layout(&raw)
+}
+
+pub fn save_workspace_layout(layout: WorkspaceLayout) {
+    let Some(path) = layout_store_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body = format_workspace_layout(layout);
+    let tmp = path.with_extension("txt.tmp");
+    if fs::write(&tmp, &body).is_ok() && fs::rename(&tmp, &path).is_ok() {
+        return;
+    }
+    let _ = fs::remove_file(&tmp);
+    let _ = fs::write(path, body);
+}
+
+fn format_workspace_layout(layout: WorkspaceLayout) -> String {
+    format!(
+        "LAYOUT-V1|{:.1}|{:.1}|{:.1}\n",
+        layout.library_width.clamp(140.0, 720.0),
+        layout.inspector_width.clamp(170.0, 720.0),
+        layout.timeline_height.clamp(140.0, 720.0),
+    )
+}
+
+fn parse_workspace_layout(raw: &str) -> Option<WorkspaceLayout> {
+    let parts: Vec<&str> = raw.trim().split('|').collect();
+    if parts.first().copied() != Some("LAYOUT-V1") || parts.len() < 4 {
+        return None;
+    }
+    let library_width = parts[1].parse::<f32>().ok()?.clamp(140.0, 720.0);
+    let inspector_width = parts[2].parse::<f32>().ok()?.clamp(170.0, 720.0);
+    let timeline_height = parts[3].parse::<f32>().ok()?.clamp(140.0, 720.0);
+    if !library_width.is_finite() || !inspector_width.is_finite() || !timeline_height.is_finite() {
+        return None;
+    }
+    Some(WorkspaceLayout {
+        library_width,
+        inspector_width,
+        timeline_height,
+    })
+}
+
+pub fn clear_recent_projects() {
+    if let Some(store) = recent_store_path() {
+        let _ = fs::remove_file(store);
+    }
+}
+
+fn recovery_dir() -> Option<PathBuf> {
+    recent_store_path()
+        .and_then(|p| p.parent().map(|dir| dir.join("recovery")))
+}
+
+pub fn autosave_draft_path() -> Option<PathBuf> {
+    recovery_dir().map(|dir| dir.join("autoguardado.rdji"))
+}
+
+pub fn emergency_save_path(stem_hint: Option<&str>) -> Option<PathBuf> {
+    let dir = recovery_dir()?;
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let clean_stem: String = stem_hint
+        .unwrap_or("sin_guardar")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(32)
+        .collect();
+    let clean_stem = if clean_stem.is_empty() {
+        "sin_guardar".to_owned()
+    } else {
+        clean_stem
+    };
+    Some(dir.join(format!("emergencia_{clean_stem}_{secs}.rdji")))
+}
+
+pub fn prune_old_emergency_saves(keep: usize) {
+    let Some(dir) = recovery_dir() else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            let name = p.file_name()?.to_str()?;
+            if name.starts_with("emergencia_") && name.ends_with(".rdji") {
+                let mtime = e.metadata().ok()?.modified().ok().unwrap_or(UNIX_EPOCH);
+                Some((mtime, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, old) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(old);
+    }
+}
+
+fn pending_recovery_marker() -> Option<PathBuf> {
+    recovery_dir().map(|dir| dir.join("pending_recovery.txt"))
+}
+
+pub fn record_pending_recovery(path: &Path) {
+    let Some(marker) = pending_recovery_marker() else {
+        return;
+    };
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(marker, path.to_string_lossy().as_bytes());
+}
+
+pub fn load_pending_recovery() -> Option<PathBuf> {
+    let marker = pending_recovery_marker()?;
+    let text = fs::read_to_string(marker).ok()?;
+    let path = PathBuf::from(text.trim());
+    (!path.as_os_str().is_empty() && path.is_file()).then_some(path)
+}
+
+pub fn clear_pending_recovery() {
+    if let Some(marker) = pending_recovery_marker() {
+        let _ = fs::remove_file(marker);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_save_load_preserves_tracks_clips_keyframes_and_settings() {
+        let mut tl = TimelineProject::new();
+        let c1 = tl
+            .add_clip(0, PathBuf::from("D:\\CAM\\clip | 1.OSV"), 12.0, 360, 30.0, Some(0.0))
+            .unwrap();
+        tl.find_clip_mut(c1).unwrap().2.trim_left_to(1.5);
+        {
+            let (_, _, clip) = tl.find_clip_mut(c1).unwrap();
+            clip.edits.stabilization = Stabilization::Horizon;
+            clip.edits.volume = 1.45;
+            clip.edits.limit_enabled = true;
+            clip.edits.limit_db = -3.5;
+            clip.edits.reverb_mix = 0.35;
+            clip.edits.opacity = 0.72;
+            clip.edits.scale = 0.4;
+            clip.edits.pos_x = 0.8;
+            clip.edits.pos_y = -0.65;
+            clip.edits.keyframes.insert(
+                90,
+                Camera {
+                    yaw: 45.0,
+                    pitch: -10.0,
+                    fov: 110.0,
+                    roll: 5.0,
+                    correction: 0.3,
+                    panorama: true,
+                },
+            );
+        }
+
+        let proj = SavedProject {
+            media_paths: vec![PathBuf::from("D:\\CAM\\clip | 1.OSV")],
+            timeline: tl,
+            playhead_sec: 3.25,
+            timeline_zoom: 2.5,
+            selected_clip_idx: Some(0),
+            preview_quality: PreviewQuality::Original,
+            backend: ComputeBackend::Cuda,
+            export_codec: ExportCodec::HevcCpu,
+            volume: 0.75,
+            stitch: StitchOptions {
+                use_tangent: true,
+                use_occlusion: true,
+                use_seam_align: false,
+                feather_tenths_deg: 50,
+            },
+        };
+
+        let tmp = std::env::temp_dir().join(format!("reversedji-proj-{}.rdji", std::process::id()));
+        save_project(&tmp, &proj).unwrap();
+        let loaded = load_project(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded.media_paths, proj.media_paths);
+        assert!((loaded.playhead_sec - 3.25).abs() < 1e-4);
+        assert!((loaded.timeline_zoom - 2.5).abs() < 1e-3);
+        assert!(loaded.preview_quality == PreviewQuality::Original);
+        assert!(loaded.backend == ComputeBackend::Cuda);
+        assert!(loaded.export_codec == ExportCodec::HevcCpu);
+        assert_eq!(loaded.stitch.feather_tenths_deg, 50);
+        assert!(!loaded.stitch.use_seam_align);
+        assert_eq!(loaded.timeline.tracks.len(), 2);
+        let clip = &loaded.timeline.tracks[0].clips[0];
+        assert_eq!(clip.path, PathBuf::from("D:\\CAM\\clip | 1.OSV"));
+        assert!((clip.in_time - 1.5).abs() < 1e-4);
+        assert!(clip.edits.stabilization == Stabilization::Horizon);
+        assert!((clip.edits.volume - 1.45).abs() < 1e-4);
+        assert!(clip.edits.limit_enabled);
+        assert!((clip.edits.limit_db + 3.5).abs() < 1e-2);
+        assert!((clip.edits.reverb_mix - 0.35).abs() < 1e-3);
+        assert!((clip.edits.opacity - 0.72).abs() < 1e-3);
+        assert!((clip.edits.scale - 0.4).abs() < 1e-3);
+        assert!((clip.edits.pos_x - 0.8).abs() < 1e-3);
+        assert!((clip.edits.pos_y + 0.65).abs() < 1e-3);
+        let kf = clip.edits.keyframes.get(&90).unwrap();
+        assert!((kf.yaw - 45.0).abs() < 1e-3);
+        assert!(kf.panorama);
+        assert!(!tmp.with_extension("rdji.tmp").exists());
+    }
+
+    #[test]
+    fn emergency_save_path_formats_clean_filenames() {
+        let path = emergency_save_path(Some("clip 360:test")).unwrap();
+        let fname = path.file_name().unwrap().to_string_lossy();
+        assert!(fname.starts_with("emergencia_clip_360_test_"));
+        assert!(fname.ends_with(".rdji"));
+        assert!(autosave_draft_path().is_some());
+    }
+
+    #[test]
+    fn workspace_layout_serializes_and_parses_roundtrip() {
+        let layout = WorkspaceLayout {
+            library_width: 284.5,
+            inspector_width: 312.0,
+            timeline_height: 268.5,
+        };
+        let encoded = format_workspace_layout(layout);
+        let parsed = parse_workspace_layout(&encoded).unwrap();
+        assert!((parsed.library_width - 284.5).abs() < 0.2);
+        assert!((parsed.inspector_width - 312.0).abs() < 0.2);
+        assert!((parsed.timeline_height - 268.5).abs() < 0.2);
+    }
+}

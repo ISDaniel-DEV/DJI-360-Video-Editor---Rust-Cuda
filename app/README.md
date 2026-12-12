@@ -4,15 +4,26 @@ Reproduce las dos pistas HEVC de una grabación DJI Osmo 360 en un mismo reloj. 
 
 ## Abrir en Windows
 
-La compilación release actual está en `target/release/reversedji.exe` (y compilaciones previas en `target/editor-audio/release/reversedji.exe`). Usa **Importar OSV** o arrastra un archivo a la ventana. También se puede pasar la ruta como argumento.
+La compilación release actual está en `target/release/reversedji.exe` (o `target/autosave/release/reversedji.exe` en la última compilación). Puedes arrastrar los bordes de **Medios**, **Inspector** y **Línea de tiempo** para cambiar libremente su tamaño y la app conservará esa distribución automáticamente al reiniciar (`%LOCALAPPDATA%\ReverseDJI\layout.txt`). Al abrirse, la app detecta automáticamente archivos `.OSV` en discos conectados (`DCIM\`, `DJI\`, `Videos\`, raíz de unidades `D:`–`Z:`), carpetas de usuario y `samples/`, extrayendo al instante la portada JPEG (`covr`) embebida en cada `.OSV`.
 
-- El panel **Medios** conserva los clips importados durante la sesión. Selecciona una miniatura para volver a abrir ese clip.
-- Usa los controles bajo el visor o la barra espaciadora para reproducir y pausar.
-- En **Inspector → Vista** puedes alternar entre **Reencuadre** y **Esfera**, gestionar keyframes y ajustar **Costura y calibración** (`Corrección tangencial`, `Máscara de oclusión` y `Suavizado de costura`).
-- En **Inspector → Movimiento** selecciona la estabilización IMU (`Desactivada`, `Suavizar movimiento`, `Nivelar horizonte`, `Dirección fija`) o el seguimiento de sujeto.
-- En **Inspector → Clip** selecciona la **Aceleración GPU** (`Automático`, `CUDA (NVIDIA)`, `GPU Portátil (wgpu)` o `CPU`), el **Códec de exportación** (`H.264`/`HEVC` CPU o `NVENC`), el rango de exportación y el volumen.
-- **Exportar MP4** funciona tanto en modo **Reencuadre** como en modo **Esfera** (exporta equirectangular 360° con átomos espaciales `st3d`/`sv3d`).
-- Arrastra sobre la imagen o usa las flechas para girar.
+- En el panel **Medios**, pulsa **`+ Importar`** (o `Ctrl+O`) para abrir una ventana independiente con las **imágenes de portada**, duración, carpeta y tamaño de cada `.OSV` detectado (búsqueda, selección múltiple o doble clic, **`+ Carpeta`**, **`Actualizar`** y **`Archivo…`**). También puedes arrastrar archivos o carpetas `.OSV` directamente a la ventana.
+- En la barra del **Visor 360°** (y en **Inspector → Clip**) puedes elegir la **Calidad de vista previa** (`Original (nativo)`, `Alta · 864p`, `Media · 640p` predeterminada o `Baja · 432p`) para ajustar nitidez o reducir la carga del ordenador manteniendo la exportación final sin pérdida. En GPUs NVIDIA, tanto la decodificación/escalado (`scale_cuda` → `NV12` directo a VRAM *pinned*, sin conversión `rgb24` en CPU) como la proyección y mezcla de costura corren directamente sobre el plano `Y+UV` en GPU.
+- En **Inspector → Vista → Costura y calibración** están activadas por defecto **Corrección tangencial (p1, p2)** y **Alineación y color en costura** mediante mezcla en **2 bandas de frecuencia** (`14°` en color/exposición y suavizado configurable en detalle, predeterminado `3.5°`); **Máscara de oclusión** queda opcional con transición suave (`0.001`) para evitar cortes negros en el nadir.
+- **Proyectos `.rdji`, autoguardado y Proyectos recientes**:
+  - En la barra superior usa **Proyecto** (**Guardar · `Ctrl+S`**, **Guardar como… · `Ctrl+Shift+S`**, **Abrir proyecto…**, **Proyectos recientes**) o el botón rápido **Guardar** para guardar todas las pistas, recortes, keyframes, vista previa, backend GPU, códec, volumen, limitador, reverb y costura en un archivo `.rdji`.
+  - **Autoguardado por cada cambio y guardado de emergencia**: cada edición completada se guarda automáticamente (sobre el `.rdji` abierto o en `%LOCALAPPDATA%\ReverseDJI\recovery\autoguardado.rdji` si aún está sin guardar). Si cierras sin guardar, genera un `.rdji` de emergencia en **Proyectos recientes** y muestra **Recuperar proyecto** al abrir la app.
+  - Al iniciar sin vídeo abierto, los últimos **Proyectos recientes** aparecen directamente en el lienzo central; también puedes abrir un `.rdji` arrastrándolo a la ventana o pasándolo por línea de comandos.
+- Haz clic en una miniatura de **Medios** para previsualizarla, pulsa `+` para añadirla o **arrástrala directamente a cualquier pista** de la línea de tiempo (arrastrar más arriba o más abajo de las pistas actuales crea una nueva pista automáticamente).
+- En la **línea de tiempo multipista (`V1`, `V2`, ...)** puedes:
+  - Colocar clips en paralelo o secuencia y **mover un clip más arriba o más abajo** de los límites para crear pistas nuevas automáticamente (además de usar `+ Pista`).
+  - Arrastrar los bordes izquierdo/derecho de cada clip para **recortar (`In`/`Out`)**, mover un clip a lo largo de su pista o entre pistas, **ver la forma de onda de sonido y arrastrar la línea horizontal de volumen** arriba/abajo (estilo CapCut, con lectura en **`dB`** y `%`), o pulsar en cualquier zona vacía de la línea de tiempo/regla para **deseleccionar** el clip activo.
+  - Pulsar **Cortar (`B` / `S`)** para dividir un clip en la posición del cabezal, **`Q`** para cortar y borrar toda la parte previa al cabezal, **`W`** para cortar y borrar todo lo restante después del cabezal, **`Eliminar` (`Supr`/`Retroceso`)** para quitar el clip seleccionado, y **`Ctrl+Z` / `Ctrl+Y` (`Ctrl+Shift+Z`)** (o `↶` / `↷`) para **deshacer y rehacer** ediciones.
+  - Usar `V` y `A` en la cabecera de cada pista para ocultar vídeo o silenciar audio, `+ Pista` para añadir más líneas y `-`/`+` o `Ctrl+Rueda` para hacer zoom.
+- Usa los controles bajo el visor o la barra espaciadora para reproducir y pausar la línea de tiempo completa; pulsa o mantén **Flecha Izquierda / Derecha** para retroceder o avanzar por fracciones de tiempo (**`0.1 s`**, o **`1.0 s`** con `Shift + Flecha`).
+- En **Inspector → Clip** también puedes ajustar con precisión el inicio y la duración del clip seleccionado (**Recorte del clip seleccionado**), seleccionar la **Aceleración GPU** (`Automático`, `CUDA (NVIDIA)`, `GPU Portátil (wgpu)` o `CPU`), consultar el tiempo de render en ms/fps, pulsar **Comparar CPU vs wgpu vs CUDA** y elegir el **Códec de exportación** (`H.264`/`HEVC` CPU o `NVENC`).
+- En **Inspector → Audio** puedes controlar la ganancia del clip y el volumen maestro en **decibelios (`dB`)**, silenciar pista o clip, ver el pico del clip en dBFS, **normalizar el pico al techo** con un clic, activar el **limitador de intensidad máxima (`-24.0 dB` a `0.0 dB`)** y añadir **Reverb estéreo (`0%–100%` / `Seco`, `Sala`, `Amplio`)** aplicado en reproducción en vivo y exportación MP4 (`aecho` + `alimiter`).
+- **Exportar MP4** renderiza la línea de tiempo completa multipista/multiclip tanto en **Reencuadre** como en **Esfera** (equirectangular 360° con átomos espaciales `st3d`/`sv3d`), respetando recortes, keyframes, estabilización IMU y pistas de audio.
+- Arrastra sobre la imagen o usa `Arriba`/`Abajo` y `Alt + Izquierda/Derecha` para girar la cámara.
 - Usa la rueda o el **Inspector** para ajustar giro, inclinación y campo de visión.
 - Pulsa **Centrar cámara** o `R` para recuperar la vista inicial.
 - Pulsa `Ctrl+O` para abrir otro archivo.
@@ -32,11 +43,9 @@ La compilación de Windows de este workspace se hizo con Rust `x86_64-pc-windows
 
 ## Alcance del visor
 
-- Validado con `OSV-001`, con pistas de 3840 × 3840 y calibración del mismo tamaño. Las pistas con un tamaño distinto al de la calibración requieren validar su conversión de coordenadas.
-- FFmpeg decodifica y entrega las dos lentes juntas a resolución de previsualización. El visor exige pistas con cadencia fija, misma temporización y sin desplazamientos de composición. La proyección radial y el blending angular se ejecutan en CPU.
-- La costura es provisional. La corrección tangencial y la máscara de oclusión están pendientes de validación.
-- La pista original se reproduce en el dispositivo de sonido predeterminado. Cambiar la orientación de la cámara conserva la mezcla del archivo. La estabilización, los keyframes, la exportación y los backends CUDA y wgpu son hitos posteriores.
-- La línea de tiempo contiene un clip activo para reproducir y buscar fotogramas. Los cortes y el montaje de varias pistas son hitos posteriores.
+- Validado con `OSV-001` (`3840×3840`) y `OSV-002` (`3000×3000`, modo 6K con sensor crop).
+- La proyección esférico-plana, la estabilización IMU y la mezcla de costura corren de forma seleccionable en `CUDA`, `wgpu` o `CPU`. Quedan pendientes los LUT D-Log M y la compensación radiométrica `YCrCb` multibanda.
+- La línea de tiempo soporta múltiples pistas (`V1`, `V2`, `+ Pista`), arrastrar y soltar clips, recorte (`In`/`Out`), división (`S`), movimiento entre pistas y exportación MP4 multipista con mezcla de audio.
 
 ## Verificar búsqueda con OSV-001
 

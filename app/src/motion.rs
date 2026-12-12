@@ -4,6 +4,10 @@ pub struct Rotation([f32; 4]);
 impl Rotation {
     pub const IDENTITY: Self = Self([1.0, 0.0, 0.0, 0.0]);
 
+    pub fn raw(self) -> [f32; 4] {
+        self.0
+    }
+
     pub fn from_dji_fields(w: f32, x: f32, y: f32, z: f32) -> Option<Self> {
         // The fused samples use file order xyzw and different axes from cam_extri_q.
         // See docs/reverse/stitching-projection/reframe-and-motion.md.
@@ -58,10 +62,10 @@ fn dot(a: [f32; 4], b: [f32; 4]) -> f32 {
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Stabilization {
-    #[default]
     Off,
     Smooth,
     Horizon,
+    #[default]
     Direction,
 }
 
@@ -127,5 +131,15 @@ impl Motion {
             Stabilization::Direction => self.heading,
         };
         current.inverse().compose(target)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_stabilization_is_direction_lock() {
+        assert!(Stabilization::default() == Stabilization::Direction);
     }
 }

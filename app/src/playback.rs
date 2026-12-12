@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -8,8 +9,10 @@ use eframe::egui;
 
 use crate::{
     audio::Audio,
-    osv::{Clip, Decoder, Source},
+    osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame},
 };
+
+const HISTORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
 
 pub struct Document {
     pub path: PathBuf,
@@ -21,6 +24,10 @@ pub struct Document {
     pub seek_to: Option<u32>,
     pub audio_error: Option<String>,
     decoder: Option<Decoder>,
+    decoder_lenses: [crate::projection::Lens; 2],
+    decoder_next_frame: u32,
+    history: VecDeque<(u32, VideoFrame)>,
+    history_bytes: usize,
     deadline: Instant,
     audio: Option<Audio>,
     drain_until: Option<Instant>,
@@ -38,7 +45,7 @@ mod tests {
     ) -> Result<()> {
         let timeout = Instant::now() + Duration::from_secs(15);
         while !ready(doc) {
-            doc.tick(ctx, false, 0.0)?;
+            doc.tick(ctx, false, 0.0, None, 0.0)?;
             anyhow::ensure!(
                 doc.audio_error.is_none(),
                 "{}",
@@ -93,16 +100,85 @@ mod tests {
         assert!(doc.audio.is_none());
         Ok(())
     }
+
+    #[test]
+    #[ignore = "diagnostico de reproduccion con OSV largo de 10 GB"]
+    fn long_10gb_osv_opens_plays_and_seeks_without_error() -> Result<()> {
+        let path: PathBuf = std::env::var_os("REVERSE_DJI_TEST_OSV_LONG")
+            .unwrap_or_else(|| "D:\\DCIM\\CAM_001\\CAM_20260725181741_0035_D.OSV".into())
+            .into();
+        let ctx = egui::Context::default();
+        let t0 = Instant::now();
+        eprintln!("DIAG: opening Original {}", path.display());
+        let mut doc = Document::open_with_quality(path.clone(), PreviewQuality::Original, &ctx)?;
+        eprintln!(
+            "DIAG: opened in {:.2}s frames={} fps={:.2} motion={}",
+            t0.elapsed().as_secs_f64(),
+            doc.source.timing.frames,
+            1.0 / doc.source.timing.seconds(1),
+            doc.source.motion.is_some()
+        );
+        let tw = Instant::now();
+        let wf = crate::waveform::AudioWaveform::extract(&path)?;
+        eprintln!(
+            "DIAG: waveform in {:.2}s peaks={}",
+            tw.elapsed().as_secs_f64(),
+            wf.as_ref().map_or(0, |w| w.peaks.len())
+        );
+
+        let mut engine = crate::backend::BackendEngine::new(crate::backend::ComputeBackend::Auto);
+        doc.toggle(&ctx)?;
+        let play_start = Instant::now();
+        let mut rendered_frames = 0_u32;
+        while play_start.elapsed() < Duration::from_secs(6) {
+            if doc.tick(&ctx, false, 1.0, None, 0.0)? {
+                let _ = engine.render_rgba(
+                    &doc.clip,
+                    doc.frame_token,
+                    crate::projection::Camera::default(),
+                    crate::motion::Rotation::IDENTITY,
+                    crate::projection::StitchOptions::default(),
+                    1280,
+                    720,
+                );
+                rendered_frames += 1;
+            }
+            if let Some(err) = &doc.audio_error {
+                anyhow::bail!("Audio error during playback: {err}");
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        eprintln!("DIAG: played 6s Original rendered_frames={rendered_frames} frame={}", doc.frame);
+        let mid = doc.source.timing.frames / 2;
+        doc.seek(mid, &ctx)?;
+        wait_for(&mut doc, &ctx, |d| d.seek_to.is_none())?;
+        eprintln!("DIAG: sought to mid={mid} current={}", doc.frame);
+        Ok(())
+    }
 }
 
 impl Document {
+    #[cfg(test)]
     pub fn open(path: PathBuf, ctx: &egui::Context) -> Result<Self> {
-        let source = Source::open(&path)?;
+        Self::open_with_quality(path, PreviewQuality::High, ctx)
+    }
+
+    pub fn open_with_quality(
+        path: PathBuf,
+        quality: PreviewQuality,
+        ctx: &egui::Context,
+    ) -> Result<Self> {
+        let source = Source::open_with_quality(&path, quality)?;
         let wake = ctx.clone();
         let decoder = source.decoder(&path, 0, move || wake.request_repaint())?;
+        let first_frame = decoder.first()?;
+        let mut history = VecDeque::new();
+        let bytes = first_frame.byte_size();
+        history.push_back((0, first_frame.clone()));
+        let decoder_lenses = source.lenses;
         let clip = Clip {
             lenses: source.lenses,
-            frame: decoder.first()?,
+            frame: first_frame,
         };
         Ok(Self {
             path,
@@ -114,16 +190,122 @@ impl Document {
             seek_to: None,
             audio_error: None,
             decoder: Some(decoder),
+            decoder_lenses,
+            decoder_next_frame: 1,
+            history,
+            history_bytes: bytes,
             deadline: Instant::now(),
             audio: None,
             drain_until: None,
         })
     }
 
+    fn record_history(&mut self, frame_idx: u32, frame: &VideoFrame) {
+        if let Some(pos) = self.history.iter().position(|(f, _)| *f == frame_idx) {
+            if let Some((_, old)) = self.history.remove(pos) {
+                self.history_bytes = self.history_bytes.saturating_sub(old.byte_size());
+            }
+        }
+        let sz = frame.byte_size();
+        while !self.history.is_empty() && self.history_bytes + sz > HISTORY_BUDGET_BYTES {
+            if let Some((_, evicted)) = self.history.pop_front() {
+                self.history_bytes = self.history_bytes.saturating_sub(evicted.byte_size());
+            }
+        }
+        self.history.push_back((frame_idx, frame.clone()));
+        self.history_bytes += sz;
+    }
+
+    pub fn set_preview_quality(
+        &mut self,
+        quality: PreviewQuality,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        let was_playing = self.playing;
+        let current = self.frame;
+        self.pause();
+        self.source.set_preview_quality(quality);
+        self.decoder = None;
+        self.seek_to = None;
+        self.history.clear();
+        self.history_bytes = 0;
+        self.seek(current, ctx)?;
+        if was_playing {
+            self.playing = true;
+            self.deadline = Instant::now() + self.source.timing.period();
+        }
+        Ok(())
+    }
+
+    pub fn would_respawn_decoder(&self, frame: u32) -> bool {
+        let frame = frame.min(self.source.timing.frames.saturating_sub(1));
+        if self.history.iter().any(|(f, _)| *f == frame) {
+            return false;
+        }
+        if !self.playing
+            && self.decoder.is_some()
+            && frame >= self.decoder_next_frame
+            && frame <= self.decoder_next_frame.saturating_add(24)
+        {
+            return false;
+        }
+        true
+    }
+
     pub fn seek(&mut self, frame: u32, ctx: &egui::Context) -> Result<()> {
+        let frame = frame.min(self.source.timing.frames.saturating_sub(1));
+        if !self.playing
+            && self.clip.lenses[0].dimensions == self.source.lenses[0].dimensions
+            && (self.seek_to == Some(frame) || (self.seek_to.is_none() && self.frame == frame))
+        {
+            if self.seek_to.is_some() {
+                ctx.request_repaint();
+            }
+            return Ok(());
+        }
         self.audio = None;
         self.audio_error = None;
         self.drain_until = None;
+
+        if let Some(cached) = self
+            .history
+            .iter()
+            .rev()
+            .find(|(f, _)| *f == frame)
+            .map(|(_, v)| v.clone())
+        {
+            self.clip.lenses = self.source.lenses;
+            self.clip.frame = cached;
+            self.frame = frame;
+            self.frame_token = self.frame_token.wrapping_add(1);
+            self.seek_to = None;
+            if self.playing && self.decoder_next_frame != frame.saturating_add(1) {
+                let next = frame.saturating_add(1).min(self.source.timing.frames);
+                self.decoder = None;
+                if next < self.source.timing.frames {
+                    let wake = ctx.clone();
+                    self.decoder = Some(
+                        self.source
+                            .decoder(&self.path, next, move || wake.request_repaint())?,
+                    );
+                    self.decoder_lenses = self.source.lenses;
+                    self.decoder_next_frame = next;
+                }
+            }
+            return Ok(());
+        }
+
+        // Reuse the open decoder when stepping forward within a short window
+        if !self.playing
+            && self.decoder.is_some()
+            && frame >= self.decoder_next_frame
+            && frame <= self.decoder_next_frame.saturating_add(24)
+        {
+            self.seek_to = Some(frame);
+            ctx.request_repaint();
+            return Ok(());
+        }
+
         self.decoder = None;
         self.seek_to = None;
         let wake = ctx.clone();
@@ -131,6 +313,8 @@ impl Document {
             self.source
                 .decoder(&self.path, frame, move || wake.request_repaint())?,
         );
+        self.decoder_lenses = self.source.lenses;
+        self.decoder_next_frame = frame;
         self.seek_to = Some(frame);
         Ok(())
     }
@@ -142,8 +326,19 @@ impl Document {
             if self.seek_to.is_none() {
                 if self.frame == self.source.timing.frames - 1 {
                     self.seek(0, ctx)?;
-                } else if self.decoder.is_none() {
-                    self.seek(self.frame, ctx)?;
+                } else if self.decoder.is_none()
+                    || self.decoder_next_frame != self.frame.saturating_add(1)
+                {
+                    let resume_from = self.frame;
+                    self.decoder = None;
+                    let wake = ctx.clone();
+                    self.decoder = Some(
+                        self.source
+                            .decoder(&self.path, resume_from, move || wake.request_repaint())?,
+                    );
+                    self.decoder_lenses = self.source.lenses;
+                    self.decoder_next_frame = resume_from;
+                    self.seek_to = Some(resume_from);
                 }
             }
             self.playing = true;
@@ -160,7 +355,14 @@ impl Document {
         }
     }
 
-    pub fn tick(&mut self, ctx: &egui::Context, scrubbing: bool, volume: f32) -> Result<bool> {
+    pub fn tick(
+        &mut self,
+        ctx: &egui::Context,
+        scrubbing: bool,
+        volume: f32,
+        limit_ceiling: Option<f32>,
+        reverb_mix: f32,
+    ) -> Result<bool> {
         let now = Instant::now();
         let seeking = self.seek_to.is_some();
         let timing = self.source.timing;
@@ -190,10 +392,12 @@ impl Document {
         let target = if seeking {
             self.seek_to.unwrap()
         } else if let Some(audio) = &self.audio {
-            // Let the device queue a short lead, then hold audio if the paired video falls behind.
+            // Allow a 1.5s time-based audio lead so transient frame spikes never starve WASAPI regardless of clip FPS.
             audio.drive(
                 volume,
-                timing.seconds(self.frame.saturating_add(3).min(timing.frames)),
+                limit_ceiling,
+                reverb_mix,
+                (timing.seconds(self.frame) + 1.5).min(end),
                 end,
             );
             if self.frame == last && (audio.ended() || audio.submitted() >= end - 0.000_1) {
@@ -227,16 +431,26 @@ impl Document {
         };
 
         let mut changed = false;
-        while seeking && !changed || self.frame < target {
+        while self.seek_to.is_some() || self.frame < target {
             let Some(decoder) = &self.decoder else {
                 break;
             };
             match decoder.poll() {
                 Ok(Some(frame)) => {
+                    let f_idx = self.decoder_next_frame;
+                    self.decoder_next_frame += 1;
+                    self.record_history(f_idx, &frame);
+                    self.clip.lenses = self.decoder_lenses;
                     self.clip.frame = frame;
-                    self.frame = self.seek_to.take().unwrap_or(self.frame + 1);
+                    self.frame = f_idx;
                     self.frame_token = self.frame_token.wrapping_add(1);
                     changed = true;
+                    if let Some(goal) = self.seek_to {
+                        if f_idx >= goal {
+                            self.seek_to = None;
+                            break;
+                        }
+                    }
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -254,7 +468,7 @@ impl Document {
         }
         if self.playing || self.seek_to.is_some() {
             ctx.request_repaint_after(if self.audio.is_none() && changed && !seeking {
-                self.deadline - now
+                self.deadline.saturating_duration_since(now)
             } else {
                 Duration::from_millis(12)
             });

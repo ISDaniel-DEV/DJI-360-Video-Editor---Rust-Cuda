@@ -1,10 +1,9 @@
 use std::borrow::Cow;
 
 use anyhow::{Context, Result};
-use image::RgbImage;
 use wgpu::util::DeviceExt;
 
-use crate::{backend::rgb_to_packed_u32, projection::GpuParams};
+use crate::{backend::rgb_to_packed_u32, osv::VideoFrame, projection::GpuParams};
 
 const SHADER_WGSL: &str = r#"
 struct GpuLens {
@@ -26,6 +25,7 @@ struct Params {
     stitch: vec4<f32>,
     stitch_flags: vec4<u32>,
     lenses: array<GpuLens, 2>,
+    seam_gain: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -33,6 +33,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read_write> dst_pixels: array<u32>;
 
 const PI: f32 = 3.14159265358979323846;
+const LOW_FEATHER_RAD: f32 = 0.2443461;
+const EDGE_FADE_RAD: f32 = 0.02617994;
 
 fn camera_ray(x: f32, y: f32, aspect: f32, scale: f32, correction: f32, panorama: bool) -> vec3<f32> {
     if (panorama) {
@@ -82,10 +84,10 @@ fn is_occluded(lens: GpuLens, count: u32, u: f32, v: f32) -> bool {
     return inside;
 }
 
-fn project_lens(lens: GpuLens, ray: vec3<f32>, occ_count: u32) -> vec3<f32> {
+fn project_lens(lens: GpuLens, ray: vec3<f32>, occ_count: u32) -> vec4<f32> {
     let z = dot(lens.row2.xyz, ray);
     if (z <= params.stitch.x) {
-        return vec3<f32>(0.0, 0.0, 0.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     let lx = dot(lens.row0.xyz, ray);
     let ly = dot(lens.row1.xyz, ray);
@@ -116,14 +118,15 @@ fn project_lens(lens: GpuLens, ray: vec3<f32>, occ_count: u32) -> vec3<f32> {
     let max_x = f32(params.dims.z - 1u);
     let max_y = f32(params.dims.w - 1u);
     if (u < 0.0 || u > max_x || v < 0.0 || v > max_y) {
-        return vec3<f32>(0.0, 0.0, 0.0);
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
+    var occ_w = 1.0;
     if (params.stitch_flags.y != 0u && is_occluded(lens, occ_count, u, v)) {
-        return vec3<f32>(0.0, 0.0, 0.0);
+        occ_w = 0.001;
     }
-    let t = clamp((params.stitch.y - theta) / params.stitch.z, 0.0, 1.0);
-    let weight = t * t * (3.0 - 2.0 * t);
-    return vec3<f32>(u, v, weight);
+    let t = clamp((params.stitch.y - theta) / EDGE_FADE_RAD, 0.0, 1.0);
+    let edge_w = t * t * (3.0 - 2.0 * t) * occ_w;
+    return vec4<f32>(u, v, theta, edge_w);
 }
 
 fn unpack_rgb(packed: u32) -> vec3<f32> {
@@ -132,6 +135,10 @@ fn unpack_rgb(packed: u32) -> vec3<f32> {
         f32((packed >> 8u) & 0xFFu),
         f32((packed >> 16u) & 0xFFu),
     );
+}
+
+fn read_u8(byte_idx: u32) -> f32 {
+    return f32((src_pixels[byte_idx >> 2u] >> ((byte_idx & 3u) * 8u)) & 0xFFu);
 }
 
 fn sample_bilinear(u: f32, v: f32, lens_idx: u32) -> vec3<f32> {
@@ -146,6 +153,55 @@ fn sample_bilinear(u: f32, v: f32, lens_idx: u32) -> vec3<f32> {
     let right = min(x + 1u, lw - 1u) + offset;
     let below = min(y + 1u, lh - 1u);
     let x0 = x + offset;
+    if (params.basis_forward.w > 0.5) {
+        let y00 = read_u8(y * stride + x0);
+        let y10 = read_u8(y * stride + right);
+        let y01 = read_u8(below * stride + x0);
+        let y11 = read_u8(below * stride + right);
+        let yf = (y00 * (1.0 - dx) + y10 * dx) * (1.0 - dy) + (y01 * (1.0 - dx) + y11 * dx) * dy;
+
+        let cw = max(lw / 2u, 1u);
+        let ch = max(lh / 2u, 1u);
+        let lens_uv_x = lens_idx * cw;
+        let cu = clamp(u * 0.5, 0.0, f32(cw - 1u));
+        let cv = clamp(v * 0.5, 0.0, f32(ch - 1u));
+        let cx0 = u32(cu);
+        let cy0 = u32(cv);
+        let cdx = cu - f32(cx0);
+        let cdy = cv - f32(cy0);
+        let cx1 = min(cx0 + 1u, cw - 1u);
+        let cy1 = min(cy0 + 1u, ch - 1u);
+        let uv_base = stride * lh;
+        let r0 = uv_base + cy0 * stride;
+        let r1 = uv_base + cy1 * stride;
+        let px0 = (lens_uv_x + cx0) * 2u;
+        let px1 = (lens_uv_x + cx1) * 2u;
+
+        let u00 = read_u8(r0 + px0);
+        let u10 = read_u8(r0 + px1);
+        let u01 = read_u8(r1 + px0);
+        let u11 = read_u8(r1 + px1);
+        let uf = (u00 * (1.0 - cdx) + u10 * cdx) * (1.0 - cdy) + (u01 * (1.0 - cdx) + u11 * cdx) * cdy;
+
+        let v00 = read_u8(r0 + px0 + 1u);
+        let v10 = read_u8(r0 + px1 + 1u);
+        let v01 = read_u8(r1 + px0 + 1u);
+        let v11 = read_u8(r1 + px1 + 1u);
+        let vf = (v00 * (1.0 - cdx) + v10 * cdx) * (1.0 - cdy) + (v01 * (1.0 - cdx) + v11 * cdx) * cdy;
+
+        let ys = (yf - 16.0) * 1.1643836;
+        let cb = uf - 128.0;
+        let cr = vf - 128.0;
+        return clamp(
+            vec3<f32>(
+                ys + 1.7927411 * cr,
+                ys - 0.2132486 * cb - 0.5329093 * cr,
+                ys + 2.1124018 * cb,
+            ),
+            vec3<f32>(0.0),
+            vec3<f32>(255.0),
+        );
+    }
     let tl = unpack_rgb(src_pixels[y * stride + x0]);
     let tr = unpack_rgb(src_pixels[y * stride + right]);
     let bl = unpack_rgb(src_pixels[below * stride + x0]);
@@ -153,6 +209,29 @@ fn sample_bilinear(u: f32, v: f32, lens_idx: u32) -> vec3<f32> {
     let top = tl * (1.0 - dx) + tr * dx;
     let bottom = bl * (1.0 - dx) + br * dx;
     return top * (1.0 - dy) + bottom * dy;
+}
+
+fn sample_lowpass(u: f32, v: f32, lens_idx: u32, bs: f32) -> vec3<f32> {
+    let max_x = f32(params.dims.z - 1u);
+    let max_y = f32(params.dims.w - 1u);
+    let a = sample_bilinear(max(u - bs, 0.0), v, lens_idx);
+    let b = sample_bilinear(min(u + bs, max_x), v, lens_idx);
+    let c = sample_bilinear(u, max(v - bs, 0.0), lens_idx);
+    let d = sample_bilinear(u, min(v + bs, max_y), lens_idx);
+    return (a + b + c + d) * 0.25;
+}
+
+fn apply_gain(rgb: vec3<f32>, is_lens0: bool, fade: f32) -> vec3<f32> {
+    if (params.stitch.w <= 0.5 || fade <= 0.0) {
+        return rgb;
+    }
+    let goal = select(params.seam_gain.xyz, vec3<f32>(1.0) / params.seam_gain.xyz, is_lens0);
+    return rgb * (vec3<f32>(1.0) + (goal - vec3<f32>(1.0)) * fade);
+}
+
+fn smooth01(x: f32) -> f32 {
+    let c = clamp(x, 0.0, 1.0);
+    return c * c * (3.0 - 2.0 * c);
 }
 
 @compute @workgroup_size(16, 16, 1)
@@ -177,21 +256,49 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s0 = project_lens(params.lenses[0], ray, params.stitch_flags.z);
     let s1 = project_lens(params.lenses[1], ray, params.stitch_flags.w);
 
-    var total = 0.0;
-    var sum = vec3<f32>(0.0, 0.0, 0.0);
-    if (s0.z > 0.0) {
-        sum = sum + sample_bilinear(s0.x, s0.y, 0u) * s0.z;
-        total = total + s0.z;
-    }
-    if (s1.z > 0.0) {
-        sum = sum + sample_bilinear(s1.x, s1.y, 1u) * s1.z;
-        total = total + s1.z;
-    }
     var r = 13u;
     var g = 17u;
     var b = 22u;
-    if (total > 0.0) {
-        let out_c = round(sum / total);
+    if (s0.w > 0.0 && s1.w > 0.0) {
+        let d = s1.z - s0.z;
+        let low_feather = max(params.stitch.z, LOW_FEATHER_RAD);
+        let s_high = smooth01(0.5 + 0.5 * d / params.stitch.z);
+        let s_low = smooth01(0.5 + 0.5 * d / low_feather);
+        let wh0 = s_high * s0.w;
+        let wh1 = (1.0 - s_high) * s1.w;
+        let wl0 = s_low * s0.w;
+        let wl1 = (1.0 - s_low) * s1.w;
+        let tot_h = wh0 + wh1;
+        let tot_l = wl0 + wl1;
+        let w_low_eff = select(0.5, wl0 / tot_l, tot_l > 0.0);
+        let w_high_eff = select(0.5, wh0 / tot_h, tot_h > 0.0);
+        let fade = 4.0 * w_low_eff * (1.0 - w_low_eff);
+
+        let c0 = apply_gain(sample_bilinear(s0.x, s0.y, 0u), true, fade);
+        let c1 = apply_gain(sample_bilinear(s1.x, s1.y, 1u), false, fade);
+
+        var out_c = c0 * w_high_eff + c1 * (1.0 - w_high_eff);
+        if (w_low_eff > 0.005 && w_low_eff < 0.995) {
+            let bs = params.seam_gain.w;
+            let l0 = apply_gain(sample_lowpass(s0.x, s0.y, 0u, bs), true, fade);
+            let l1 = apply_gain(sample_lowpass(s1.x, s1.y, 1u, bs), false, fade);
+            let h0 = c0 - l0;
+            let h1 = c1 - l1;
+            let low = l0 * w_low_eff + l1 * (1.0 - w_low_eff);
+            let high = h0 * w_high_eff + h1 * (1.0 - w_high_eff);
+            out_c = low + high;
+        }
+        let rounded = round(out_c);
+        r = u32(clamp(rounded.x, 0.0, 255.0));
+        g = u32(clamp(rounded.y, 0.0, 255.0));
+        b = u32(clamp(rounded.z, 0.0, 255.0));
+    } else if (s0.w > 0.0) {
+        let out_c = round(sample_bilinear(s0.x, s0.y, 0u));
+        r = u32(clamp(out_c.x, 0.0, 255.0));
+        g = u32(clamp(out_c.y, 0.0, 255.0));
+        b = u32(clamp(out_c.z, 0.0, 255.0));
+    } else if (s1.w > 0.0) {
+        let out_c = round(sample_bilinear(s1.x, s1.y, 1u));
         r = u32(clamp(out_c.x, 0.0, 255.0));
         g = u32(clamp(out_c.y, 0.0, 255.0));
         b = u32(clamp(out_c.z, 0.0, 255.0));
@@ -211,7 +318,7 @@ pub struct WgpuRenderer {
     dst_buf: Option<(u64, wgpu::Buffer)>,
     readback_buf: Option<(u64, wgpu::Buffer)>,
     bind_group: Option<wgpu::BindGroup>,
-    uploaded_token: Option<u64>,
+    uploaded_token: Option<(u64, bool)>,
 }
 
 impl WgpuRenderer {
@@ -302,29 +409,10 @@ impl WgpuRenderer {
             cache: None,
         });
 
+        let zero_params: GpuParams = bytemuck::Zeroable::zeroed();
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("osv_params"),
-            contents: bytemuck::bytes_of(&GpuParams {
-                basis_forward: [0.0; 4],
-                basis_right: [0.0; 4],
-                basis_up: [0.0; 4],
-                cam_flags: [0.0; 4],
-                dims: [0; 4],
-                stitch: [0.0; 4],
-                stitch_flags: [0; 4],
-                lenses: [
-                    crate::projection::GpuLens {
-                        intrinsics: [0.0; 4],
-                        radial_0_3: [0.0; 4],
-                        radial_4_tan: [0.0; 4],
-                        row0: [0.0; 4],
-                        row1: [0.0; 4],
-                        row2: [0.0; 4],
-                        occlusion: [[0.0; 4]; 8],
-                    };
-                    2
-                ],
-            }),
+            contents: bytemuck::bytes_of(&zero_params),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -349,11 +437,14 @@ impl WgpuRenderer {
 
     pub fn render_rgba(
         &mut self,
-        frame: &RgbImage,
+        frame: &VideoFrame,
         frame_token: u64,
         params: &GpuParams,
     ) -> Result<Vec<u8>> {
-        let src_bytes = u64::from(frame.width()) * u64::from(frame.height()) * 4;
+        let src_bytes = match frame {
+            VideoFrame::Rgb24(img) => u64::from(img.width()) * u64::from(img.height()) * 4,
+            VideoFrame::Nv12(nv12) => ((nv12.as_bytes().len() as u64 + 3) / 4) * 4,
+        };
         let out_bytes = u64::from(params.dims[0]) * u64::from(params.dims[1]) * 4;
 
         let mut recreate_bg = false;
@@ -418,12 +509,18 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
 
-        if self.uploaded_token != Some(frame_token) {
-            let packed = rgb_to_packed_u32(frame);
+        if self.uploaded_token != Some((frame_token, frame.is_nv12())) {
             let src = &self.src_buf.as_ref().unwrap().1;
-            self.queue
-                .write_buffer(src, 0, bytemuck::cast_slice(&packed));
-            self.uploaded_token = Some(frame_token);
+            match frame {
+                VideoFrame::Rgb24(img) => {
+                    let packed = rgb_to_packed_u32(img);
+                    self.queue.write_buffer(src, 0, bytemuck::cast_slice(&packed));
+                }
+                VideoFrame::Nv12(nv12) => {
+                    self.queue.write_buffer(src, 0, nv12.as_bytes());
+                }
+            }
+            self.uploaded_token = Some((frame_token, frame.is_nv12()));
         }
 
         let mut encoder = self

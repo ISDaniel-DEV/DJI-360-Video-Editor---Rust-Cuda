@@ -1,7 +1,7 @@
 use std::{
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
-    ops::RangeInclusive,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -11,14 +11,22 @@ use std::{
     thread,
 };
 
+#[cfg(test)]
+use std::ops::RangeInclusive;
+
 use anyhow::{Context, Result, ensure};
 
 use crate::{
-    backend::{ActiveBackendKind, BackendEngine, ComputeBackend},
-    motion::{Rotation, Stabilization},
-    osv::{Clip, Source, find_ffmpeg},
+    backend::{
+        ActiveBackendKind, BackendEngine, ComputeBackend, composite_layer_over, overlay_dimensions,
+    },
+    motion::Rotation,
+    osv::{Clip, Decoder, Source, VideoFrame, find_ffmpeg},
     projection::{Camera, StitchOptions},
+    timeline::{TimelineProject, TimelineSegment},
 };
+#[cfg(test)]
+use crate::motion::Stabilization;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportCodec {
@@ -125,6 +133,7 @@ fn nvenc_h264_supported() -> bool {
     })
 }
 
+#[cfg(test)]
 pub struct ExportOptions {
     pub frames: RangeInclusive<u32>,
     pub size: [usize; 2],
@@ -135,6 +144,384 @@ pub struct ExportOptions {
     pub spatial_360: bool,
 }
 
+pub struct TimelineExportOptions {
+    pub size: [usize; 2],
+    pub stitch: StitchOptions,
+    pub backend: ComputeBackend,
+    pub codec: ExportCodec,
+    pub spatial_360: bool,
+    pub fallback_camera: Camera,
+}
+
+pub fn interpolate_camera(
+    keyframes: &BTreeMap<u32, Camera>,
+    frame: u32,
+    easing: usize,
+) -> Option<Camera> {
+    let before = keyframes.range(..=frame).next_back();
+    let after = keyframes.range(frame..).next();
+    match (before, after) {
+        (Some((a, first)), Some((b, last))) if a != b => {
+            let t = (frame - a) as f32 / (b - a) as f32;
+            let t = match easing {
+                1 => t * t * (3.0 - 2.0 * t),
+                2 => t * t,
+                3 => 1.0 - (1.0 - t) * (1.0 - t),
+                _ => t,
+            };
+            Some(first.blend(*last, t))
+        }
+        (Some((_, camera)), _) | (_, Some((_, camera))) => Some(*camera),
+        _ => None,
+    }
+}
+
+pub fn write_timeline_mp4(
+    timeline: &TimelineProject,
+    output: &Path,
+    options: TimelineExportOptions,
+    mut progress: impl FnMut(u32, u32) -> Result<()>,
+) -> Result<()> {
+    ensure!(!output.exists(), "El archivo de destino ya existe");
+    let segments = timeline.segments();
+    ensure!(!segments.is_empty(), "La línea de tiempo está vacía");
+
+    // Open unique .OSV sources once (including underlying tracks behind overlays)
+    let mut sources: HashMap<PathBuf, Source> = HashMap::new();
+    let mut base_fps = 0.0_f64;
+    let mut base_fps_str = None;
+    for track in &timeline.tracks {
+        if track.hidden {
+            continue;
+        }
+        for clip in &track.clips {
+            if !sources.contains_key(&clip.path) {
+                let src = Source::open(&clip.path)?;
+                if base_fps_str.is_none() {
+                    base_fps = 1.0 / src.timing.seconds(1);
+                    base_fps_str = Some(src.timing.fps());
+                }
+                sources.insert(clip.path.clone(), src);
+            }
+        }
+    }
+    let fps_str = base_fps_str.context("No hay ningún clip de vídeo válido en la línea de tiempo")?;
+    let fps = base_fps.max(1.0);
+
+    // Compute exact integer frame count per segment so total frames & audio stay locked
+    struct PlannedSeg {
+        seg: TimelineSegment,
+        frame_count: u32,
+        dur_sec: f64,
+    }
+    let mut planned = Vec::with_capacity(segments.len());
+    let mut total_frames = 0_u32;
+    for seg in segments {
+        let count = ((seg.end - seg.start) * fps).round().max(1.0) as u32;
+        total_frames += count;
+        planned.push(PlannedSeg {
+            dur_sec: f64::from(count) / fps,
+            seg,
+            frame_count: count,
+        });
+    }
+
+    let [width, height] = options.size;
+    let mut engine = BackendEngine::new(options.backend);
+    let codec_args = options.codec.ffmpeg_args(engine.active_kind());
+    let staged = StagedFile::create(output)?;
+
+    // Build FFmpeg command: input 0 = rawvideo pipe, input 1 = anullsrc, inputs 2.. = unique OSV files
+    let mut unique_audio_paths: Vec<PathBuf> = Vec::new();
+    let mut path_to_input_idx: HashMap<PathBuf, usize> = HashMap::new();
+    for item in &planned {
+        if let Some((track_idx, clip)) = &item.seg.clip {
+            let muted = timeline.tracks.get(*track_idx).is_some_and(|t| t.muted);
+            let has_audio = sources.get(&clip.path).is_some_and(|s| s.has_audio);
+            if !muted && has_audio && !path_to_input_idx.contains_key(&clip.path) {
+                let idx = 2 + unique_audio_paths.len();
+                path_to_input_idx.insert(clip.path.clone(), idx);
+                unique_audio_paths.push(clip.path.clone());
+            }
+        }
+    }
+
+    let mut filter_parts = Vec::with_capacity(planned.len() + 1);
+    let mut concat_inputs = String::new();
+    for (i, item) in planned.iter().enumerate() {
+        let label = format!("[a{i}]");
+        concat_inputs.push_str(&label);
+        if let Some((track_idx, clip)) = &item.seg.clip {
+            let muted = timeline.tracks.get(*track_idx).is_some_and(|t| t.muted);
+            let vol = clip.edits.volume.clamp(0.0, 2.0);
+            if !muted && vol > 0.001 {
+                if let Some(&inp) = path_to_input_idx.get(&clip.path) {
+                    let src_start = clip.source_time_at(item.seg.start);
+                    let vol_filter = if (vol - 1.0).abs() > 0.005 {
+                        format!(",volume={vol:.3}")
+                    } else {
+                        String::new()
+                    };
+                    let rev = clip.edits.reverb_mix.clamp(0.0, 1.0);
+                    let reverb_filter = if rev > 0.005 {
+                        let d0 = (0.38 * rev).clamp(0.05, 0.55);
+                        let d1 = (0.28 * rev).clamp(0.04, 0.45);
+                        let d2 = (0.20 * rev).clamp(0.03, 0.36);
+                        let d3 = (0.14 * rev).clamp(0.02, 0.28);
+                        let in_g = (1.0 - 0.22 * rev).clamp(0.7, 1.0);
+                        let out_g = (0.85 + 0.15 * rev).clamp(0.85, 1.0);
+                        format!(",aecho={in_g:.2}:{out_g:.2}:37|59|89|127:{d0:.2}|{d1:.2}|{d2:.2}|{d3:.2}")
+                    } else {
+                        String::new()
+                    };
+                    let lim_filter = if clip.edits.limit_enabled {
+                        let ceil = crate::waveform::db_to_linear(clip.edits.limit_db).clamp(0.0625, 1.0);
+                        format!(",alimiter=limit={ceil:.4}:attack=5:release=80:level=disabled")
+                    } else {
+                        String::new()
+                    };
+                    filter_parts.push(format!(
+                        "[{inp}:a:0]atrim=start={src_start:.6}:duration={:.6},asetpts=PTS-STARTPTS{vol_filter}{reverb_filter}{lim_filter},aformat=sample_rates=48000:channel_layouts=stereo{label}",
+                        item.dur_sec
+                    ));
+                    continue;
+                }
+            }
+        }
+        filter_parts.push(format!(
+            "[1:a]atrim=duration={:.6},asetpts=PTS-STARTPTS{label}",
+            item.dur_sec
+        ));
+    }
+    filter_parts.push(format!(
+        "{concat_inputs}concat=n={}:v=0:a=1[aout]",
+        planned.len()
+    ));
+    let filter_complex = filter_parts.join(";");
+
+    let mut command = Command::new(find_ffmpeg());
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        &format!("{width}x{height}"),
+        "-framerate",
+        &fps_str,
+        "-i",
+        "pipe:0",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo",
+    ]);
+    for p in &unique_audio_paths {
+        command.arg("-i").arg(p);
+    }
+    command
+        .args(["-filter_complex", &filter_complex, "-map", "0:v:0", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
+        .args(codec_args)
+        .args(["-movflags", "+faststart"])
+        .arg(&staged.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut encoder = Encoder(
+        command
+            .spawn()
+            .context("No se pudo iniciar el codificador FFmpeg")?,
+    );
+    let mut stdin = encoder.0.stdin.take().unwrap();
+    let mut stderr = encoder.0.stderr.take().unwrap();
+    let errors = thread::spawn(move || {
+        let mut details = String::new();
+        let _ = stderr.read_to_string(&mut details);
+        details
+    });
+
+    let mut done_frames = 0_u32;
+    let mut frame_token = 1_u64;
+    let gap_frame: Vec<u8> = [13_u8, 17, 22].repeat(width * height);
+    struct ExportDecoderState {
+        decoder: Decoder,
+        next_frame: u32,
+        last_frame: Option<(u32, VideoFrame)>,
+    }
+    let mut decoders: HashMap<u64, ExportDecoderState> = HashMap::new();
+
+    for item in &planned {
+        for local_idx in 0..item.frame_count {
+            let seg_time = item.seg.start + f64::from(local_idx) / fps;
+            let stack = timeline.visible_clips_at(seg_time);
+            // Release finished decoders once the playhead moves past a clip's end.
+            decoders.retain(|id, _| {
+                timeline
+                    .find_clip(*id)
+                    .is_some_and(|(_, _, c)| seg_time < c.timeline_end() + 0.05)
+            });
+
+            let rgb_out: Vec<u8> = if stack.is_empty() {
+                gap_frame.clone()
+            } else {
+                let mut decode_clip = |clip_info: &crate::timeline::TimelineClip| -> Result<(&Source, VideoFrame)> {
+                    let source = sources.get(&clip_info.path).unwrap();
+                    let target_src_frame = clip_info.source_frame_at(seg_time);
+                    let need_respawn = match decoders.get(&clip_info.id) {
+                        Some(st) => {
+                            if st.last_frame.as_ref().is_some_and(|(f, _)| *f == target_src_frame) {
+                                false
+                            } else {
+                                target_src_frame < st.next_frame
+                                    || target_src_frame > st.next_frame.saturating_add(30)
+                            }
+                        }
+                        None => true,
+                    };
+                    if need_respawn {
+                        let dec = source.decoder(&clip_info.path, target_src_frame, || {})?;
+                        decoders.insert(
+                            clip_info.id,
+                            ExportDecoderState {
+                                decoder: dec,
+                                next_frame: target_src_frame,
+                                last_frame: None,
+                            },
+                        );
+                    }
+                    let st = decoders.get_mut(&clip_info.id).unwrap();
+                    if let Some((cur, im)) = &st.last_frame {
+                        if *cur == target_src_frame {
+                            return Ok((source, im.clone()));
+                        }
+                    }
+                    while st.next_frame <= target_src_frame {
+                        let picked = st.decoder.first()?;
+                        let idx = st.next_frame;
+                        st.next_frame += 1;
+                        st.last_frame = Some((idx, picked));
+                    }
+                    Ok((source, st.last_frame.as_ref().unwrap().1.clone()))
+                };
+
+                if stack.len() == 1 && stack[0].1.is_opaque_fullscreen() {
+                    let clip_info = stack[0].1;
+                    let target_src_frame = clip_info.source_frame_at(seg_time);
+                    let (source, img) = decode_clip(clip_info)?;
+                    let clip = Clip {
+                        lenses: source.lenses,
+                        frame: img,
+                    };
+                    let camera = interpolate_camera(
+                        &clip_info.edits.keyframes,
+                        target_src_frame,
+                        clip_info.edits.easing,
+                    )
+                    .unwrap_or(options.fallback_camera);
+                    let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
+                        motion.correction(target_src_frame, clip_info.edits.stabilization)
+                    });
+                    let rgb = engine.render_rgb(
+                        &clip,
+                        frame_token,
+                        camera,
+                        rotation,
+                        options.stitch,
+                        width,
+                        height,
+                    );
+                    frame_token += 1;
+                    rgb
+                } else {
+                    let mut canvas = gap_frame.clone();
+                    for (_, clip_info) in stack {
+                        let target_src_frame = clip_info.source_frame_at(seg_time);
+                        let (source, img) = decode_clip(clip_info)?;
+                        let clip = Clip {
+                            lenses: source.lenses,
+                            frame: img,
+                        };
+                        let camera = interpolate_camera(
+                            &clip_info.edits.keyframes,
+                            target_src_frame,
+                            clip_info.edits.easing,
+                        )
+                        .unwrap_or(options.fallback_camera);
+                        let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
+                            motion.correction(target_src_frame, clip_info.edits.stabilization)
+                        });
+                        let (ow, oh) = overlay_dimensions(width, height, clip_info.edits.scale);
+                        let layer_rgb = engine.render_rgb(
+                            &clip,
+                            frame_token,
+                            camera,
+                            rotation,
+                            options.stitch,
+                            ow,
+                            oh,
+                        );
+                        frame_token += 1;
+                        composite_layer_over(
+                            &mut canvas,
+                            width,
+                            height,
+                            &layer_rgb,
+                            ow,
+                            oh,
+                            clip_info.edits.pos_x,
+                            clip_info.edits.pos_y,
+                            clip_info.edits.opacity,
+                            3,
+                        );
+                    }
+                    canvas
+                }
+            };
+
+            if let Err(error) = stdin.write_all(&rgb_out) {
+                drop(stdin);
+                let _ = encoder.0.wait();
+                let details = errors.join().unwrap_or_default();
+                anyhow::bail!(
+                    "FFmpeg no pudo codificar el fotograma {done_frames}. {error}. {}",
+                    details.trim()
+                );
+            }
+            done_frames += 1;
+            progress(done_frames, total_frames)?;
+        }
+    }
+
+    drop(stdin);
+    let status = encoder.0.wait()?;
+    let details = errors.join().unwrap_or_default();
+    ensure!(
+        status.success(),
+        "FFmpeg no terminó la exportación. {}",
+        details.trim()
+    );
+
+    if options.spatial_360 {
+        let spatial_stage = StagedFile::create(output)?;
+        inject_spatial_360_atoms(&staged.0, &spatial_stage.0)?;
+        move_to_destination(&spatial_stage.0, output)?;
+    } else {
+        move_to_destination(&staged.0, output)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn write_mp4(
     input: &Path,
     output: &Path,
@@ -624,6 +1011,7 @@ mod tests {
                 stitch: StitchOptions {
                     use_tangent: true,
                     use_occlusion: true,
+                    use_seam_align: true,
                     feather_tenths_deg: 40,
                 },
                 backend: ComputeBackend::Auto,
@@ -640,6 +1028,65 @@ mod tests {
         assert!(bytes.windows(4).any(|w| w == b"st3d"));
         assert!(bytes.windows(4).any(|w| w == b"sv3d"));
         assert!(bytes.windows(4).any(|w| w == b"equi"));
+        let check = Command::new(find_ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&output.0)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
+            .output()?;
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requiere OSV-001, OSV-002 y FFmpeg"]
+    fn exports_multi_track_trimmed_timeline() -> Result<()> {
+        let p1 = PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?);
+        let p2 =
+            PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV_6K").context("Falta OSV-002")?);
+        let s1 = Source::open(&p1)?;
+        let s2 = Source::open(&p2)?;
+
+        let mut tl = TimelineProject::new();
+        let dur1 = s1.timing.seconds(s1.timing.frames);
+        let fps1 = (1.0 / s1.timing.seconds(1)).max(1.0);
+        let c1 = tl
+            .add_clip(0, p1, dur1, s1.timing.frames, fps1, Some(0.0))
+            .context("No se añadió clip 1 en V1")?;
+        if let Some((_, _, clip)) = tl.find_clip_mut(c1) {
+            clip.trim_right_to(0.8);
+        }
+        tl.split_clip_at(c1, 0.4).context("No se dividió clip 1")?;
+
+        let dur2 = s2.timing.seconds(s2.timing.frames);
+        let fps2 = (1.0 / s2.timing.seconds(1)).max(1.0);
+        let c2 = tl
+            .add_clip(1, p2, dur2, s2.timing.frames, fps2, Some(0.25))
+            .context("No se añadió clip 2 en V2")?;
+        if let Some((_, _, clip)) = tl.find_clip_mut(c2) {
+            clip.trim_left_to(0.3);
+            clip.trim_right_to(0.65);
+        }
+
+        let output = StagedFile::create(&std::env::temp_dir().join("timeline_multi.mp4"))?;
+        fs::remove_file(&output.0)?;
+        write_timeline_mp4(
+            &tl,
+            &output.0,
+            TimelineExportOptions {
+                size: [320, 180],
+                stitch: StitchOptions::default(),
+                backend: ComputeBackend::Auto,
+                codec: ExportCodec::Auto,
+                spatial_360: false,
+                fallback_camera: Camera::default(),
+            },
+            |_, _| Ok(()),
+        )?;
+
         let check = Command::new(find_ffmpeg())
             .args(["-hide_banner", "-loglevel", "error", "-i"])
             .arg(&output.0)

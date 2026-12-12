@@ -67,3 +67,12 @@ Decisiones técnicas, de alcance y arquitectura (formato ADR ligero). Cualquier 
   - `export.rs` reutiliza `BackendEngine`, añade selección de códec (`Auto`, `H.264/HEVC CPU`, `H.264/HEVC NVENC`) y soporta exportación equirectangular 360° inyectando átomos ISOBMFF `st3d` + `sv3d` (`svhd`/`proj`/`equi`) con reajuste de `stco`/`co64`.
 - **Consecuencias**: Compilación 100% autocontenida en Rust; aceleración GPU real tanto en el visor como en exportación.
 
+## ADR-009 — Pipeline `NV12` directo a GPU con pool reciclable de buffers y pipe de 4 MB
+- **Fecha**: 2026-12-11
+- **Estado**: Aceptada
+- **Contexto**: En calidad `Original (nativo)` (`7680×3840`), FFmpeg tardaba `~244 ms/frame` (`4.1 fps`) por `format=rgb24` en CPU + transferencia de `88.5 MB` por un pipe de Windows de `4 KB`, y `BackendEngine::render_rgba` empleaba `28.15 ms` extra en `rgb_to_packed_u32` (CPU) más `118 MB` paginables por PCIe (`~39–56 ms`).
+- **Decisión**:
+  - Introducir `VideoFrame` (`Nv12` / `Rgb24`) en [osv.rs](../../app/src/osv.rs) para mantener `Decoder` en formato nativo `NV12` (mitad de ancho de banda y conversión `p010le → nv12` en `scale_cuda`), junto a un pool circular de buffers (`Nv12Buffer::drop`) y pipe de salida de `4 MB` en Windows (`large_stdout_pipe`).
+  - Muestrear `NV12` directamente (`Y` + `UV` bilineales con matriz `tv, bt709`) dentro de CPU ([osv.rs](../../app/src/osv.rs)), WGSL ([wgpu_gpu.rs](../../app/src/backend/wgpu_gpu.rs)) y PTX CUDA ([cuda.rs](../../app/src/backend/cuda.rs)) usando memoria *pinned* (`cuMemAllocHost_v2`).
+- **Consecuencias**: Elimina `rgb_to_packed_u32` (`0.00 ms`), multiplica por ~10× la velocidad de decodificación `Original` (`22.80 ms/frame`, `43.9 fps`) y reduce el renderizado `CUDA` de un nuevo fotograma `Original` de `39.45 ms` a **`6.22 ms`** (`1280×720`) / **`7.28 ms`** (`1920×1080`).
+

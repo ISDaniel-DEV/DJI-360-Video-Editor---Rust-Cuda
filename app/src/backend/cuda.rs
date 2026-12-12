@@ -5,10 +5,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+#[cfg(test)]
 use image::RgbImage;
 use libloading::Library;
 
-use crate::{backend::rgb_to_packed_u32, projection::GpuParams};
+use crate::{
+    backend::rgb_to_packed_u32,
+    osv::VideoFrame,
+    projection::GpuParams,
+};
 
 type CuResult = c_int;
 type CuDevice = c_int;
@@ -41,6 +46,8 @@ struct CudaApi {
         unsafe extern "C" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult,
     cu_mem_alloc: unsafe extern "C" fn(*mut CuDevicePtr, usize) -> CuResult,
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
+    cu_mem_alloc_host: unsafe extern "C" fn(*mut *mut c_void, usize) -> CuResult,
+    cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
     cu_memcpy_htod: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
     cu_memcpy_dtoh: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
     cu_launch_kernel: unsafe extern "C" fn(
@@ -89,6 +96,8 @@ impl CudaApi {
             cu_module_get_function: sym!(b"cuModuleGetFunction\0"),
             cu_mem_alloc: sym!(b"cuMemAlloc_v2\0"),
             cu_mem_free: sym!(b"cuMemFree_v2\0"),
+            cu_mem_alloc_host: sym!(b"cuMemAllocHost_v2\0"),
+            cu_mem_free_host: sym!(b"cuMemFreeHost\0"),
             cu_memcpy_htod: sym!(b"cuMemcpyHtoD_v2\0"),
             cu_memcpy_dtoh: sym!(b"cuMemcpyDtoH_v2\0"),
             cu_launch_kernel: sym!(b"cuLaunchKernel\0"),
@@ -165,20 +174,22 @@ X_ZERO:
     ret;
 }
 
-.func (.reg .u32 packed) sample_bilinear(
+.func (.reg .f32 r_out, .reg .f32 g_out, .reg .f32 b_out) sample_bilinear(
     .reg .u64 src_ptr,
+    .reg .u64 params_ptr,
     .reg .f32 u,
     .reg .f32 v,
     .reg .u32 lw,
     .reg .u32 lh,
     .reg .u32 lens_idx
 ) {
+    .reg .pred p_nv12;
     .reg .u32 x, y, right, below, stride, offset, x0, tmp1, idx, p00, p10, p01, p11;
-    .reg .u32 r00, g00, b00, r10, g10, b10, r01, g01, b01, r11, g11, b11;
+    .reg .u32 cw, ch, cx0, cy0, cx1, cy1, lens_uv_x, px0, px1, uv_base, row0, row1;
     .reg .u64 addr;
-    .reg .f32 dx, dy, fx, fy, idx1, idy1;
-    .reg .f32 c00, c10, c01, c11, top, bot, resf;
-    .reg .u32 rr, gg, bb;
+    .reg .f32 is_nv12, dx, dy, fx, fy, idx1, idy1;
+    .reg .f32 fcw, fch, cu, cv, fcx, fcy, cdx, cdy, icdx1, icdy1;
+    .reg .f32 c00, c10, c01, c11, top, bot, yf, uf, vf, ys, cb, cr;
 
     cvt.rzi.u32.f32 x, u;
     cvt.rzi.u32.f32 y, v;
@@ -201,6 +212,83 @@ X_ZERO:
     min.u32 below, tmp1, below;
     add.u32 x0, x, offset;
 
+    ld.global.f32 is_nv12, [params_ptr + 12];
+    setp.gt.f32 p_nv12, is_nv12, 0f3f000000;
+    @!p_nv12 bra SAMPLE_RGB;
+
+    // NV12 Y plane (4 bilinear u8 loads)
+    mad.lo.u32 idx, y, stride, x0;
+    cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u8 p00, [addr];
+    mad.lo.u32 idx, y, stride, right;
+    cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u8 p10, [addr];
+    mad.lo.u32 idx, below, stride, x0;
+    cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u8 p01, [addr];
+    mad.lo.u32 idx, below, stride, right;
+    cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u8 p11, [addr];
+
+    cvt.rn.f32.u32 c00, p00; cvt.rn.f32.u32 c10, p10; cvt.rn.f32.u32 c01, p01; cvt.rn.f32.u32 c11, p11;
+    mul.f32 top, c00, idx1; fma.rn.f32 top, c10, dx, top;
+    mul.f32 bot, c01, idx1; fma.rn.f32 bot, c11, dx, bot;
+    mul.f32 yf, top, idy1; fma.rn.f32 yf, bot, dy, yf;
+
+    // NV12 UV plane (interleaved [U, V], bilinear)
+    shr.b32 cw, lw, 1; max.u32 cw, cw, 1;
+    shr.b32 ch, lh, 1; max.u32 ch, ch, 1;
+    sub.u32 tmp1, cw, 1; cvt.rn.f32.u32 fcw, tmp1;
+    sub.u32 tmp1, ch, 1; cvt.rn.f32.u32 fch, tmp1;
+    mul.f32 cu, u, 0f3f000000; max.f32 cu, cu, 0f00000000; min.f32 cu, cu, fcw;
+    mul.f32 cv, v, 0f3f000000; max.f32 cv, cv, 0f00000000; min.f32 cv, cv, fch;
+    cvt.rzi.u32.f32 cx0, cu; cvt.rzi.u32.f32 cy0, cv;
+    cvt.rn.f32.u32 fcx, cx0; cvt.rn.f32.u32 fcy, cy0;
+    sub.f32 cdx, cu, fcx; sub.f32 cdy, cv, fcy;
+    sub.f32 icdx1, 0f3f800000, cdx; sub.f32 icdy1, 0f3f800000, cdy;
+    add.u32 tmp1, cx0, 1; sub.u32 cx1, cw, 1; min.u32 cx1, tmp1, cx1;
+    add.u32 tmp1, cy0, 1; sub.u32 cy1, ch, 1; min.u32 cy1, tmp1, cy1;
+    mul.lo.u32 lens_uv_x, lens_idx, cw;
+    add.u32 px0, lens_uv_x, cx0; shl.b32 px0, px0, 1;
+    add.u32 px1, lens_uv_x, cx1; shl.b32 px1, px1, 1;
+    mul.lo.u32 uv_base, stride, lh;
+    mad.lo.u32 row0, cy0, stride, uv_base;
+    mad.lo.u32 row1, cy1, stride, uv_base;
+
+    add.u32 idx, row0, px0; cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u16 p00, [addr];
+    add.u32 idx, row0, px1; cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u16 p10, [addr];
+    add.u32 idx, row1, px0; cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u16 p01, [addr];
+    add.u32 idx, row1, px1; cvt.u64.u32 addr, idx; add.u64 addr, src_ptr, addr; ld.global.u16 p11, [addr];
+
+    // U (Cb)
+    and.b32 tmp1, p00, 255; cvt.rn.f32.u32 c00, tmp1;
+    and.b32 tmp1, p10, 255; cvt.rn.f32.u32 c10, tmp1;
+    and.b32 tmp1, p01, 255; cvt.rn.f32.u32 c01, tmp1;
+    and.b32 tmp1, p11, 255; cvt.rn.f32.u32 c11, tmp1;
+    mul.f32 top, c00, icdx1; fma.rn.f32 top, c10, cdx, top;
+    mul.f32 bot, c01, icdx1; fma.rn.f32 bot, c11, cdx, bot;
+    mul.f32 uf, top, icdy1; fma.rn.f32 uf, bot, cdy, uf;
+
+    // V (Cr)
+    shr.b32 tmp1, p00, 8; cvt.rn.f32.u32 c00, tmp1;
+    shr.b32 tmp1, p10, 8; cvt.rn.f32.u32 c10, tmp1;
+    shr.b32 tmp1, p01, 8; cvt.rn.f32.u32 c01, tmp1;
+    shr.b32 tmp1, p11, 8; cvt.rn.f32.u32 c11, tmp1;
+    mul.f32 top, c00, icdx1; fma.rn.f32 top, c10, cdx, top;
+    mul.f32 bot, c01, icdx1; fma.rn.f32 bot, c11, cdx, bot;
+    mul.f32 vf, top, icdy1; fma.rn.f32 vf, bot, cdy, vf;
+
+    // BT.709 limited range -> RGB
+    sub.f32 ys, yf, 0f41800000;
+    mul.f32 ys, ys, 0f3f950a86;
+    sub.f32 cb, uf, 0f43000000;
+    sub.f32 cr, vf, 0f43000000;
+    fma.rn.f32 r_out, cr, 0f3fe5788a, ys;
+    fma.rn.f32 g_out, cb, 0fbe5a5dd7, ys;
+    fma.rn.f32 g_out, cr, 0fbf086cbe, g_out;
+    fma.rn.f32 b_out, cb, 0f40073197, ys;
+    max.f32 r_out, r_out, 0f00000000; min.f32 r_out, r_out, 0f437f0000;
+    max.f32 g_out, g_out, 0f00000000; min.f32 g_out, g_out, 0f437f0000;
+    max.f32 b_out, b_out, 0f00000000; min.f32 b_out, b_out, 0f437f0000;
+    ret;
+
+SAMPLE_RGB:
     mad.lo.u32 idx, y, stride, x0;
     cvt.u64.u32 addr, idx;
     shl.b64 addr, addr, 2;
@@ -226,43 +314,35 @@ X_ZERO:
     ld.global.u32 p11, [addr];
 
     // Red
-    and.b32 r00, p00, 255; and.b32 r10, p10, 255; and.b32 r01, p01, 255; and.b32 r11, p11, 255;
-    cvt.rn.f32.u32 c00, r00; cvt.rn.f32.u32 c10, r10; cvt.rn.f32.u32 c01, r01; cvt.rn.f32.u32 c11, r11;
+    and.b32 tmp1, p00, 255; cvt.rn.f32.u32 c00, tmp1;
+    and.b32 tmp1, p10, 255; cvt.rn.f32.u32 c10, tmp1;
+    and.b32 tmp1, p01, 255; cvt.rn.f32.u32 c01, tmp1;
+    and.b32 tmp1, p11, 255; cvt.rn.f32.u32 c11, tmp1;
     mul.f32 top, c00, idx1; fma.rn.f32 top, c10, dx, top;
     mul.f32 bot, c01, idx1; fma.rn.f32 bot, c11, dx, bot;
-    mul.f32 resf, top, idy1; fma.rn.f32 resf, bot, dy, resf;
-    cvt.rni.u32.f32 rr, resf;
+    mul.f32 r_out, top, idy1; fma.rn.f32 r_out, bot, dy, r_out;
 
     // Green
-    shr.b32 g00, p00, 8; and.b32 g00, g00, 255;
-    shr.b32 g10, p10, 8; and.b32 g10, g10, 255;
-    shr.b32 g01, p01, 8; and.b32 g01, g01, 255;
-    shr.b32 g11, p11, 8; and.b32 g11, g11, 255;
-    cvt.rn.f32.u32 c00, g00; cvt.rn.f32.u32 c10, g10; cvt.rn.f32.u32 c01, g01; cvt.rn.f32.u32 c11, g11;
+    shr.b32 tmp1, p00, 8; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c00, tmp1;
+    shr.b32 tmp1, p10, 8; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c10, tmp1;
+    shr.b32 tmp1, p01, 8; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c01, tmp1;
+    shr.b32 tmp1, p11, 8; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c11, tmp1;
     mul.f32 top, c00, idx1; fma.rn.f32 top, c10, dx, top;
     mul.f32 bot, c01, idx1; fma.rn.f32 bot, c11, dx, bot;
-    mul.f32 resf, top, idy1; fma.rn.f32 resf, bot, dy, resf;
-    cvt.rni.u32.f32 gg, resf;
+    mul.f32 g_out, top, idy1; fma.rn.f32 g_out, bot, dy, g_out;
 
     // Blue
-    shr.b32 b00, p00, 16; and.b32 b00, b00, 255;
-    shr.b32 b10, p10, 16; and.b32 b10, b10, 255;
-    shr.b32 b01, p01, 16; and.b32 b01, b01, 255;
-    shr.b32 b11, p11, 16; and.b32 b11, b11, 255;
-    cvt.rn.f32.u32 c00, b00; cvt.rn.f32.u32 c10, b10; cvt.rn.f32.u32 c01, b01; cvt.rn.f32.u32 c11, b11;
+    shr.b32 tmp1, p00, 16; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c00, tmp1;
+    shr.b32 tmp1, p10, 16; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c10, tmp1;
+    shr.b32 tmp1, p01, 16; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c01, tmp1;
+    shr.b32 tmp1, p11, 16; and.b32 tmp1, tmp1, 255; cvt.rn.f32.u32 c11, tmp1;
     mul.f32 top, c00, idx1; fma.rn.f32 top, c10, dx, top;
     mul.f32 bot, c01, idx1; fma.rn.f32 bot, c11, dx, bot;
-    mul.f32 resf, top, idy1; fma.rn.f32 resf, bot, dy, resf;
-    cvt.rni.u32.f32 bb, resf;
-
-    shl.b32 gg, gg, 8;
-    shl.b32 bb, bb, 16;
-    or.b32 packed, rr, gg;
-    or.b32 packed, packed, bb;
+    mul.f32 b_out, top, idy1; fma.rn.f32 b_out, bot, dy, b_out;
     ret;
 }
 
-.func (.reg .f32 out_u, .reg .f32 out_v, .reg .f32 out_w) project_lens(
+.func (.reg .f32 out_u, .reg .f32 out_v, .reg .f32 out_w, .reg .f32 out_th) project_lens(
     .reg .u64 lens_ptr,
     .reg .u64 params_ptr,
     .reg .f32 rx,
@@ -271,9 +351,9 @@ X_ZERO:
     .reg .u32 occ_count
 ) {
     .reg .f32 m00, m01, m02, m10, m11, m12, m20, m21, m22;
-    .reg .f32 lz, lx, ly, cos_lim, lim_rad, feath_rad, rho, theta, t2;
+    .reg .f32 lz, lx, ly, cos_lim, lim_rad, rho, theta, t2;
     .reg .f32 k1, k2, k3, k4, k5, p1, p2, r, factor, a, b, r2, ab2, da, db;
-    .reg .f32 fx, fy, cx, cy, u, v, max_x, max_y, t, t_tmp;
+    .reg .f32 fx, fy, cx, cy, u, v, max_x, max_y, t, t_tmp, occ_w;
     .reg .u32 lw, lh, use_tan, use_occ, i_idx, j_idx, inside;
     .reg .u64 occ_addr;
     .reg .f32 xi, yi, xj, yj, num, den, x_int;
@@ -282,6 +362,7 @@ X_ZERO:
     mov.f32 out_u, 0f00000000;
     mov.f32 out_v, 0f00000000;
     mov.f32 out_w, 0f00000000;
+    mov.f32 out_th, 0f00000000;
 
     ld.global.f32 cos_lim, [params_ptr + 80];
     ld.global.f32 m20, [lens_ptr + 80];
@@ -415,22 +496,64 @@ OCC_NEXT:
     add.u32 i_idx, i_idx, 1;
     bra OCC_LOOP;
 OCC_DONE:
-    setp.ne.u32 p_out, inside, 0;
-    @p_out ret;
+    setp.ne.u32 p_occ, inside, 0;
+    selp.f32 occ_w, 0f3a83126f, 0f3f800000, p_occ;
+    bra DONE_OCC_SEL;
 SKIP_OCC:
+    mov.f32 occ_w, 0f3f800000;
+DONE_OCC_SEL:
 
     ld.global.f32 lim_rad, [params_ptr + 84];
-    ld.global.f32 feath_rad, [params_ptr + 88];
     sub.f32 t, lim_rad, theta;
-    div.approx.f32 t, t, feath_rad;
+    div.approx.f32 t, t, 0f3cd67750;
     max.f32 t, t, 0f00000000;
     min.f32 t, t, 0f3f800000;
     mul.f32 t_tmp, t, 0f40000000;
     sub.f32 t_tmp, 0f40400000, t_tmp;
     mul.f32 t_tmp, t, t_tmp;
     mul.f32 out_w, t, t_tmp;
+    mul.f32 out_w, out_w, occ_w;
     mov.f32 out_u, u;
     mov.f32 out_v, v;
+    mov.f32 out_th, theta;
+    ret;
+}
+
+.func (.reg .f32 lr, .reg .f32 lg, .reg .f32 lb) sample_lowpass(
+    .reg .u64 src_ptr,
+    .reg .u64 params_ptr,
+    .reg .f32 u,
+    .reg .f32 v,
+    .reg .u32 lw,
+    .reg .u32 lh,
+    .reg .u32 lens_idx,
+    .reg .f32 bs
+) {
+    .reg .f32 mx, my, u_l, u_r, v_u, v_d, tr, tg, tb;
+    .reg .u32 wl, hl;
+    sub.u32 wl, lw, 1; cvt.rn.f32.u32 mx, wl;
+    sub.u32 hl, lh, 1; cvt.rn.f32.u32 my, hl;
+    sub.f32 u_l, u, bs; max.f32 u_l, u_l, 0f00000000;
+    add.f32 u_r, u, bs; min.f32 u_r, u_r, mx;
+    sub.f32 v_u, v, bs; max.f32 v_u, v_u, 0f00000000;
+    add.f32 v_d, v, bs; min.f32 v_d, v_d, my;
+
+    mov.f32 lr, 0f00000000; mov.f32 lg, 0f00000000; mov.f32 lb, 0f00000000;
+    call.uni (tr, tg, tb), sample_bilinear, (src_ptr, params_ptr, u_l, v, lw, lh, lens_idx);
+    add.f32 lr, lr, tr; add.f32 lg, lg, tg; add.f32 lb, lb, tb;
+
+    call.uni (tr, tg, tb), sample_bilinear, (src_ptr, params_ptr, u_r, v, lw, lh, lens_idx);
+    add.f32 lr, lr, tr; add.f32 lg, lg, tg; add.f32 lb, lb, tb;
+
+    call.uni (tr, tg, tb), sample_bilinear, (src_ptr, params_ptr, u, v_u, lw, lh, lens_idx);
+    add.f32 lr, lr, tr; add.f32 lg, lg, tg; add.f32 lb, lb, tb;
+
+    call.uni (tr, tg, tb), sample_bilinear, (src_ptr, params_ptr, u, v_d, lw, lh, lens_idx);
+    add.f32 lr, lr, tr; add.f32 lg, lg, tg; add.f32 lb, lb, tb;
+
+    mul.f32 lr, lr, 0f3e800000;
+    mul.f32 lg, lg, 0f3e800000;
+    mul.f32 lb, lb, 0f3e800000;
     ret;
 }
 
@@ -442,16 +565,18 @@ SKIP_OCC:
     .reg .u64 src_ptr, dst_ptr, params_ptr, lens0_ptr, lens1_ptr, out_addr;
     .reg .u32 tid_x, cta_x, bdim_x, col, tid_y, cta_y, bdim_y, row;
     .reg .u32 out_w, out_h, lw, lh, occ0, occ1, out_idx;
-    .reg .u32 p0, p1, rr, gg, bb, packed_out;
-    .reg .pred p_oob, p_pano, p_corr, p_rad0, p_has0, p_has1, p_tot;
+    .reg .u32 rr, gg, bb, packed_out;
+    .reg .pred p_oob, p_pano, p_corr, p_rad0, p_has0, p_has1, p_both, p_low_lo, p_low_hi, p_two, p_fade;
     .reg .f32 fx_col, fx_row, fw, fh, x, y, scale, aspect, corr, pano_f;
     .reg .f32 lon, lat, sin_lon, cos_lon, sin_lat, cos_lat;
     .reg .f32 px, py, rad, rad2, norm, th, th2, a_arg, tmp_f, sin_th, cos_th;
     .reg .f32 cx, cy, cz;
     .reg .f32 bfx, bfy, bfz, brx, bry, brz, bux, buy, buz, rx, ry, rz;
-    .reg .f32 u0, v0, w0, u1, v1, w1, total;
-    .reg .f32 sr, sg, sb, c_f;
-    .reg .u32 ch;
+    .reg .f32 use_seam, g_r, g_g, g_b, bs, s_fade, g_tmp;
+    .reg .f32 u0, v0, e0, th0, u1, v1, e1, th1;
+    .reg .f32 feath, low_feath, d_th, t_h, s_h, t_l, s_l, wh0, wh1, wl0, wl1, tot_h, tot_l, w_he, w_le;
+    .reg .f32 r0, g0, b0, r1, g1, b1, l0r, l0g, l0b, l1r, l1g, l1b;
+    .reg .f32 sr, sg, sb;
 
     ld.param.u64 src_ptr, [param_src];
     ld.param.u64 dst_ptr, [param_dst];
@@ -580,41 +705,116 @@ RAY_DONE:
     add.u64 lens1_ptr, params_ptr, 336;
     ld.global.u32 occ0, [params_ptr + 104];
     ld.global.u32 occ1, [params_ptr + 108];
-
-    call.uni (u0, v0, w0), project_lens, (lens0_ptr, params_ptr, rx, ry, rz, occ0);
-    call.uni (u1, v1, w1), project_lens, (lens1_ptr, params_ptr, rx, ry, rz, occ1);
-
     ld.global.u32 lw, [params_ptr + 72];
     ld.global.u32 lh, [params_ptr + 76];
 
-    mov.f32 total, 0f00000000;
-    mov.f32 sr, 0f00000000;
-    mov.f32 sg, 0f00000000;
-    mov.f32 sb, 0f00000000;
+    call.uni (u0, v0, e0, th0), project_lens, (lens0_ptr, params_ptr, rx, ry, rz, occ0);
+    call.uni (u1, v1, e1, th1), project_lens, (lens1_ptr, params_ptr, rx, ry, rz, occ1);
 
-    setp.gt.f32 p_has0, w0, 0f00000000;
-    @!p_has0 bra CHECK_LENS1;
-    call.uni (p0), sample_bilinear, (src_ptr, u0, v0, lw, lh, 0);
-    add.f32 total, total, w0;
-    and.b32 ch, p0, 255; cvt.rn.f32.u32 c_f, ch; fma.rn.f32 sr, c_f, w0, sr;
-    shr.b32 ch, p0, 8; and.b32 ch, ch, 255; cvt.rn.f32.u32 c_f, ch; fma.rn.f32 sg, c_f, w0, sg;
-    shr.b32 ch, p0, 16; and.b32 ch, ch, 255; cvt.rn.f32.u32 c_f, ch; fma.rn.f32 sb, c_f, w0, sb;
+    setp.gt.f32 p_has0, e0, 0f00000000;
+    setp.gt.f32 p_has1, e1, 0f00000000;
+    and.pred p_both, p_has0, p_has1;
+    @p_both bra BOTH_LENSES;
+    @p_has0 bra ONLY_LENS0;
+    @p_has1 bra ONLY_LENS1;
+    bra BG_PIXEL;
 
-CHECK_LENS1:
-    setp.gt.f32 p_has1, w1, 0f00000000;
-    @!p_has1 bra BLEND_DONE;
-    call.uni (p1), sample_bilinear, (src_ptr, u1, v1, lw, lh, 1);
-    add.f32 total, total, w1;
-    and.b32 ch, p1, 255; cvt.rn.f32.u32 c_f, ch; fma.rn.f32 sr, c_f, w1, sr;
-    shr.b32 ch, p1, 8; and.b32 ch, ch, 255; cvt.rn.f32.u32 c_f, ch; fma.rn.f32 sg, c_f, w1, sg;
-    shr.b32 ch, p1, 16; and.b32 ch, ch, 255; cvt.rn.f32.u32 c_f, ch; fma.rn.f32 sb, c_f, w1, sb;
+ONLY_LENS0:
+    call.uni (sr, sg, sb), sample_bilinear, (src_ptr, params_ptr, u0, v0, lw, lh, 0);
+    bra CLAMP_OUT;
 
-BLEND_DONE:
-    setp.gt.f32 p_tot, total, 0f00000000;
-    @!p_tot bra BG_PIXEL;
-    div.approx.f32 sr, sr, total;
-    div.approx.f32 sg, sg, total;
-    div.approx.f32 sb, sb, total;
+ONLY_LENS1:
+    call.uni (sr, sg, sb), sample_bilinear, (src_ptr, params_ptr, u1, v1, lw, lh, 1);
+    bra CLAMP_OUT;
+
+BOTH_LENSES:
+    ld.global.f32 feath, [params_ptr + 88];
+    ld.global.f32 use_seam, [params_ptr + 92];
+    max.f32 low_feath, feath, 0f3e7a35dd;
+    sub.f32 d_th, th1, th0;
+
+    // High freq weight s_h
+    mul.f32 t_h, d_th, 0f3f000000;
+    div.approx.f32 t_h, t_h, feath;
+    add.f32 t_h, t_h, 0f3f000000;
+    max.f32 t_h, t_h, 0f00000000; min.f32 t_h, t_h, 0f3f800000;
+    mul.f32 tmp_f, t_h, 0f40000000; sub.f32 tmp_f, 0f40400000, tmp_f;
+    mul.f32 tmp_f, t_h, tmp_f; mul.f32 s_h, t_h, tmp_f;
+
+    // Low freq weight s_l
+    mul.f32 t_l, d_th, 0f3f000000;
+    div.approx.f32 t_l, t_l, low_feath;
+    add.f32 t_l, t_l, 0f3f000000;
+    max.f32 t_l, t_l, 0f00000000; min.f32 t_l, t_l, 0f3f800000;
+    mul.f32 tmp_f, t_l, 0f40000000; sub.f32 tmp_f, 0f40400000, tmp_f;
+    mul.f32 tmp_f, t_l, tmp_f; mul.f32 s_l, t_l, tmp_f;
+
+    mul.f32 wh0, s_h, e0;
+    sub.f32 tmp_f, 0f3f800000, s_h; mul.f32 wh1, tmp_f, e1;
+    add.f32 tot_h, wh0, wh1;
+    div.approx.f32 w_he, wh0, tot_h;
+
+    mul.f32 wl0, s_l, e0;
+    sub.f32 tmp_f, 0f3f800000, s_l; mul.f32 wl1, tmp_f, e1;
+    add.f32 tot_l, wl0, wl1;
+    div.approx.f32 w_le, wl0, tot_l;
+
+    // fade = 4 * w_le * (1 - w_le) if use_seam > 0.5
+    sub.f32 tmp_f, 0f3f800000, w_le;
+    mul.f32 s_fade, w_le, tmp_f;
+    mul.f32 s_fade, s_fade, 0f40800000;
+    setp.gt.f32 p_fade, use_seam, 0f3f000000;
+    setp.gt.and.f32 p_fade, s_fade, 0f00000000, p_fade;
+
+    ld.global.f32 g_r, [params_ptr + 560];
+    ld.global.f32 g_g, [params_ptr + 564];
+    ld.global.f32 g_b, [params_ptr + 568];
+    ld.global.f32 bs, [params_ptr + 572];
+
+    call.uni (r0, g0, b0), sample_bilinear, (src_ptr, params_ptr, u0, v0, lw, lh, 0);
+    call.uni (r1, g1, b1), sample_bilinear, (src_ptr, params_ptr, u1, v1, lw, lh, 1);
+
+    @!p_fade bra SKIP_GAIN_C;
+    rcp.approx.f32 g_tmp, g_r; sub.f32 g_tmp, g_tmp, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 r0, r0, g_tmp;
+    rcp.approx.f32 g_tmp, g_g; sub.f32 g_tmp, g_tmp, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 g0, g0, g_tmp;
+    rcp.approx.f32 g_tmp, g_b; sub.f32 g_tmp, g_tmp, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 b0, b0, g_tmp;
+    sub.f32 g_tmp, g_r, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 r1, r1, g_tmp;
+    sub.f32 g_tmp, g_g, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 g1, g1, g_tmp;
+    sub.f32 g_tmp, g_b, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 b1, b1, g_tmp;
+SKIP_GAIN_C:
+
+    setp.gt.f32 p_low_lo, w_le, 0f3ba3d70a; // > 0.005
+    setp.lt.f32 p_low_hi, w_le, 0f3f7eb852; // < 0.995
+    and.pred p_two, p_low_lo, p_low_hi;
+    @p_two bra TWO_BAND;
+
+    sub.f32 tmp_f, r0, r1; fma.rn.f32 sr, tmp_f, w_he, r1;
+    sub.f32 tmp_f, g0, g1; fma.rn.f32 sg, tmp_f, w_he, g1;
+    sub.f32 tmp_f, b0, b1; fma.rn.f32 sb, tmp_f, w_he, b1;
+    bra CLAMP_OUT;
+
+TWO_BAND:
+    call.uni (l0r, l0g, l0b), sample_lowpass, (src_ptr, params_ptr, u0, v0, lw, lh, 0, bs);
+    call.uni (l1r, l1g, l1b), sample_lowpass, (src_ptr, params_ptr, u1, v1, lw, lh, 1, bs);
+    @!p_fade bra SKIP_GAIN_L;
+    rcp.approx.f32 g_tmp, g_r; sub.f32 g_tmp, g_tmp, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 l0r, l0r, g_tmp;
+    rcp.approx.f32 g_tmp, g_g; sub.f32 g_tmp, g_tmp, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 l0g, l0g, g_tmp;
+    rcp.approx.f32 g_tmp, g_b; sub.f32 g_tmp, g_tmp, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 l0b, l0b, g_tmp;
+    sub.f32 g_tmp, g_r, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 l1r, l1r, g_tmp;
+    sub.f32 g_tmp, g_g, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 l1g, l1g, g_tmp;
+    sub.f32 g_tmp, g_b, 0f3f800000; fma.rn.f32 g_tmp, g_tmp, s_fade, 0f3f800000; mul.f32 l1b, l1b, g_tmp;
+SKIP_GAIN_L:
+    // out = lerp(l1, l0, w_le) + lerp(c1 - l1, c0 - l0, w_he)
+    sub.f32 tmp_f, l0r, l1r; fma.rn.f32 sr, tmp_f, w_le, l1r;
+    sub.f32 r0, r0, l0r; sub.f32 r1, r1, l1r; sub.f32 tmp_f, r0, r1; fma.rn.f32 sr, tmp_f, w_he, sr; add.f32 sr, sr, r1;
+
+    sub.f32 tmp_f, l0g, l1g; fma.rn.f32 sg, tmp_f, w_le, l1g;
+    sub.f32 g0, g0, l0g; sub.f32 g1, g1, l1g; sub.f32 tmp_f, g0, g1; fma.rn.f32 sg, tmp_f, w_he, sg; add.f32 sg, sg, g1;
+
+    sub.f32 tmp_f, l0b, l1b; fma.rn.f32 sb, tmp_f, w_le, l1b;
+    sub.f32 b0, b0, l0b; sub.f32 b1, b1, l1b; sub.f32 tmp_f, b0, b1; fma.rn.f32 sb, tmp_f, w_he, sb; add.f32 sb, sb, b1;
+
+CLAMP_OUT:
     max.f32 sr, sr, 0f00000000; min.f32 sr, sr, 0f437f0000; cvt.rni.u32.f32 rr, sr;
     max.f32 sg, sg, 0f00000000; min.f32 sg, sg, 0f437f0000; cvt.rni.u32.f32 gg, sg;
     max.f32 sb, sb, 0f00000000; min.f32 sb, sb, 0f437f0000; cvt.rni.u32.f32 bb, sb;
@@ -650,7 +850,8 @@ pub struct CudaRenderer {
     d_params: CuDevicePtr,
     d_src: Option<(usize, CuDevicePtr)>,
     d_dst: Option<(usize, CuDevicePtr)>,
-    uploaded_token: Option<u64>,
+    h_src: Option<(usize, *mut u8)>,
+    uploaded_token: Option<(u64, bool)>,
 }
 
 impl CudaRenderer {
@@ -740,6 +941,7 @@ impl CudaRenderer {
             d_params,
             d_src: None,
             d_dst: None,
+            h_src: None,
             uploaded_token: None,
         })
     }
@@ -750,7 +952,7 @@ impl CudaRenderer {
 
     pub fn render_rgba(
         &mut self,
-        frame: &RgbImage,
+        frame: &VideoFrame,
         frame_token: u64,
         params: &GpuParams,
     ) -> Result<Vec<u8>> {
@@ -759,7 +961,10 @@ impl CudaRenderer {
             "cuCtxSetCurrent",
         )?;
 
-        let src_bytes = frame.width() as usize * frame.height() as usize * 4;
+        let src_bytes = match frame {
+            VideoFrame::Rgb24(img) => img.width() as usize * img.height() as usize * 4,
+            VideoFrame::Nv12(nv12) => nv12.as_bytes().len(),
+        };
         let out_bytes = params.dims[0] as usize * params.dims[1] as usize * 4;
 
         if self.d_src.is_none_or(|(sz, _)| sz < src_bytes) {
@@ -775,6 +980,19 @@ impl CudaRenderer {
             )?;
             self.d_src = Some((src_bytes, ptr));
             self.uploaded_token = None;
+        }
+        if self.h_src.is_none_or(|(sz, _)| sz < src_bytes) {
+            if let Some((_, ptr)) = self.h_src.take() {
+                unsafe {
+                    (self.api.cu_mem_free_host)(ptr.cast());
+                }
+            }
+            let mut ptr: *mut c_void = ptr::null_mut();
+            if unsafe { (self.api.cu_mem_alloc_host)(&mut ptr, src_bytes) } == CUDA_SUCCESS
+                && !ptr.is_null()
+            {
+                self.h_src = Some((src_bytes, ptr.cast()));
+            }
         }
         if self.d_dst.is_none_or(|(sz, _)| sz < out_bytes) {
             if let Some((_, ptr)) = self.d_dst.take() {
@@ -805,15 +1023,44 @@ impl CudaRenderer {
             "cuMemcpyHtoD(params)",
         )?;
 
-        if self.uploaded_token != Some(frame_token) {
-            let packed = rgb_to_packed_u32(frame);
-            check_cu(
-                unsafe {
-                    (self.api.cu_memcpy_htod)(d_src_ptr, packed.as_ptr().cast(), src_bytes)
-                },
-                "cuMemcpyHtoD(src)",
-            )?;
-            self.uploaded_token = Some(frame_token);
+        if self.uploaded_token != Some((frame_token, frame.is_nv12())) {
+            match frame {
+                VideoFrame::Rgb24(img) => {
+                    let packed = rgb_to_packed_u32(img);
+                    let src_ptr = if let Some((_, pinned)) = self.h_src {
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                packed.as_ptr().cast::<u8>(),
+                                pinned,
+                                src_bytes,
+                            );
+                        }
+                        pinned.cast::<c_void>()
+                    } else {
+                        packed.as_ptr().cast()
+                    };
+                    check_cu(
+                        unsafe { (self.api.cu_memcpy_htod)(d_src_ptr, src_ptr, src_bytes) },
+                        "cuMemcpyHtoD(src)",
+                    )?;
+                }
+                VideoFrame::Nv12(nv12) => {
+                    let bytes = nv12.as_bytes();
+                    let src_ptr = if let Some((_, pinned)) = self.h_src {
+                        unsafe {
+                            ptr::copy_nonoverlapping(bytes.as_ptr(), pinned, src_bytes);
+                        }
+                        pinned.cast::<c_void>()
+                    } else {
+                        bytes.as_ptr().cast()
+                    };
+                    check_cu(
+                        unsafe { (self.api.cu_memcpy_htod)(d_src_ptr, src_ptr, src_bytes) },
+                        "cuMemcpyHtoD(src)",
+                    )?;
+                }
+            }
+            self.uploaded_token = Some((frame_token, frame.is_nv12()));
         }
 
         let gx = params.dims[0].div_ceil(16);
@@ -857,6 +1104,9 @@ impl Drop for CudaRenderer {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.api.cu_ctx_set_current)(self.ctx);
+            if let Some((_, ptr)) = self.h_src.take() {
+                let _ = (self.api.cu_mem_free_host)(ptr.cast());
+            }
             if let Some((_, ptr)) = self.d_src.take() {
                 let _ = (self.api.cu_mem_free)(ptr);
             }
@@ -951,7 +1201,31 @@ mod tests {
         }
         Clip {
             lenses: [master, slave],
-            frame,
+            frame: VideoFrame::Rgb24(frame),
+        }
+    }
+
+    fn synthetic_nv12_clip() -> Clip {
+        let base = synthetic_clip();
+        let w = 256usize;
+        let h = 128usize;
+        let mut nv12 = vec![0_u8; w * h * 3 / 2];
+        for y in 0..h {
+            for x in 0..w {
+                nv12[y * w + x] = (16 + ((x * 5 + y * 9) % 219)) as u8;
+            }
+        }
+        let uv_base = w * h;
+        for cy in 0..(h / 2) {
+            for cx in 0..(w / 2) {
+                let idx = uv_base + cy * w + cx * 2;
+                nv12[idx] = (32 + ((cx * 7 + cy * 11) % 192)) as u8;
+                nv12[idx + 1] = (40 + ((cx * 13 + cy * 3) % 184)) as u8;
+            }
+        }
+        Clip {
+            lenses: base.lenses,
+            frame: VideoFrame::from_nv12(w as u32, h as u32, nv12).unwrap(),
         }
     }
 
@@ -967,12 +1241,14 @@ mod tests {
         assert_eq!(offset_of!(GpuParams, lenses), 112);
         assert_eq!(size_of::<GpuLens>(), 224);
         assert_eq!(offset_of!(GpuLens, occlusion), 96);
-        assert_eq!(size_of::<GpuParams>(), 560);
+        assert_eq!(offset_of!(GpuParams, seam_gain), 560);
+        assert_eq!(size_of::<GpuParams>(), 576);
     }
 
     #[test]
     fn gpu_backends_match_cpu_projection() {
-        let clip = synthetic_clip();
+        let rgb_clip = synthetic_clip();
+        let nv12_clip = synthetic_nv12_clip();
         let cases = [
             (
                 Camera {
@@ -997,6 +1273,7 @@ mod tests {
                 StitchOptions {
                     use_tangent: true,
                     use_occlusion: true,
+                    use_seam_align: true,
                     feather_tenths_deg: 60,
                 },
             ),
@@ -1008,6 +1285,7 @@ mod tests {
                 StitchOptions {
                     use_tangent: true,
                     use_occlusion: true,
+                    use_seam_align: true,
                     feather_tenths_deg: 40,
                 },
             ),
@@ -1017,28 +1295,207 @@ mod tests {
         let mut wgpu = BackendEngine::new(ComputeBackend::Wgpu);
         let mut cuda = BackendEngine::new(ComputeBackend::Cuda);
 
-        for (idx, (cam, opts)) in cases.iter().enumerate() {
-            let ref_rgba = cpu.render_rgba(&clip, 1, *cam, Rotation::IDENTITY, *opts, 96, 54);
-            if wgpu.active_kind() == ActiveBackendKind::Wgpu {
-                let got = wgpu.render_rgba(&clip, 1, *cam, Rotation::IDENTITY, *opts, 96, 54);
-                let max_diff = ref_rgba
-                    .iter()
-                    .zip(&got)
-                    .map(|(a, b)| a.abs_diff(*b))
-                    .max()
-                    .unwrap_or(0);
-                assert!(max_diff <= 2, "wgpu case {idx} max_diff={max_diff}");
-            }
-            if cuda.active_kind() == ActiveBackendKind::Cuda {
-                let got = cuda.render_rgba(&clip, 1, *cam, Rotation::IDENTITY, *opts, 96, 54);
-                let max_diff = ref_rgba
-                    .iter()
-                    .zip(&got)
-                    .map(|(a, b)| a.abs_diff(*b))
-                    .max()
-                    .unwrap_or(0);
-                assert!(max_diff <= 2, "cuda case {idx} max_diff={max_diff}");
+        for (fmt_idx, (fmt_name, clip)) in [("rgb24", &rgb_clip), ("nv12", &nv12_clip)].into_iter().enumerate() {
+            let token = fmt_idx as u64 + 1;
+            for (idx, (cam, opts)) in cases.iter().enumerate() {
+                let ref_rgba = cpu.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                if wgpu.active_kind() == ActiveBackendKind::Wgpu {
+                    let got = wgpu.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                    let max_diff = ref_rgba
+                        .iter()
+                        .zip(&got)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(max_diff <= 2, "wgpu {fmt_name} case {idx} max_diff={max_diff}");
+                }
+                if let Some(err) = cuda.cuda_error() {
+                    assert!(
+                        !err.contains("cuModuleLoadDataEx") && !err.contains("ptxas"),
+                        "CUDA PTX compile error: {err}"
+                    );
+                }
+                if cuda.active_kind() == ActiveBackendKind::Cuda {
+                    let got = cuda.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                    let max_diff = ref_rgba
+                        .iter()
+                        .zip(&got)
+                        .map(|(a, b)| a.abs_diff(*b))
+                        .max()
+                        .unwrap_or(0);
+                    assert!(max_diff <= 2, "cuda {fmt_name} case {idx} max_diff={max_diff}");
+                }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requiere la muestra OSV-001 y FFmpeg"]
+    fn benchmark_backends_on_osv() -> anyhow::Result<()> {
+        let path = std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?;
+        let source = crate::osv::Source::open(std::path::Path::new(&path))?;
+        let decoder = source.decoder(std::path::Path::new(&path), 0, || {})?;
+        let clip = Clip {
+            lenses: source.lenses,
+            frame: decoder.first()?,
+        };
+        drop(decoder);
+        for size in [[1280, 720], [2560, 1280]] {
+            println!(
+                "\n=== Benchmark {}x{} (src {}x{}) ===",
+                size[0],
+                size[1],
+                clip.frame.width(),
+                clip.frame.height()
+            );
+            for row in crate::backend::benchmark_clip(&clip, StitchOptions::default(), size, 20) {
+                println!(
+                    "  {:<28} | camara={:6.2} ms ({:5.1} fps) | nuevo_frame={:6.2} ms ({:5.1} fps)",
+                    row.device,
+                    row.camera_ms,
+                    1000.0 / row.camera_ms,
+                    row.upload_ms,
+                    1000.0 / row.upload_ms
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "perfilado de cada etapa en calidad Original con OSV-001"]
+    fn profile_original_pipeline() -> anyhow::Result<()> {
+        let path = std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?;
+        let source = crate::osv::Source::open_with_quality(
+            std::path::Path::new(&path),
+            crate::osv::PreviewQuality::Original,
+        )?;
+        let decoder = source.decoder(std::path::Path::new(&path), 0, || {})?;
+
+        let t_first = std::time::Instant::now();
+        let first = decoder.first()?;
+        let first_ms = t_first.elapsed().as_secs_f64() * 1000.0;
+
+        let mut received = 0usize;
+        let t_stream = std::time::Instant::now();
+        while received < 20 && t_stream.elapsed().as_secs_f64() < 5.0 {
+            match decoder.poll()? {
+                Some(_) => received += 1,
+                None => std::thread::sleep(std::time::Duration::from_millis(2)),
+            }
+        }
+        let decode_ms = t_stream.elapsed().as_secs_f64() * 1000.0 / received.max(1) as f64;
+        drop(decoder);
+
+        let clip = Clip {
+            lenses: source.lenses,
+            frame: first,
+        };
+        let opts = StitchOptions::default();
+        let mut engine = BackendEngine::new(ComputeBackend::Cuda);
+        assert!(matches!(engine.active_kind(), ActiveBackendKind::Cuda));
+
+        let size = [1280usize, 720usize];
+        let _ = engine.render_rgba(
+            &clip,
+            1,
+            Camera::default(),
+            Rotation::IDENTITY,
+            opts,
+            size[0],
+            size[1],
+        );
+
+        let iters = 10usize;
+        let t_gain = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = crate::projection::compute_seam_gain(&clip, opts);
+        }
+        let gain_ms = t_gain.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let pack_ms = if let Some(rgb) = clip.frame.as_rgb() {
+            let t_pack = std::time::Instant::now();
+            for _ in 0..iters {
+                let _ = crate::backend::rgb_to_packed_u32(rgb);
+            }
+            t_pack.elapsed().as_secs_f64() * 1000.0 / iters as f64
+        } else {
+            0.0
+        };
+
+        let t_cam = std::time::Instant::now();
+        for i in 0..iters {
+            let cam = Camera {
+                yaw: i as f32 * 5.0,
+                ..Camera::default()
+            };
+            let _ = engine.render_rgba(&clip, 1, cam, Rotation::IDENTITY, opts, size[0], size[1]);
+        }
+        let cam_ms = t_cam.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let t_up = std::time::Instant::now();
+        for i in 0..iters {
+            let cam = Camera {
+                yaw: i as f32 * 5.0,
+                ..Camera::default()
+            };
+            let _ = engine.render_rgba(
+                &clip,
+                100 + i as u64,
+                cam,
+                Rotation::IDENTITY,
+                opts,
+                size[0],
+                size[1],
+            );
+        }
+        let up_ms = t_up.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let mut rgba_dummy = vec![0_u8; size[0] * size[1] * 4];
+        let t_egui = std::time::Instant::now();
+        for _ in 0..iters {
+            rgba_dummy[0] ^= 1;
+            let _img = eframe::egui::ColorImage::from_rgba_unmultiplied(size, &rgba_dummy);
+        }
+        let egui_ms = t_egui.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let hd = [1920usize, 1080usize];
+        let mut wgpu = BackendEngine::new(ComputeBackend::Wgpu);
+        let _ = wgpu.render_rgba(&clip, 1, Camera::default(), Rotation::IDENTITY, opts, size[0], size[1]);
+        let t_wgpu = std::time::Instant::now();
+        for i in 0..iters {
+            let cam = Camera { yaw: i as f32 * 5.0, ..Camera::default() };
+            let _ = wgpu.render_rgba(&clip, 200 + i as u64, cam, Rotation::IDENTITY, opts, size[0], size[1]);
+        }
+        let wgpu_up_ms = t_wgpu.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let _ = engine.render_rgba(&clip, 1, Camera::default(), Rotation::IDENTITY, opts, hd[0], hd[1]);
+        let t_hd = std::time::Instant::now();
+        for i in 0..iters {
+            let cam = Camera { yaw: i as f32 * 5.0, ..Camera::default() };
+            let _ = engine.render_rgba(&clip, 300 + i as u64, cam, Rotation::IDENTITY, opts, hd[0], hd[1]);
+        }
+        let cuda_1080_ms = t_hd.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        println!(
+            "\n=== Perfilado Original (src {}x{} -> view {}x{}) ===",
+            clip.frame.width(),
+            clip.frame.height(),
+            size[0],
+            size[1]
+        );
+        println!(
+            "  FFmpeg decode+pipe: first={first_ms:.1} ms | stream={decode_ms:.2} ms/f ({:.1} fps, {received}f)",
+            1000.0 / decode_ms
+        );
+        println!("  1. compute_seam_gain (CPU):       {gain_ms:.2} ms");
+        println!("  2. rgb_to_packed_u32 (CPU):       {pack_ms:.2} ms");
+        println!("  3. CUDA render (mismo frame):     {cam_ms:.2} ms");
+        println!("  4. CUDA render (nuevo frame tot): {up_ms:.2} ms");
+        println!("     -> upload+kernel diff (4-3-2-1): {:.2} ms", (up_ms - cam_ms - pack_ms - gain_ms));
+        println!("  5. egui ColorImage copy (CPU):    {egui_ms:.2} ms");
+        println!("  6. wgpu 720p nuevo frame tot:     {wgpu_up_ms:.2} ms");
+        println!("  7. CUDA 1080p nuevo frame tot:    {cuda_1080_ms:.2} ms");
+        Ok(())
     }
 }

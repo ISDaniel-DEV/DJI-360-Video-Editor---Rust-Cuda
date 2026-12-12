@@ -1,8 +1,13 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
     thread,
+    time::Instant,
 };
 
 use eframe::egui::{
@@ -10,64 +15,297 @@ use eframe::egui::{
 };
 
 use crate::{
-    backend::{BackendEngine, ComputeBackend},
-    export::ExportCodec,
-    motion::{Rotation, Stabilization},
+    backend::{BackendEngine, ComputeBackend, composite_layer_over, overlay_dimensions},
+    discover::{
+        DiscoveredOsv, OsvPreview, collect_osv_in_dir, extract_osv_preview, is_osv_file,
+        scan_default_locations,
+    },
+    export::{ExportCodec, interpolate_camera},
+    motion::Rotation,
+    osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame},
     playback::Document,
     projection::{Camera, StitchOptions},
+    timeline::{ClipEdits, TimelineClip, TimelineProject},
     tracking::Tracker,
+    waveform::AudioWaveform,
 };
 
 mod workspace;
 
-const SHELL: Color32 = Color32::from_rgb(24, 26, 30);
-const VIEWPORT: Color32 = Color32::from_rgb(12, 14, 17);
-const EDGE: Color32 = Color32::from_rgb(55, 59, 65);
-const INK: Color32 = Color32::from_rgb(237, 239, 242);
-const MUTED: Color32 = Color32::from_rgb(170, 176, 185);
-const SIGNAL: Color32 = Color32::from_rgb(246, 191, 110);
-const ALERT: Color32 = Color32::from_rgb(255, 170, 154);
+const SHELL: Color32 = Color32::from_rgb(16, 18, 22);
+const VIEWPORT: Color32 = Color32::from_rgb(9, 10, 13);
+const EDGE: Color32 = Color32::from_rgb(44, 48, 57);
+const INK: Color32 = Color32::from_rgb(242, 244, 248);
+const MUTED: Color32 = Color32::from_rgb(144, 152, 166);
+const SIGNAL: Color32 = Color32::from_rgb(255, 194, 48);
+const ACCENT_BLUE: Color32 = Color32::from_rgb(76, 158, 255);
+const ALERT: Color32 = Color32::from_rgb(255, 128, 114);
 
+#[derive(Clone)]
 struct MediaItem {
     path: PathBuf,
     poster: TextureHandle,
     seconds: f64,
+    frames: u32,
+    fps: f64,
 }
 
-#[derive(Default)]
-struct Edits {
-    keyframes: BTreeMap<u32, Camera>,
-    stabilization: Stabilization,
-    aspect_index: usize,
-    easing: usize,
-    trim_start: u32,
-    trim_end: Option<u32>,
+#[derive(Clone)]
+struct DetectedCover {
+    texture: Option<TextureHandle>,
+    duration_secs: Option<f64>,
 }
 
-type ViewKey = (u64, Camera, Rotation, StitchOptions, [usize; 2]);
+type ViewKey = (u64, Camera, Rotation, StitchOptions, [usize; 2], u64);
+
+struct BgLayer {
+    path: PathBuf,
+    source: Source,
+    quality: PreviewQuality,
+    decoder: Option<Decoder>,
+    decoder_next_frame: u32,
+    frame: u32,
+    clip: Option<Clip>,
+    frame_token: u64,
+    history: VecDeque<(u32, VideoFrame, u64)>,
+}
+
+impl BgLayer {
+    fn open(path: PathBuf, quality: PreviewQuality) -> anyhow::Result<Self> {
+        let source = Source::open_with_quality(&path, quality)?;
+        Ok(Self {
+            path,
+            source,
+            quality,
+            decoder: None,
+            decoder_next_frame: 0,
+            frame: 0,
+            clip: None,
+            frame_token: 0,
+            history: VecDeque::with_capacity(6),
+        })
+    }
+
+    fn sync_to(
+        &mut self,
+        target: u32,
+        quality: PreviewQuality,
+        next_token: &mut u64,
+        ctx: &egui::Context,
+    ) -> anyhow::Result<bool> {
+        let clamped = target.min(self.source.timing.frames.saturating_sub(1));
+        if self.quality != quality {
+            self.decoder = None;
+            self.clip = None;
+            self.history.clear();
+            self.quality = quality;
+            self.source.set_preview_quality(quality);
+        }
+        if self.clip.is_some() && self.frame == clamped {
+            return Ok(true);
+        }
+        if let Some((_, cached, tok)) = self.history.iter().find(|(idx, _, _)| *idx == clamped) {
+            self.clip = Some(Clip {
+                lenses: self.source.lenses,
+                frame: cached.clone(),
+            });
+            self.frame = clamped;
+            self.frame_token = *tok;
+            return Ok(true);
+        }
+
+        let need_respawn = self.decoder.is_none()
+            || clamped < self.decoder_next_frame
+            || clamped > self.decoder_next_frame.saturating_add(24);
+        if need_respawn {
+            let wake_ctx = ctx.clone();
+            let decoder = self.source.decoder(&self.path, clamped, move || {
+                wake_ctx.request_repaint();
+            })?;
+            self.decoder = Some(decoder);
+            self.decoder_next_frame = clamped;
+        }
+
+        while self.decoder_next_frame <= clamped {
+            let img = if let Some(dec) = &self.decoder {
+                dec.first()?
+            } else {
+                break;
+            };
+            let idx = self.decoder_next_frame;
+            self.decoder_next_frame += 1;
+            *next_token += 1;
+            let tok = *next_token;
+            if self.history.len() >= 6 {
+                self.history.pop_front();
+            }
+            self.history.push_back((idx, img.clone(), tok));
+            if idx == clamped {
+                self.clip = Some(Clip {
+                    lenses: self.source.lenses,
+                    frame: img,
+                });
+                self.frame = idx;
+                self.frame_token = tok;
+                return Ok(true);
+            }
+        }
+        Ok(self.clip.is_some())
+    }
+}
+
+fn f32_bits(v: f32) -> i32 {
+    (v * 1000.0).round() as i32
+}
+
+fn hash_layer_stack(
+    top: Option<&TimelineClip>,
+    bg_items: &[(u64, u64, Camera, Rotation, f32, f32, f32, f32)],
+) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(t) = top {
+        t.id.hash(&mut h);
+        f32_bits(t.edits.opacity).hash(&mut h);
+        f32_bits(t.edits.scale).hash(&mut h);
+        f32_bits(t.edits.pos_x).hash(&mut h);
+        f32_bits(t.edits.pos_y).hash(&mut h);
+    }
+    bg_items.len().hash(&mut h);
+    for &(id, tok, cam, rot, op, sc, px, py) in bg_items {
+        id.hash(&mut h);
+        tok.hash(&mut h);
+        cam.yaw.to_bits().hash(&mut h);
+        cam.pitch.to_bits().hash(&mut h);
+        cam.fov.to_bits().hash(&mut h);
+        cam.roll.to_bits().hash(&mut h);
+        cam.correction.to_bits().hash(&mut h);
+        cam.panorama.hash(&mut h);
+        for r in rot.raw() {
+            r.to_bits().hash(&mut h);
+        }
+        f32_bits(op).hash(&mut h);
+        f32_bits(sc).hash(&mut h);
+        f32_bits(px).hash(&mut h);
+        f32_bits(py).hash(&mut h);
+    }
+    h.finish()
+}
 
 enum ExportEvent {
     Progress(u32, u32),
     Done(anyhow::Result<PathBuf>),
 }
 
+#[derive(Clone, Copy)]
+enum ClipDragMode {
+    Move {
+        clip_id: u64,
+        grab_offset_sec: f64,
+    },
+    TrimLeft {
+        clip_id: u64,
+    },
+    TrimRight {
+        clip_id: u64,
+    },
+    Volume {
+        clip_id: u64,
+        top: f32,
+        bot: f32,
+    },
+}
+
+struct PendingClipSwitch {
+    clip_id: u64,
+    path: PathBuf,
+    source_frame: u32,
+    resume_play: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct UndoState {
+    timeline: TimelineProject,
+    selected_clip_id: Option<u64>,
+    stitch: StitchOptions,
+    playhead_sec: f64,
+}
+
+#[derive(Clone, PartialEq)]
+struct ProjectFingerprint {
+    timeline: TimelineProject,
+    stitch: StitchOptions,
+    media_paths: Vec<PathBuf>,
+    preview_quality: PreviewQuality,
+    backend: crate::backend::ComputeBackend,
+    export_codec: ExportCodec,
+    volume_milli: i32,
+}
+
 pub struct Viewer {
     document: Option<Document>,
     loading: Option<(PathBuf, Receiver<anyhow::Result<Document>>)>,
-    scrub: Option<u32>,
+    import_queue: VecDeque<PathBuf>,
+    project_path: Option<PathBuf>,
+    recent_projects: Vec<PathBuf>,
+    pending_recovery: Option<PathBuf>,
+    autosave_note: Option<String>,
+    last_autosave_fp: Option<ProjectFingerprint>,
+    last_manual_save_fp: Option<ProjectFingerprint>,
+    emergency_saved_on_close: bool,
+    suppress_auto_clip: bool,
+    discovered: Vec<DiscoveredOsv>,
+    extra_scan_dirs: Vec<PathBuf>,
+    scan_rx: Option<Receiver<Vec<DiscoveredOsv>>>,
+    cover_cache: HashMap<String, DetectedCover>,
+    preview_rx: Option<Receiver<(PathBuf, Option<OsvPreview>)>>,
+    import_modal_open: bool,
+    import_modal_filter: String,
+    import_modal_selected: HashSet<String>,
+    pending_switch: Option<PendingClipSwitch>,
+    active_doc_clip_id: Option<u64>,
+    bg_layers: HashMap<u64, BgLayer>,
+    next_bg_token: u64,
+    scrub_time: Option<f64>,
+    playhead_sec: f64,
+    timeline_playing: bool,
+    last_gap_tick: Instant,
+    timeline: TimelineProject,
+    selected_clip_id: Option<u64>,
+    undo_stack: Vec<UndoState>,
+    redo_stack: Vec<UndoState>,
+    pending_undo_before: Option<UndoState>,
+    history_acted: bool,
+    key_step_dir: i32,
+    key_step_next: Instant,
+    pending_playhead_sync: bool,
+    last_seek_spawn: Instant,
+    timeline_zoom: f32,
+    timeline_scroll: f32,
+    clip_drag: Option<ClipDragMode>,
+    dragging_media: Option<usize>,
     error: Option<String>,
     camera: Camera,
     stitch: StitchOptions,
     engine: BackendEngine,
+    preview_quality: PreviewQuality,
     export_codec: ExportCodec,
+    last_render_ms: Option<f64>,
+    bench_results: Vec<crate::backend::BenchmarkRow>,
     texture: Option<TextureHandle>,
     rendered: Option<ViewKey>,
     media: Vec<MediaItem>,
+    waveforms: HashMap<String, Option<Arc<AudioWaveform>>>,
+    waveform_in_flight: HashSet<String>,
+    waveform_tx: Sender<(PathBuf, Option<Arc<AudioWaveform>>)>,
+    waveform_rx: Receiver<(PathBuf, Option<Arc<AudioWaveform>>)>,
     inspector_open: bool,
+    library_width: Option<f32>,
+    inspector_width: Option<f32>,
+    timeline_height: Option<f32>,
+    last_saved_layout: Option<crate::project::WorkspaceLayout>,
     volume: f32,
     inspector_tab: usize,
-    edits: Edits,
-    saved_edits: HashMap<PathBuf, Edits>,
+    fallback_edits: ClipEdits,
     tracker: Option<Tracker>,
     selecting: bool,
     selection_start: Option<egui::Pos2>,
@@ -84,35 +322,105 @@ impl Viewer {
         let mut visuals = egui::Visuals::dark();
         visuals.override_text_color = Some(INK);
         visuals.panel_fill = SHELL;
-        visuals.window_fill = SHELL;
-        visuals.selection.bg_fill = Color32::from_rgb(113, 85, 49);
+        visuals.window_fill = Color32::from_rgb(22, 24, 29);
+        visuals.extreme_bg_color = Color32::from_rgb(12, 13, 17);
+        visuals.faint_bg_color = Color32::from_rgb(26, 29, 35);
+        visuals.slider_trailing_fill = true;
+        visuals.selection.bg_fill = Color32::from_rgb(82, 63, 24);
         visuals.selection.stroke = Stroke::new(1.0_f32, SIGNAL);
-        visuals.widgets.inactive.bg_fill = Color32::from_rgb(36, 39, 44);
-        visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 56, 63);
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, MUTED);
+        visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(22, 24, 29);
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, EDGE);
+        visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+        visuals.widgets.inactive.bg_fill = Color32::from_rgb(33, 36, 44);
+        visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 33, 40);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(48, 52, 62));
+        visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(45, 50, 60);
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(88, 96, 112));
+        visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+        visuals.widgets.active.bg_fill = Color32::from_rgb(55, 60, 72);
         visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, SIGNAL);
+        visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
         ctx.set_visuals(visuals);
         ctx.style_mut(|style| {
-            style.spacing.item_spacing = egui::vec2(12.0, 8.0);
-            style.spacing.button_padding = egui::vec2(12.0, 6.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+            style.spacing.button_padding = egui::vec2(10.0, 5.0);
+            style.spacing.scroll.bar_width = 7.0;
+            style.interaction.resize_grab_radius_side = 7.0;
+            style.interaction.resize_grab_radius_corner = 10.0;
         });
+        let (waveform_tx, waveform_rx) = mpsc::channel();
+        let saved_layout = crate::project::load_workspace_layout();
+        let pending_recovery = if source.is_none() {
+            crate::project::load_pending_recovery()
+        } else {
+            None
+        };
         let mut viewer = Self {
             document: None,
             loading: None,
-            scrub: None,
+            import_queue: VecDeque::new(),
+            project_path: None,
+            recent_projects: crate::project::load_recent_projects(),
+            pending_recovery,
+            autosave_note: None,
+            last_autosave_fp: None,
+            last_manual_save_fp: None,
+            emergency_saved_on_close: false,
+            suppress_auto_clip: false,
+            discovered: Vec::new(),
+            extra_scan_dirs: Vec::new(),
+            scan_rx: None,
+            cover_cache: HashMap::new(),
+            preview_rx: None,
+            import_modal_open: false,
+            import_modal_filter: String::new(),
+            import_modal_selected: HashSet::new(),
+            pending_switch: None,
+            active_doc_clip_id: None,
+            bg_layers: HashMap::new(),
+            next_bg_token: 1_u64 << 60,
+            scrub_time: None,
+            playhead_sec: 0.0,
+            timeline_playing: false,
+            last_gap_tick: Instant::now(),
+            timeline: TimelineProject::new(),
+            selected_clip_id: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            pending_undo_before: None,
+            history_acted: false,
+            key_step_dir: 0,
+            key_step_next: Instant::now(),
+            pending_playhead_sync: false,
+            last_seek_spawn: Instant::now(),
+            timeline_zoom: 1.0,
+            timeline_scroll: 0.0,
+            clip_drag: None,
+            dragging_media: None,
             error: None,
             camera: Camera::default(),
             stitch: StitchOptions::default(),
             engine: BackendEngine::new(ComputeBackend::Auto),
+            preview_quality: PreviewQuality::Medium,
             export_codec: ExportCodec::Auto,
+            last_render_ms: None,
+            bench_results: Vec::new(),
             texture: None,
             rendered: None,
             media: Vec::new(),
+            waveforms: HashMap::new(),
+            waveform_in_flight: HashSet::new(),
+            waveform_tx,
+            waveform_rx,
             inspector_open: true,
+            library_width: saved_layout.map(|l| l.library_width),
+            inspector_width: saved_layout.map(|l| l.inspector_width),
+            timeline_height: saved_layout.map(|l| l.timeline_height),
+            last_saved_layout: saved_layout,
             volume: 1.0,
             inspector_tab: 0,
-            edits: Edits::default(),
-            saved_edits: HashMap::new(),
+            fallback_edits: ClipEdits::default(),
             tracker: None,
             selecting: false,
             selection_start: None,
@@ -123,19 +431,464 @@ impl Viewer {
             export_message: None,
         };
         if let Some(path) = source {
-            viewer.load(ctx, path);
+            if is_project_file(&path) {
+                viewer.open_project(ctx, path);
+            } else {
+                viewer.enqueue_path_or_dir(ctx, path);
+            }
         }
+        viewer.start_scan(ctx);
         viewer
     }
 
-    fn choose(&mut self, ctx: &egui::Context) {
-        if self.loading.is_none() {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("Vídeo DJI 360", &["osv"])
-                .pick_file()
-            {
-                self.load(ctx, path);
+    fn selected_clip_index(&self) -> Option<usize> {
+        let target = self.selected_clip_id?;
+        let mut idx = 0usize;
+        for track in &self.timeline.tracks {
+            for clip in &track.clips {
+                if clip.id == target {
+                    return Some(idx);
+                }
+                idx += 1;
             }
+        }
+        None
+    }
+
+    fn select_clip_by_index(&mut self, index: Option<usize>) {
+        self.selected_clip_id = index.and_then(|target| {
+            self.timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .nth(target)
+                .map(|c| c.id)
+        });
+    }
+
+    fn build_project_snapshot(&self) -> crate::project::SavedProject {
+        crate::project::SavedProject {
+            media_paths: self.media.iter().map(|m| m.path.clone()).collect(),
+            timeline: self.timeline.clone(),
+            playhead_sec: self.playhead_sec,
+            timeline_zoom: self.timeline_zoom,
+            selected_clip_idx: self.selected_clip_index(),
+            preview_quality: self.preview_quality,
+            backend: self.engine.requested(),
+            export_codec: self.export_codec,
+            volume: self.volume,
+            stitch: self.stitch,
+        }
+    }
+
+    fn project_fingerprint(&self) -> ProjectFingerprint {
+        ProjectFingerprint {
+            timeline: self.timeline.clone(),
+            stitch: self.stitch,
+            media_paths: self.media.iter().map(|m| m.path.clone()).collect(),
+            preview_quality: self.preview_quality,
+            backend: self.engine.requested(),
+            export_codec: self.export_codec,
+            volume_milli: (self.volume * 1000.0).round() as i32,
+        }
+    }
+
+    fn maybe_autosave(&mut self, pointer_down: bool) {
+        if pointer_down
+            || self.clip_drag.is_some()
+            || self.suppress_auto_clip
+            || (self.timeline.is_empty() && self.media.is_empty())
+        {
+            return;
+        }
+        let fp = self.project_fingerprint();
+        if self.last_autosave_fp.as_ref() == Some(&fp) {
+            return;
+        }
+        let snapshot = self.build_project_snapshot();
+        if let Some(path) = self.project_path.clone() {
+            if crate::project::save_project(&path, &snapshot).is_ok() {
+                self.last_autosave_fp = Some(fp);
+                self.autosave_note = Some("Auto-guardado".to_owned());
+                crate::project::clear_pending_recovery();
+                self.pending_recovery = None;
+            }
+        } else if let Some(draft) = crate::project::autosave_draft_path() {
+            if crate::project::save_project(&draft, &snapshot).is_ok() {
+                crate::project::record_pending_recovery(&draft);
+                self.last_autosave_fp = Some(fp);
+                self.autosave_note = Some("Auto-guardado".to_owned());
+            }
+        }
+    }
+
+    fn emergency_save_on_exit(&mut self) {
+        if self.emergency_saved_on_close {
+            return;
+        }
+        self.emergency_saved_on_close = true;
+        if let (Some(lw), Some(iw), Some(th)) =
+            (self.library_width, self.inspector_width, self.timeline_height)
+        {
+            crate::project::save_workspace_layout(crate::project::WorkspaceLayout {
+                library_width: lw,
+                inspector_width: iw,
+                timeline_height: th,
+            });
+        }
+        if self.timeline.is_empty() && self.media.is_empty() {
+            return;
+        }
+        let snapshot = self.build_project_snapshot();
+        let fp = self.project_fingerprint();
+        if let Some(path) = self.project_path.clone() {
+            if self.last_autosave_fp.as_ref() != Some(&fp)
+                && crate::project::save_project(&path, &snapshot).is_ok()
+            {
+                crate::project::clear_pending_recovery();
+                return;
+            }
+            if self.last_autosave_fp.as_ref() == Some(&fp) {
+                return;
+            }
+        }
+        let stem = self
+            .project_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .or_else(|| self.media.first().and_then(|m| m.path.file_stem()))
+            .map(|s| s.to_string_lossy().into_owned());
+        if let Some(em_path) = crate::project::emergency_save_path(stem.as_deref()) {
+            if crate::project::save_project(&em_path, &snapshot).is_ok() {
+                crate::project::record_recent_project(&em_path);
+                crate::project::record_pending_recovery(&em_path);
+                crate::project::prune_old_emergency_saves(8);
+            }
+        }
+    }
+
+    fn save_project(&mut self, save_as: bool) {
+        let chosen = if !save_as {
+            self.project_path.clone()
+        } else {
+            None
+        };
+        let path = match chosen {
+            Some(p) => p,
+            None => {
+                let default_name = self
+                    .project_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .or_else(|| {
+                        self.media
+                            .first()
+                            .and_then(|m| m.path.file_stem())
+                            .map(|s| format!("{}.rdji", s.to_string_lossy()))
+                    })
+                    .unwrap_or_else(|| "proyecto.rdji".to_owned());
+                let Some(picked) = rfd::FileDialog::new()
+                    .add_filter("Proyecto ReverseDJI", &["rdji"])
+                    .set_file_name(&default_name)
+                    .save_file()
+                else {
+                    return;
+                };
+                if picked
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("rdji"))
+                {
+                    picked
+                } else {
+                    picked.with_extension("rdji")
+                }
+            }
+        };
+
+        let snapshot = self.build_project_snapshot();
+        let fp = self.project_fingerprint();
+        match crate::project::save_project(&path, &snapshot) {
+            Ok(()) => {
+                crate::project::record_recent_project(&path);
+                crate::project::clear_pending_recovery();
+                self.recent_projects = crate::project::load_recent_projects();
+                self.pending_recovery = None;
+                self.project_path = Some(path.clone());
+                self.last_autosave_fp = Some(fp.clone());
+                self.last_manual_save_fp = Some(fp);
+                self.autosave_note = Some("Guardado".to_owned());
+                self.export_message = Some(format!("Proyecto guardado · {}", name(&path)));
+                self.error = None;
+            }
+            Err(err) => {
+                self.error = Some(format!("Error al guardar proyecto · {err:#}"));
+            }
+        }
+    }
+
+    fn open_project_dialog(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Proyecto ReverseDJI", &["rdji"])
+            .pick_file()
+        {
+            self.open_project(ctx, path);
+        }
+    }
+
+    fn open_project(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let saved = match crate::project::load_project(&path) {
+            Ok(p) => p,
+            Err(err) => {
+                self.error = Some(format!("Error al abrir proyecto {} · {err:#}", name(&path)));
+                return;
+            }
+        };
+
+        if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
+        self.timeline_playing = false;
+        self.pending_switch = None;
+        self.scrub_time = None;
+        self.loading = None;
+        self.import_queue.clear();
+        self.media.clear();
+        self.document = None;
+        self.active_doc_clip_id = None;
+        self.bg_layers.clear();
+        self.rendered = None;
+        self.texture = None;
+        self.stop_tracking();
+        self.tracking_note = None;
+        self.tracking_curve.clear();
+
+        self.timeline = saved.timeline;
+        self.playhead_sec = saved.playhead_sec.max(0.0);
+        let max_zoom = max_timeline_zoom(self.timeline_duration());
+        self.timeline_zoom = saved.timeline_zoom.clamp(1.0, max_zoom);
+        self.select_clip_by_index(saved.selected_clip_idx);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.pending_undo_before = None;
+        self.history_acted = true;
+        self.preview_quality = saved.preview_quality;
+        self.engine.select(saved.backend);
+        self.export_codec = saved.export_codec;
+        self.volume = saved.volume.clamp(0.0, 1.0);
+        self.stitch = saved.stitch;
+        self.project_path = Some(path.clone());
+        crate::project::record_recent_project(&path);
+        crate::project::clear_pending_recovery();
+        self.pending_recovery = None;
+        self.recent_projects = crate::project::load_recent_projects();
+        self.error = None;
+
+        // Collect all unique media paths from saved media bin and timeline clips
+        let mut to_load: Vec<PathBuf> = Vec::new();
+        for p in saved.media_paths.into_iter().chain(
+            self.timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter().map(|c| c.path.clone())),
+        ) {
+            if p.exists() && !to_load.iter().any(|existing| same_path(existing, &p)) {
+                to_load.push(p);
+            }
+        }
+        self.suppress_auto_clip = !to_load.is_empty();
+        for media_path in to_load {
+            self.enqueue_import(ctx, media_path);
+        }
+        if !self.suppress_auto_clip {
+            self.sync_camera_to_playhead();
+        }
+        let fp = self.project_fingerprint();
+        self.last_autosave_fp = Some(fp.clone());
+        self.last_manual_save_fp = Some(fp);
+        self.autosave_note = Some("Cargado".to_owned());
+        self.export_message = Some(format!("Proyecto cargado · {}", name(&path)));
+    }
+
+    fn start_scan(&mut self, ctx: &egui::Context) {
+        if self.scan_rx.is_some() {
+            return;
+        }
+        let extra = self.extra_scan_dirs.clone();
+        let (send, recv) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let found = scan_default_locations(&extra);
+            let _ = send.send(found);
+            ctx.request_repaint();
+        });
+        self.scan_rx = Some(recv);
+    }
+
+    fn open_import_modal(&mut self, ctx: &egui::Context) {
+        self.import_modal_open = true;
+        if self.discovered.is_empty() && self.scan_rx.is_none() {
+            self.start_scan(ctx);
+        } else {
+            self.start_preview_worker(ctx);
+        }
+    }
+
+    fn start_preview_worker(&mut self, ctx: &egui::Context) {
+        if self.preview_rx.is_some() {
+            return;
+        }
+        let pending: Vec<PathBuf> = self
+            .discovered
+            .iter()
+            .filter(|d| !self.cover_cache.contains_key(&path_key(&d.path)))
+            .map(|d| d.path.clone())
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let (send, recv) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            for path in pending {
+                let preview = extract_osv_preview(&path);
+                if send.send((path, preview)).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+            }
+        });
+        self.preview_rx = Some(recv);
+    }
+
+    fn poll_scan(&mut self, ctx: &egui::Context) {
+        if let Some(recv) = &self.scan_rx {
+            match recv.try_recv() {
+                Ok(list) => {
+                    self.discovered = list;
+                    self.scan_rx = None;
+                    self.start_preview_worker(ctx);
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                }
+            }
+        }
+        if let Some(recv) = &self.preview_rx {
+            loop {
+                match recv.try_recv() {
+                    Ok((path, preview)) => {
+                        let key = path_key(&path);
+                        let entry = match preview {
+                            Some(prev) => {
+                                let tex = ctx.load_texture(
+                                    format!("osv-cover-{}", key),
+                                    egui::ColorImage::from_rgba_unmultiplied(
+                                        [prev.width as usize, prev.height as usize],
+                                        &prev.rgba,
+                                    ),
+                                    TextureOptions::LINEAR,
+                                );
+                                DetectedCover {
+                                    texture: Some(tex),
+                                    duration_secs: prev.duration_secs,
+                                }
+                            }
+                            None => DetectedCover {
+                                texture: None,
+                                duration_secs: None,
+                            },
+                        };
+                        self.cover_cache.insert(key, entry);
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        self.preview_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn choose(&mut self, ctx: &egui::Context) {
+        if let Some(files) = rfd::FileDialog::new()
+            .add_filter("Vídeo DJI 360", &["osv", "OSV"])
+            .pick_files()
+        {
+            for path in files {
+                self.enqueue_import(ctx, path);
+            }
+        }
+    }
+
+    fn choose_folder(&mut self, ctx: &egui::Context) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            if !self.extra_scan_dirs.iter().any(|d| same_path(d, &dir)) {
+                self.extra_scan_dirs.push(dir.clone());
+            }
+            let mut found = Vec::new();
+            collect_osv_in_dir(&dir, 4, &mut found);
+            if found.is_empty() {
+                self.error = Some(format!("No se encontraron archivos .OSV en {}", dir.display()));
+            }
+            self.start_scan(ctx);
+        }
+    }
+
+    fn is_media_loaded(&self, path: &Path) -> bool {
+        self.media.iter().any(|item| same_path(&item.path, path))
+            || self
+                .loading
+                .as_ref()
+                .is_some_and(|(loading_path, _)| same_path(loading_path, path))
+            || self.import_queue.iter().any(|queued| same_path(queued, path))
+    }
+
+    fn enqueue_path_or_dir(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if is_project_file(&path) {
+            self.open_project(ctx, path);
+        } else if path.is_dir() {
+            if !self.extra_scan_dirs.iter().any(|d| same_path(d, &path)) {
+                self.extra_scan_dirs.push(path.clone());
+            }
+            let mut found = Vec::new();
+            collect_osv_in_dir(&path, 4, &mut found);
+            found.sort_by(|a, b| a.path.cmp(&b.path));
+            if found.is_empty() {
+                self.error = Some(format!(
+                    "No se encontraron archivos .OSV en {}",
+                    path.display()
+                ));
+            } else {
+                for item in found {
+                    if !self.is_media_loaded(&item.path) {
+                        self.enqueue_import(ctx, item.path);
+                    }
+                }
+            }
+            self.start_scan(ctx);
+        } else if is_osv_file(&path) {
+            self.enqueue_import(ctx, path);
+        } else {
+            self.error = Some(format!(
+                "{} · Solo se admiten archivos .OSV o carpetas con .OSV",
+                name(&path)
+            ));
+        }
+    }
+
+    fn enqueue_import(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.loading.is_none() {
+            self.load(ctx, path);
+        } else if !self.import_queue.iter().any(|queued| same_path(queued, &path))
+            && !self
+                .loading
+                .as_ref()
+                .is_some_and(|(loading_path, _)| same_path(loading_path, &path))
+        {
+            self.import_queue.push_back(path);
         }
     }
 
@@ -144,18 +897,33 @@ impl Viewer {
             return;
         }
         self.error = None;
-        self.scrub = None;
+        self.scrub_time = None;
         if let Some(doc) = &mut self.document {
             doc.pause();
         }
         let (send, receive) = mpsc::channel();
         let worker_path = path.clone();
+        let quality = self.preview_quality;
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = send.send(Document::open(worker_path, &ctx));
+            let _ = send.send(Document::open_with_quality(worker_path, quality, &ctx));
             ctx.request_repaint();
         });
         self.loading = Some((path, receive));
+    }
+
+    fn set_preview_quality(&mut self, quality: PreviewQuality, ctx: &egui::Context) {
+        if self.preview_quality == quality {
+            return;
+        }
+        self.preview_quality = quality;
+        self.rendered = None;
+        self.bg_layers.clear();
+        if let Some(doc) = &mut self.document {
+            if let Err(err) = doc.set_preview_quality(quality, ctx) {
+                self.error = Some(format!("{err:#}"));
+            }
+        }
     }
 
     fn poll_load(&mut self, ctx: &egui::Context) {
@@ -169,7 +937,10 @@ impl Viewer {
         };
         let (path, _) = self.loading.take().unwrap();
         match result {
-            Ok(document) => {
+            Ok(mut document) => {
+                let timing = document.source.timing;
+                let fps = (1.0 / timing.seconds(1)).max(1.0);
+                let seconds = timing.seconds(timing.frames);
                 if !self.media.iter().any(|item| item.path == document.path) {
                     let size = [192, 108];
                     let pixels = self.engine.render_rgba(
@@ -188,44 +959,120 @@ impl Viewer {
                             egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
                             TextureOptions::LINEAR,
                         ),
-                        seconds: document
-                            .source
-                            .timing
-                            .seconds(document.source.timing.frames),
+                        seconds,
+                        frames: timing.frames,
+                        fps,
                     });
                 }
-                if let Some(previous) = &self.document {
-                    self.saved_edits
-                        .insert(previous.path.clone(), std::mem::take(&mut self.edits));
+                if document.source.has_audio {
+                    self.start_waveform(ctx, document.path.clone());
+                } else {
+                    self.waveforms.entry(path_key(&document.path)).or_insert(None);
                 }
-                self.edits = self.saved_edits.remove(&document.path).unwrap_or_default();
-                let last = document.source.timing.frames - 1;
-                self.edits.trim_start = self.edits.trim_start.min(last);
-                self.edits.trim_end = self
-                    .edits
-                    .trim_end
-                    .map(|end| end.clamp(self.edits.trim_start, last));
-                self.edits.keyframes.retain(|frame, _| *frame <= last);
-                self.document = Some(document);
-                self.stop_tracking();
-                self.tracking_note = None;
-                self.tracking_curve.clear();
-                self.camera =
-                    camera_at(&self.edits.keyframes, 0, self.edits.easing).unwrap_or_default();
-                self.rendered = None;
+
+                let pending = self.pending_switch.take();
+                if let Some(sw) = pending.filter(|sw| sw.path == document.path) {
+                    if sw.source_frame > 0 {
+                        let _ = document.seek(sw.source_frame, ctx);
+                    }
+                    self.active_doc_clip_id = Some(sw.clip_id);
+                    self.document = Some(document);
+                    self.stop_tracking();
+                    self.rendered = None;
+                    if sw.resume_play && self.timeline_playing {
+                        if let Some(doc) = &mut self.document {
+                            if !doc.playing {
+                                let _ = doc.toggle(ctx);
+                            }
+                        }
+                    }
+                } else {
+                    // Add first imported clip to V1 automatically when the timeline is still empty
+                    if self.timeline.is_empty() && !self.suppress_auto_clip {
+                        let cid = self.timeline.add_clip(
+                            0,
+                            document.path.clone(),
+                            seconds,
+                            timing.frames,
+                            fps,
+                            None,
+                        );
+                        if self.selected_clip_id.is_none() {
+                            self.selected_clip_id = cid;
+                        }
+                        if self.active_doc_clip_id.is_none() {
+                            self.active_doc_clip_id = cid;
+                        }
+                        self.history_acted = true;
+                    }
+                    self.document = Some(document);
+                    self.stop_tracking();
+                    self.tracking_note = None;
+                    self.tracking_curve.clear();
+                    self.sync_camera_to_playhead();
+                    self.rendered = None;
+                }
             }
-            Err(error) => self.error = Some(format!("{} · {error:#}", name(&path))),
+            Err(error) => {
+                self.pending_switch = None;
+                self.timeline_playing = false;
+                self.error = Some(format!("{} · {error:#}", name(&path)));
+            }
+        }
+        if self.loading.is_none() {
+            if let Some(next_path) = self.import_queue.pop_front() {
+                self.load(ctx, next_path);
+            } else if self.suppress_auto_clip {
+                self.suppress_auto_clip = false;
+                self.seek_timeline(self.playhead_sec, ctx);
+                let fp = self.project_fingerprint();
+                self.last_autosave_fp = Some(fp.clone());
+                self.last_manual_save_fp = Some(fp);
+            }
         }
     }
 
+    fn current_clip(&self) -> Option<&TimelineClip> {
+        if let Some(id) = self.selected_clip_id {
+            if let Some((_, _, clip)) = self.timeline.find_clip(id) {
+                return Some(clip);
+            }
+        }
+        self.timeline.active_clip_at(self.playhead_sec).map(|(_, c)| c)
+    }
+
+    fn current_edits(&self) -> &ClipEdits {
+        self.current_clip()
+            .map(|c| &c.edits)
+            .unwrap_or(&self.fallback_edits)
+    }
+
+    fn current_edits_mut(&mut self) -> &mut ClipEdits {
+        let target_id = self
+            .selected_clip_id
+            .filter(|id| self.timeline.find_clip(*id).is_some())
+            .or_else(|| {
+                self.timeline
+                    .active_clip_at(self.playhead_sec)
+                    .map(|(_, c)| c.id)
+            });
+        if let Some(id) = target_id {
+            if let Some((_, _, clip)) = self.timeline.find_clip_mut(id) {
+                return &mut clip.edits;
+            }
+        }
+        &mut self.fallback_edits
+    }
+
     fn correction(&self) -> Rotation {
+        let stab = self.current_edits().stabilization;
         self.document
             .as_ref()
             .and_then(|doc| {
                 doc.source
                     .motion
                     .as_ref()
-                    .map(|motion| motion.correction(doc.frame, self.edits.stabilization))
+                    .map(|motion| motion.correction(doc.frame, stab))
             })
             .unwrap_or(Rotation::IDENTITY)
     }
@@ -234,7 +1081,8 @@ impl Viewer {
         if self.camera.panorama {
             2.0
         } else {
-            [16.0 / 9.0, 9.0 / 16.0, 1.0, 4.0 / 3.0, 21.0 / 9.0][self.edits.aspect_index]
+            let idx = self.current_edits().aspect_index.min(4);
+            [16.0 / 9.0, 9.0 / 16.0, 1.0, 4.0 / 3.0, 21.0 / 9.0][idx]
         }
     }
 
@@ -242,6 +1090,23 @@ impl Viewer {
         self.tracker = None;
         self.selecting = false;
         self.selection_start = None;
+    }
+
+    fn sync_camera_to_playhead(&mut self) {
+        let active = self
+            .timeline
+            .active_clip_at(self.playhead_sec)
+            .map(|(_, c)| c.clone());
+        if let Some(clip) = active {
+            let frame = clip.source_frame_at(self.playhead_sec);
+            if let Some(cam) = crate::export::interpolate_camera(
+                &clip.edits.keyframes,
+                frame,
+                clip.edits.easing,
+            ) {
+                self.camera = cam;
+            }
+        }
     }
 
     fn advance_camera(&mut self) {
@@ -256,9 +1121,520 @@ impl Viewer {
             } else if doc.frame % 3 == 0 {
                 self.tracking_curve.insert(doc.frame, self.camera);
             }
-        } else if let Some(camera) = camera_at(&self.edits.keyframes, doc.frame, self.edits.easing)
+        } else {
+            let edits = self.current_edits();
+            if let Some(camera) =
+                crate::export::interpolate_camera(&edits.keyframes, doc.frame, edits.easing)
+            {
+                self.camera = camera;
+            }
+        }
+    }
+
+    fn step_time(&mut self, delta_sec: f64, ctx: &egui::Context) {
+        if delta_sec == 0.0 {
+            return;
+        }
+        self.timeline_playing = false;
+        if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
+        let total = self.timeline_duration();
+        let target = (self.playhead_sec + delta_sec).clamp(0.0, total);
+        self.playhead_sec = target;
+        self.scrub_time = None;
+        self.stop_tracking();
+        self.sync_camera_to_playhead();
+        self.rendered = None;
+
+        let Some((_, clip)) = self.timeline.active_clip_at(target) else {
+            self.pending_playhead_sync = false;
+            return;
+        };
+        let clip = clip.clone();
+        let target_frame = clip.source_frame_at(target);
+        let can_seek_now = match &self.document {
+            Some(doc) if doc.path == clip.path => {
+                !doc.would_respawn_decoder(target_frame)
+                    || (doc.seek_to.is_none()
+                        && self.last_seek_spawn.elapsed() >= std::time::Duration::from_millis(140))
+            }
+            _ => self.loading.is_none() && self.key_step_dir == 0,
+        };
+        if can_seek_now {
+            if self
+                .document
+                .as_ref()
+                .is_some_and(|d| d.path == clip.path && d.would_respawn_decoder(target_frame))
+            {
+                self.last_seek_spawn = Instant::now();
+            }
+            self.pending_playhead_sync = false;
+            self.seek_timeline(target, ctx);
+        } else {
+            self.pending_playhead_sync = true;
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        self.keep_playhead_in_view();
+    }
+
+    fn start_waveform(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let key = path_key(&path);
+        if self.waveforms.contains_key(&key) || self.waveform_in_flight.contains(&key) {
+            return;
+        }
+        self.waveform_in_flight.insert(key);
+        let tx = self.waveform_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let wf = AudioWaveform::extract(&path).ok().flatten().map(Arc::new);
+            let _ = tx.send((path, wf));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_waveforms(&mut self) {
+        while let Ok((path, wf)) = self.waveform_rx.try_recv() {
+            let key = path_key(&path);
+            self.waveform_in_flight.remove(&key);
+            self.waveforms.insert(key, wf);
+        }
+    }
+
+    fn seek_timeline(&mut self, timeline_sec: f64, ctx: &egui::Context) {
+        let total = self.timeline_duration();
+        let clamped = timeline_sec.clamp(0.0, total);
+        self.playhead_sec = clamped;
+        self.scrub_time = None;
+        self.stop_tracking();
+
+        let active = self
+            .timeline
+            .active_clip_at(clamped)
+            .map(|(_, c)| c.clone());
+        if let Some(clip) = active {
+            self.selected_clip_id = Some(clip.id);
+            let target_frame = clip.source_frame_at(clamped);
+            self.ensure_clip_loaded(&clip, target_frame, self.timeline_playing, ctx);
+        } else if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
+        self.sync_camera_to_playhead();
+        self.rendered = None;
+    }
+
+    fn ensure_clip_loaded(
+        &mut self,
+        clip: &TimelineClip,
+        source_frame: u32,
+        resume_play: bool,
+        ctx: &egui::Context,
+    ) {
+        if let Some(doc) = &mut self.document {
+            if doc.path == clip.path {
+                self.active_doc_clip_id = Some(clip.id);
+                if source_frame != doc.frame || doc.seek_to.is_some() {
+                    if let Err(err) = doc.seek(source_frame, ctx) {
+                        doc.pause();
+                        self.timeline_playing = false;
+                        self.error = Some(format!("{err:#}"));
+                    }
+                }
+                if resume_play && !doc.playing {
+                    let _ = doc.toggle(ctx);
+                } else if !resume_play && doc.playing {
+                    doc.pause();
+                }
+                return;
+            }
+        }
+        if self.loading.is_none() {
+            self.pending_switch = Some(PendingClipSwitch {
+                clip_id: clip.id,
+                path: clip.path.clone(),
+                source_frame,
+                resume_play,
+            });
+            self.load(ctx, clip.path.clone());
+        }
+    }
+
+    fn toggle_playback(&mut self, ctx: &egui::Context) {
+        if self.loading.is_some() {
+            return;
+        }
+        if self.timeline_playing {
+            self.timeline_playing = false;
+            if let Some(doc) = &mut self.document {
+                doc.pause();
+            }
+            return;
+        }
+
+        let total = self.timeline_duration();
+        if total <= 0.0 {
+            return;
+        }
+        if self.playhead_sec >= total - 0.02 {
+            self.playhead_sec = 0.0;
+        }
+        self.timeline_playing = true;
+        self.last_gap_tick = Instant::now();
+        if let Some((_, clip)) = self.timeline.active_clip_at(self.playhead_sec) {
+            let clip = clip.clone();
+            let frame = clip.source_frame_at(self.playhead_sec);
+            self.ensure_clip_loaded(&clip, frame, true, ctx);
+        } else if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
+        ctx.request_repaint();
+    }
+
+    fn tick_timeline(&mut self, ctx: &egui::Context) {
+        let active_clip = self
+            .timeline
+            .active_clip_at(self.playhead_sec)
+            .map(|(_, c)| c.clone());
+        let track_muted = active_clip
+            .as_ref()
+            .and_then(|c| self.timeline.find_clip(c.id))
+            .is_some_and(|(ti, _, _)| self.timeline.tracks[ti].muted);
+        let clip_vol = active_clip
+            .as_ref()
+            .map_or(1.0, |c| c.edits.volume)
+            .clamp(0.0, 2.0);
+        let volume = if track_muted {
+            0.0
+        } else {
+            (self.volume * clip_vol).clamp(0.0, 2.0)
+        };
+
+        let limit_ceiling = active_clip.as_ref().and_then(|c| {
+            c.edits
+                .limit_enabled
+                .then(|| crate::waveform::db_to_linear(c.edits.limit_db).clamp(0.0625, 1.0))
+        });
+        let reverb_mix = active_clip
+            .as_ref()
+            .map_or(0.0, |c| c.edits.reverb_mix)
+            .clamp(0.0, 1.0);
+
+        let tick_res = self
+            .document
+            .as_mut()
+            .map(|doc| doc.tick(ctx, self.scrub_time.is_some(), volume, limit_ceiling, reverb_mix));
+        if let Some(res) = tick_res {
+            match res {
+                Ok(true) => {
+                    self.rendered = None;
+                    let driving_clip = self
+                        .active_doc_clip_id
+                        .and_then(|id| self.timeline.find_clip(id).map(|(_, _, c)| c.clone()))
+                        .or_else(|| active_clip.clone());
+                    if let Some(clip) = driving_clip {
+                        let doc_info = self.document.as_ref().and_then(|doc| {
+                            (doc.path == clip.path && doc.seek_to.is_none())
+                                .then(|| doc.source.timing.seconds(doc.frame))
+                        });
+                        if let Some(src_sec) = doc_info {
+                            let tl_t = clip.timeline_start + (src_sec - clip.in_time);
+                            let total = self.timeline_duration();
+                            if tl_t >= clip.timeline_end() - 1e-4 && tl_t >= total - 1e-4 {
+                                self.playhead_sec = total;
+                                self.timeline_playing = false;
+                                if let Some(doc) = &mut self.document {
+                                    doc.pause();
+                                }
+                            } else if self.timeline_playing {
+                                let clamped_t = tl_t.clamp(clip.timeline_start, total);
+                                self.playhead_sec = clamped_t;
+                                self.keep_playhead_in_view();
+                                let next_top = self
+                                    .timeline
+                                    .active_clip_at(clamped_t)
+                                    .map(|(_, c)| c.clone());
+                                if next_top.as_ref().map(|c| c.id) != Some(clip.id) {
+                                    if let Some(nc) = next_top {
+                                        let nf = nc.source_frame_at(clamped_t);
+                                        self.ensure_clip_loaded(&nc, nf, true, ctx);
+                                    } else {
+                                        self.active_doc_clip_id = None;
+                                        self.last_gap_tick = Instant::now();
+                                        if let Some(doc) = &mut self.document {
+                                            doc.pause();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.advance_camera();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.timeline_playing = false;
+                    self.error = Some(format!("{error:#}"));
+                }
+            }
+        }
+
+        // Keep document synced when playhead steps into an overlapping track even during playback
+        if self.timeline_playing && self.loading.is_none() {
+            if let Some(top_now) = active_clip.as_ref() {
+                let doc_matches = self.active_doc_clip_id == Some(top_now.id)
+                    && self
+                        .document
+                        .as_ref()
+                        .is_some_and(|d| d.path == top_now.path);
+                if !doc_matches {
+                    let nf = top_now.source_frame_at(self.playhead_sec);
+                    self.ensure_clip_loaded(top_now, nf, true, ctx);
+                }
+            }
+        }
+
+        // Advance playhead across gaps where no clip is active
+        if self.timeline_playing && active_clip.is_none() && self.loading.is_none() {
+            let now = Instant::now();
+            let dt = (now - self.last_gap_tick).as_secs_f64().min(0.1);
+            self.last_gap_tick = now;
+            self.playhead_sec += dt;
+            let total = self.timeline_duration();
+            if self.playhead_sec >= total {
+                self.playhead_sec = total;
+                self.timeline_playing = false;
+            } else if let Some((_, next_clip)) = self.timeline.active_clip_at(self.playhead_sec) {
+                let nc = next_clip.clone();
+                let nf = nc.source_frame_at(self.playhead_sec);
+                self.ensure_clip_loaded(&nc, nf, true, ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            self.keep_playhead_in_view();
+        } else {
+            self.last_gap_tick = Instant::now();
+        }
+    }
+
+    fn timeline_duration(&self) -> f64 {
+        let tl = self.timeline.total_duration();
+        if tl > 0.0 {
+            tl
+        } else if let Some(doc) = &self.document {
+            doc.source.timing.seconds(doc.source.timing.frames)
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn timeline_view_span(&self, total_dur: f64) -> f64 {
+        let dur = total_dur.max(10.0);
+        let max_zoom = max_timeline_zoom(dur);
+        let zoom = f64::from(self.timeline_zoom.clamp(1.0, max_zoom));
+        (dur / zoom).max(0.25).min(dur)
+    }
+
+    pub(super) fn set_timeline_zoom(&mut self, new_zoom: f32, anchor_sec: f64, anchor_frac: f64) {
+        let total_dur = self.timeline_duration().max(10.0);
+        let max_zoom = max_timeline_zoom(total_dur);
+        let clamped = new_zoom.clamp(1.0, max_zoom);
+        self.timeline_zoom = clamped;
+        let new_span = (total_dur / f64::from(clamped)).max(0.25).min(total_dur);
+        let max_scroll = (total_dur - new_span).max(0.0);
+        let desired_start = anchor_sec - anchor_frac.clamp(0.0, 1.0) * new_span;
+        self.timeline_scroll = desired_start.clamp(0.0, max_scroll) as f32;
+    }
+
+    pub(super) fn zoom_timeline_anchored_playhead(&mut self, new_zoom: f32) {
+        let total_dur = self.timeline_duration().max(10.0);
+        let span = self.timeline_view_span(total_dur);
+        let start = f64::from(self.timeline_scroll);
+        let frac = if self.playhead_sec >= start && self.playhead_sec <= start + span {
+            (self.playhead_sec - start) / span
+        } else {
+            0.5
+        };
+        self.set_timeline_zoom(new_zoom, self.playhead_sec, frac);
+    }
+
+    fn keep_playhead_in_view(&mut self) {
+        let total_dur = self.timeline_duration().max(10.0);
+        let span = self.timeline_view_span(total_dur);
+        if span >= total_dur - 1e-3 {
+            self.timeline_scroll = 0.0;
+            return;
+        }
+        let max_scroll = (total_dur - span).max(0.0);
+        let start = f64::from(self.timeline_scroll);
+        let end = start + span;
+        let margin = (span * 0.08).min(0.5);
+        if self.playhead_sec < start + margin {
+            self.timeline_scroll = (self.playhead_sec - margin).clamp(0.0, max_scroll) as f32;
+        } else if self.playhead_sec > end - margin {
+            let next = if self.timeline_playing {
+                self.playhead_sec - span * 0.15
+            } else {
+                self.playhead_sec - span + margin
+            };
+            self.timeline_scroll = next.clamp(0.0, max_scroll) as f32;
+        }
+    }
+
+    fn snapshot_undo_state(&self) -> UndoState {
+        UndoState {
+            timeline: self.timeline.clone(),
+            selected_clip_id: self.selected_clip_id,
+            stitch: self.stitch,
+            playhead_sec: self.playhead_sec,
+        }
+    }
+
+    fn edit_state_changed(a: &UndoState, b: &UndoState) -> bool {
+        a.timeline != b.timeline || a.stitch != b.stitch
+    }
+
+    fn push_undo_state(&mut self, state: UndoState) {
+        if self.undo_stack.len() >= 100 {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(state);
+        self.redo_stack.clear();
+    }
+
+    fn apply_undo_state(&mut self, state: UndoState, ctx: &egui::Context) {
+        self.timeline = state.timeline;
+        self.stitch = state.stitch;
+        self.playhead_sec = state.playhead_sec.clamp(0.0, self.timeline_duration());
+        self.clip_drag = None;
+        self.pending_undo_before = None;
+        self.scrub_time = None;
+        self.stop_tracking();
+        self.seek_timeline(self.playhead_sec, ctx);
+        if let Some(id) = state.selected_clip_id {
+            if self.timeline.find_clip(id).is_some() {
+                self.selected_clip_id = Some(id);
+            }
+        } else {
+            self.selected_clip_id = None;
+        }
+        self.history_acted = true;
+        self.rendered = None;
+    }
+
+    fn undo(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(prev) = self.undo_stack.pop() {
+            let current = self.snapshot_undo_state();
+            self.redo_stack.push(current);
+            self.apply_undo_state(prev, ctx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn redo(&mut self, ctx: &egui::Context) -> bool {
+        if let Some(next) = self.redo_stack.pop() {
+            let current = self.snapshot_undo_state();
+            self.undo_stack.push(current);
+            self.apply_undo_state(next, ctx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn target_clip_at_playhead(&self) -> Option<u64> {
+        self.selected_clip_id
+            .filter(|id| {
+                self.timeline
+                    .find_clip(*id)
+                    .is_some_and(|(_, _, c)| c.contains_time(self.playhead_sec))
+            })
+            .or_else(|| {
+                self.timeline
+                    .active_clip_at(self.playhead_sec)
+                    .map(|(_, c)| c.id)
+            })
+    }
+
+    fn split_selected_at_playhead(&mut self) -> bool {
+        if let Some(id) = self.target_clip_at_playhead() {
+            if let Some(right_id) = self.timeline.split_clip_at(id, self.playhead_sec) {
+                self.selected_clip_id = Some(right_id);
+                self.rendered = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn trim_start_to_playhead(&mut self, ctx: &egui::Context) -> bool {
+        let Some(id) = self.target_clip_at_playhead() else {
+            return false;
+        };
+        let t = self.playhead_sec;
+        let Some((_, _, clip)) = self.timeline.find_clip_mut(id) else {
+            return false;
+        };
+        if t <= clip.timeline_start + 1e-4
+            || t >= clip.timeline_end() - crate::timeline::MIN_CLIP_DURATION
         {
-            self.camera = camera;
+            return false;
+        }
+        clip.trim_left_to(t);
+        self.selected_clip_id = Some(id);
+        self.rendered = None;
+        self.seek_timeline(self.playhead_sec, ctx);
+        true
+    }
+
+    fn trim_end_to_playhead(&mut self, ctx: &egui::Context) -> bool {
+        let Some(id) = self.target_clip_at_playhead() else {
+            return false;
+        };
+        let t = self.playhead_sec;
+        let Some((_, _, clip)) = self.timeline.find_clip_mut(id) else {
+            return false;
+        };
+        if t < clip.timeline_start + crate::timeline::MIN_CLIP_DURATION
+            || t >= clip.timeline_end() - 1e-4
+        {
+            return false;
+        }
+        clip.trim_right_to(t);
+        self.selected_clip_id = Some(id);
+        self.rendered = None;
+        if self.timeline.active_clip_at(self.playhead_sec).is_none() {
+            self.timeline_playing = false;
+            if let Some(doc) = &mut self.document {
+                doc.pause();
+            }
+        } else {
+            self.seek_timeline(self.playhead_sec, ctx);
+        }
+        true
+    }
+
+    fn delete_selected_clip(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.selected_clip_id.take() {
+            if self.timeline.remove_clip(id) {
+                self.stop_tracking();
+                let active = self
+                    .timeline
+                    .active_clip_at(self.playhead_sec)
+                    .map(|(_, c)| c.clone());
+                if let Some(clip) = active {
+                    self.selected_clip_id = Some(clip.id);
+                    let f = clip.source_frame_at(self.playhead_sec);
+                    self.ensure_clip_loaded(&clip, f, false, ctx);
+                } else {
+                    self.timeline_playing = false;
+                    if let Some(doc) = &mut self.document {
+                        doc.pause();
+                    }
+                }
+                self.rendered = None;
+            }
         }
     }
 
@@ -287,24 +1663,151 @@ impl Viewer {
                 self.camera.zoom((-scroll * 0.002).exp());
             }
         }
-        let scale = (960.0 / area.width().max(area.height())).min(1.0);
+        if !self.timeline.is_empty() && self.timeline.active_clip_at(self.playhead_sec).is_none() {
+            ui.painter().rect_filled(area, 0.0, Color32::from_rgb(13, 17, 22));
+            return;
+        }
+        let scale = (self.preview_quality.viewport_max_dim() / area.width().max(area.height())).min(1.0);
         let size = [
             (area.width() * scale).round().max(2.0) as usize,
             (area.height() * scale).round().max(2.0) as usize,
         ];
         let correction = self.correction();
-        let doc = self.document.as_ref().unwrap();
-        let view = (doc.frame_token, self.camera, correction, self.stitch, size);
+        if self.document.is_none() {
+            ui.painter().rect_filled(area, 0.0, Color32::from_rgb(13, 17, 22));
+            return;
+        };
+
+        let sample_t = self.scrub_time.unwrap_or(self.playhead_sec);
+        let stack: Vec<TimelineClip> = self
+            .timeline
+            .visible_clips_at(sample_t)
+            .into_iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+        let bg_count = stack.len().saturating_sub(1);
+        let bg_ids: HashSet<u64> = stack.iter().take(bg_count).map(|c| c.id).collect();
+        self.bg_layers.retain(|id, _| bg_ids.contains(id));
+
+        let mut bg_meta: Vec<(u64, u64, Camera, Rotation, f32, f32, f32, f32)> =
+            Vec::with_capacity(bg_count);
+        let ctx_ref = ui.ctx();
+        for layer_clip in stack.iter().take(bg_count) {
+            let quality = self.preview_quality;
+            if !self.bg_layers.contains_key(&layer_clip.id) {
+                if let Ok(bg) = BgLayer::open(layer_clip.path.clone(), quality) {
+                    self.bg_layers.insert(layer_clip.id, bg);
+                }
+            }
+            let Some(entry) = self.bg_layers.get_mut(&layer_clip.id) else {
+                continue;
+            };
+            let target_f = layer_clip.source_frame_at(sample_t);
+            let _ = entry.sync_to(target_f, quality, &mut self.next_bg_token, ctx_ref);
+            let bg_cam = interpolate_camera(
+                &layer_clip.edits.keyframes,
+                target_f,
+                layer_clip.edits.easing,
+            )
+            .unwrap_or_default();
+            let bg_rot = entry
+                .source
+                .motion
+                .as_ref()
+                .map_or(Rotation::IDENTITY, |m| m.correction(target_f, layer_clip.edits.stabilization));
+            bg_meta.push((
+                layer_clip.id,
+                entry.frame_token,
+                bg_cam,
+                bg_rot,
+                layer_clip.edits.opacity,
+                layer_clip.edits.scale,
+                layer_clip.edits.pos_x,
+                layer_clip.edits.pos_y,
+            ));
+        }
+
+        let top_clip = stack.last();
+        let layer_sig = hash_layer_stack(top_clip, &bg_meta);
+        let doc_frame_token = self.document.as_ref().map_or(0, |d| d.frame_token);
+        let view = (doc_frame_token, self.camera, correction, self.stitch, size, layer_sig);
         if self.rendered != Some(view) {
-            let pixels = self.engine.render_rgba(
-                &doc.clip,
-                doc.frame_token,
-                self.camera,
-                correction,
-                self.stitch,
-                size[0],
-                size[1],
-            );
+            let started = Instant::now();
+            let top_full_opaque = top_clip.is_none_or(TimelineClip::is_opaque_fullscreen);
+            let pixels = if bg_meta.is_empty() && top_full_opaque {
+                let doc = self.document.as_ref().unwrap();
+                self.engine.render_rgba(
+                    &doc.clip,
+                    doc.frame_token,
+                    self.camera,
+                    correction,
+                    self.stitch,
+                    size[0],
+                    size[1],
+                )
+            } else {
+                let mut canvas = vec![0_u8; size[0] * size[1] * 4];
+                for px in canvas.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                for &(id, tok, bg_cam, bg_rot, opacity, scale, pos_x, pos_y) in &bg_meta {
+                    if let Some(bg) = self.bg_layers.get(&id) {
+                        if let Some(clip) = &bg.clip {
+                            let (ow, oh) = overlay_dimensions(size[0], size[1], scale);
+                            let layer_rgba = self.engine.render_rgba(
+                                clip,
+                                tok,
+                                bg_cam,
+                                bg_rot,
+                                self.stitch,
+                                ow,
+                                oh,
+                            );
+                            composite_layer_over(
+                                &mut canvas,
+                                size[0],
+                                size[1],
+                                &layer_rgba,
+                                ow,
+                                oh,
+                                pos_x,
+                                pos_y,
+                                opacity,
+                                4,
+                            );
+                        }
+                    }
+                }
+                if let Some(doc) = self.document.as_ref() {
+                    let (op, sc, px, py) = top_clip.map_or((1.0, 1.0, 0.0, 0.0), |c| {
+                        (c.edits.opacity, c.edits.scale, c.edits.pos_x, c.edits.pos_y)
+                    });
+                    let (ow, oh) = overlay_dimensions(size[0], size[1], sc);
+                    let top_rgba = self.engine.render_rgba(
+                        &doc.clip,
+                        doc.frame_token,
+                        self.camera,
+                        correction,
+                        self.stitch,
+                        ow,
+                        oh,
+                    );
+                    composite_layer_over(
+                        &mut canvas,
+                        size[0],
+                        size[1],
+                        &top_rgba,
+                        ow,
+                        oh,
+                        px,
+                        py,
+                        op,
+                        4,
+                    );
+                }
+                canvas
+            };
+            self.last_render_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
             let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
             if let Some(texture) = &mut self.texture {
                 texture.set(image, TextureOptions::LINEAR);
@@ -404,15 +1907,21 @@ impl Viewer {
     }
 
     fn export_mp4(&mut self, ctx: &egui::Context) {
-        let Some(doc) = &mut self.document else {
+        if self.timeline.is_empty() && self.document.is_none() {
             return;
-        };
+        }
         let spatial_360 = self.camera.panorama
-            && !self.edits.keyframes.values().any(|camera| !camera.panorama);
+            && !self
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .flat_map(|c| c.edits.keyframes.values())
+                .any(|camera| !camera.panorama);
         let default_name = if spatial_360 {
             "panorama360.mp4"
         } else {
-            "reencuadre.mp4"
+            "montaje.mp4"
         };
         let Some(path) = rfd::FileDialog::new()
             .add_filter("Vídeo MP4", &["mp4"])
@@ -429,9 +1938,10 @@ impl Viewer {
         } else {
             path.with_extension("mp4")
         };
-        doc.pause();
-        let input = doc.path.clone();
-        let end = self.edits.trim_end.unwrap_or(doc.source.timing.frames - 1);
+        self.timeline_playing = false;
+        if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
         let (width, height) = if spatial_360 {
             (2560, 1280)
         } else {
@@ -448,37 +1958,42 @@ impl Viewer {
             };
             (width, height)
         };
-        let options = crate::export::ExportOptions {
-            frames: self.edits.trim_start..=end,
+
+        let mut tl_snapshot = crate::timeline::TimelineProject::new();
+        if !self.timeline.is_empty() {
+            tl_snapshot.tracks = self.timeline.tracks.clone();
+        } else if let Some(doc) = &self.document {
+            let timing = doc.source.timing;
+            let fps = (1.0 / timing.seconds(1)).max(1.0);
+            let dur = timing.seconds(timing.frames);
+            if let Some(id) = tl_snapshot.add_clip(0, doc.path.clone(), dur, timing.frames, fps, Some(0.0)) {
+                if let Some((_, _, c)) = tl_snapshot.find_clip_mut(id) {
+                    c.edits = self.fallback_edits.clone();
+                }
+            }
+        }
+
+        let options = crate::export::TimelineExportOptions {
             size: [width, height],
-            stabilization: self.edits.stabilization,
             stitch: self.stitch,
             backend: self.engine.requested(),
             codec: self.export_codec,
             spatial_360,
+            fallback_camera: self.camera,
         };
-        let camera = self.camera;
-        let keys = self.edits.keyframes.clone();
-        let easing = self.edits.easing;
         let (sender, receiver) = mpsc::channel();
         self.export = Some(receiver);
-        self.export_progress = Some((0, end - self.edits.trim_start + 1));
+        self.export_progress = Some((0, 1));
         self.export_message = None;
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = crate::export::write_mp4(
-                &input,
-                &path,
-                options,
-                |frame| camera_at(&keys, frame, easing).unwrap_or(camera),
-                |done, total| {
-                    sender
-                        .send(ExportEvent::Progress(done, total))
-                        .map_err(|_| anyhow::anyhow!("Exportación cerrada"))?;
-                    ctx.request_repaint();
-                    Ok(())
-                },
-            );
+            let result = crate::export::write_timeline_mp4(&tl_snapshot, &path, options, |done, total| {
+                sender
+                    .send(ExportEvent::Progress(done, total))
+                    .map_err(|_| anyhow::anyhow!("Exportación cerrada"))?;
+                ctx.request_repaint();
+                Ok(())
+            });
             let _ = sender.send(ExportEvent::Done(result.map(|()| path)));
             ctx.request_repaint();
         });
@@ -503,78 +2018,222 @@ impl Viewer {
             }
         }
     }
-}
 
-impl eframe::App for Viewer {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update_ui(&mut self, ctx: &egui::Context) {
+        self.history_acted = false;
+        self.poll_scan(ctx);
         self.poll_load(ctx);
+        self.poll_waveforms();
         self.poll_export();
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::O)) {
-            self.choose(ctx);
+        if self.import_modal_open && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+            self.import_modal_open = false;
         }
-        if let Some(path) = ctx.input(|input| {
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
+        }) {
+            self.save_project(true);
+        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+            self.save_project(false);
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::O)) {
+            self.open_import_modal(ctx);
+        }
+        if !self.import_modal_open && !ctx.wants_keyboard_input() {
+            if ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
+                    || input.consume_key(egui::Modifiers::COMMAND, Key::Y)
+            }) {
+                self.redo(ctx);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
+                self.undo(ctx);
+            }
+            if ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND, Key::Plus)
+                    || input.consume_key(egui::Modifiers::COMMAND, Key::Equals)
+            }) {
+                self.zoom_timeline_anchored_playhead(self.timeline_zoom * 1.4);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Minus)) {
+                self.zoom_timeline_anchored_playhead(self.timeline_zoom / 1.4);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Num0)) {
+                self.set_timeline_zoom(1.0, 0.0, 0.0);
+            }
+        }
+        let before_edit = (!self.history_acted).then(|| self.snapshot_undo_state());
+
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
             input
                 .raw
                 .dropped_files
                 .iter()
-                .find_map(|file| file.path.clone())
-        }) {
-            self.load(ctx, path);
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            self.enqueue_path_or_dir(ctx, path);
         }
-        if let Some(doc) = &mut self.document {
-            if self.loading.is_none()
-                && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Space))
-            {
-                if let Err(error) = doc.toggle(ctx) {
-                    self.error = Some(format!("{error:#}"));
-                }
-            }
-            match doc.tick(ctx, self.scrub.is_some(), self.volume) {
-                Ok(true) => {
-                    self.rendered = None;
-                    self.advance_camera();
-                }
-                Ok(false) => {}
-                Err(error) => self.error = Some(format!("{error:#}")),
+        if !self.import_modal_open
+            && self.loading.is_none()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Space))
+        {
+            self.toggle_playback(ctx);
+        }
+        self.tick_timeline(ctx);
+
+        // Flush any coalesced arrow-key step once the key pauses/releases or the in-flight seek finishes.
+        if self.pending_playhead_sync && !self.timeline_playing && self.loading.is_none() {
+            let seek_idle = self
+                .document
+                .as_ref()
+                .is_none_or(|d| d.seek_to.is_none());
+            let key_released = self.key_step_dir == 0;
+            let cooldown_ok = self.last_seek_spawn.elapsed() >= std::time::Duration::from_millis(140);
+            if (seek_idle || key_released) && cooldown_ok {
+                self.pending_playhead_sync = false;
+                self.last_seek_spawn = Instant::now();
+                self.seek_timeline(self.playhead_sec, ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
         }
-        if self.document.is_some() && !ctx.wants_keyboard_input() {
+
+        if !self.import_modal_open
+            && (self.document.is_some() || !self.timeline.is_empty())
+            && !ctx.wants_keyboard_input()
+        {
+            let mut do_split = false;
+            let mut do_trim_start = false;
+            let mut do_trim_end = false;
+            let mut do_delete = false;
+            let mut time_step = 0.0_f64;
+            let mut step_wait: Option<std::time::Duration> = None;
             ctx.input(|input| {
-                if input.key_pressed(Key::R) {
+                let plain = !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
+                let no_cmd = !input.modifiers.command && !input.modifiers.ctrl;
+                if plain && input.key_pressed(Key::R) {
                     self.camera = Camera::default();
                 }
+                if plain && (input.key_pressed(Key::S) || input.key_pressed(Key::B)) {
+                    do_split = true;
+                }
+                if plain && input.key_pressed(Key::Q) {
+                    do_trim_start = true;
+                }
+                if plain && input.key_pressed(Key::W) {
+                    do_trim_end = true;
+                }
+                if input.key_pressed(Key::Delete) || input.key_pressed(Key::Backspace) {
+                    do_delete = true;
+                }
+
+                if no_cmd && !input.modifiers.alt {
+                    let left = input.key_down(Key::ArrowLeft);
+                    let right = input.key_down(Key::ArrowRight);
+                    let dir = i32::from(right) - i32::from(left);
+                    let step_amount = if input.modifiers.shift { 1.0 } else { 0.1 };
+                    let now = Instant::now();
+                    if dir == 0 {
+                        self.key_step_dir = 0;
+                    } else if dir != self.key_step_dir {
+                        self.key_step_dir = dir;
+                        self.key_step_next = now + std::time::Duration::from_millis(220);
+                        time_step = f64::from(dir) * step_amount;
+                    } else if now >= self.key_step_next {
+                        self.key_step_next = now + std::time::Duration::from_millis(85);
+                        time_step = f64::from(dir) * step_amount;
+                    }
+                    if dir != 0 {
+                        step_wait = Some(
+                            self.key_step_next
+                                .saturating_duration_since(now)
+                                .max(std::time::Duration::from_millis(16)),
+                        );
+                    }
+                } else {
+                    self.key_step_dir = 0;
+                }
+
                 let dy = i32::from(input.key_pressed(Key::ArrowUp))
                     - i32::from(input.key_pressed(Key::ArrowDown));
-                let dx = i32::from(input.key_pressed(Key::ArrowRight))
-                    - i32::from(input.key_pressed(Key::ArrowLeft));
+                let dx = if input.modifiers.alt {
+                    i32::from(input.key_pressed(Key::ArrowRight))
+                        - i32::from(input.key_pressed(Key::ArrowLeft))
+                } else {
+                    0
+                };
                 self.camera.turn(dx as f32 * 4.0, dy as f32 * 4.0);
             });
+            if let Some(wait) = step_wait {
+                ctx.request_repaint_after(wait);
+            }
+            if time_step != 0.0 {
+                self.step_time(time_step, ctx);
+            }
+            if do_split {
+                self.split_selected_at_playhead();
+            }
+            if do_trim_start {
+                self.trim_start_to_playhead(ctx);
+            }
+            if do_trim_end {
+                self.trim_end_to_playhead(ctx);
+            }
+            if do_delete {
+                self.delete_selected_clip(ctx);
+            }
+        } else {
+            self.key_step_dir = 0;
         }
         self.workspace(ctx);
+
+        let pointer_down = ctx.input(|i| i.pointer.any_down());
+        if !self.history_acted {
+            if let Some(before) = before_edit {
+                let after = self.snapshot_undo_state();
+                if Self::edit_state_changed(&before, &after) {
+                    if pointer_down || self.clip_drag.is_some() {
+                        self.pending_undo_before.get_or_insert(before);
+                    } else if let Some(pending) = self.pending_undo_before.take() {
+                        self.push_undo_state(pending);
+                    } else {
+                        self.push_undo_state(before);
+                    }
+                } else if !pointer_down && self.clip_drag.is_none() {
+                    if let Some(pending) = self.pending_undo_before.take() {
+                        if Self::edit_state_changed(&pending, &after) {
+                            self.push_undo_state(pending);
+                        }
+                    }
+                }
+            }
+        }
+        self.maybe_autosave(pointer_down);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.emergency_save_on_exit();
+        }
     }
 }
 
-fn camera_at(keyframes: &BTreeMap<u32, Camera>, frame: u32, easing: usize) -> Option<Camera> {
-    let before = keyframes.range(..=frame).next_back();
-    let after = keyframes.range(frame..).next();
-    match (before, after) {
-        (Some((a, first)), Some((b, last))) if a != b => {
-            let t = (frame - a) as f32 / (b - a) as f32;
-            let t = match easing {
-                1 => t * t * (3.0 - 2.0 * t),
-                2 => t * t,
-                3 => 1.0 - (1.0 - t) * (1.0 - t),
-                _ => t,
-            };
-            Some(first.blend(*last, t))
-        }
-        (Some((_, camera)), _) | (_, Some((_, camera))) => Some(*camera),
-        _ => None,
+impl eframe::App for Viewer {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_ui(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.emergency_save_on_exit();
+    }
+}
+
+fn is_project_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rdji"))
+}
+
+pub(super) fn max_timeline_zoom(total_dur: f64) -> f32 {
+    ((total_dur.max(10.0) / 0.25) as f32).clamp(24.0, 2000.0)
 }
 
 fn timecode(seconds: f64) -> String {
-    let tenths = (seconds * 10.0).floor() as u64;
+    let tenths = (seconds.max(0.0) * 10.0 + 1e-4).floor() as u64;
     format!(
         "{:02}:{:02}.{}",
         tenths / 600,
@@ -583,11 +2242,33 @@ fn timecode(seconds: f64) -> String {
     )
 }
 
+fn timecode_hundredths(seconds: f64) -> String {
+    let cs = (seconds.max(0.0) * 100.0).round() as u64;
+    format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
+}
+
 fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    if cfg!(windows) {
+        path.to_string_lossy().to_ascii_lowercase()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
 }
 
 fn draw_axis(ui: &Ui, center: egui::Pos2, radius: f32, ink: Color32) {
@@ -608,4 +2289,314 @@ fn draw_axis(ui: &Ui, center: egui::Pos2, radius: f32, ink: Color32) {
         ],
         stroke,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_redo_and_q_w_b_trim_split_workflow() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let c1 = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        viewer.selected_clip_id = Some(c1);
+
+        // Split (B/S) at 4.0s
+        viewer.playhead_sec = 4.0;
+        let snap = viewer.snapshot_undo_state();
+        assert!(viewer.split_selected_at_playhead());
+        viewer.push_undo_state(snap);
+        assert_eq!(viewer.timeline.tracks[0].clips.len(), 2);
+        let right_id = viewer.selected_clip_id.unwrap();
+
+        // Q at 6.0s trims start of [4..10] -> [6..10]
+        viewer.playhead_sec = 6.0;
+        let snap = viewer.snapshot_undo_state();
+        assert!(viewer.trim_start_to_playhead(&ctx));
+        viewer.push_undo_state(snap);
+        let c_q = viewer.timeline.find_clip(right_id).unwrap().2;
+        assert!((c_q.timeline_start - 6.0).abs() < 1e-5);
+        assert!((c_q.in_time - 6.0).abs() < 1e-5);
+        assert!((c_q.out_time - 10.0).abs() < 1e-5);
+
+        // W at 8.5s trims end of [6..10] -> [6..8.5]
+        viewer.playhead_sec = 8.5;
+        let snap = viewer.snapshot_undo_state();
+        assert!(viewer.trim_end_to_playhead(&ctx));
+        viewer.push_undo_state(snap);
+        let c_w = viewer.timeline.find_clip(right_id).unwrap().2;
+        assert!((c_w.in_time - 6.0).abs() < 1e-5);
+        assert!((c_w.out_time - 8.5).abs() < 1e-5);
+
+        // Undo W -> back to [6..10]
+        assert!(viewer.undo(&ctx));
+        assert!((viewer.timeline.find_clip(right_id).unwrap().2.out_time - 10.0).abs() < 1e-5);
+
+        // Undo Q -> back to [4..10]
+        assert!(viewer.undo(&ctx));
+        assert!((viewer.timeline.find_clip(right_id).unwrap().2.timeline_start - 4.0).abs() < 1e-5);
+
+        // Undo Split -> back to single clip [0..10]
+        assert!(viewer.undo(&ctx));
+        assert_eq!(viewer.timeline.tracks[0].clips.len(), 1);
+        assert!((viewer.timeline.tracks[0].clips[0].duration() - 10.0).abs() < 1e-5);
+
+        // Redo all 3 steps back to [6..8.5]
+        assert!(viewer.redo(&ctx));
+        assert!(viewer.redo(&ctx));
+        assert!(viewer.redo(&ctx));
+        let final_c = viewer.timeline.find_clip(right_id).unwrap().2;
+        assert!((final_c.in_time - 6.0).abs() < 1e-5);
+        assert!((final_c.out_time - 8.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn step_time_left_right_advances_and_rewinds_by_fractions() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let _ = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        viewer.playhead_sec = 1.0;
+        viewer.step_time(0.1, &ctx);
+        assert!((viewer.playhead_sec - 1.1).abs() < 1e-6);
+        viewer.step_time(-0.1, &ctx);
+        assert!((viewer.playhead_sec - 1.0).abs() < 1e-6);
+        viewer.step_time(1.0, &ctx);
+        assert!((viewer.playhead_sec - 2.0).abs() < 1e-6);
+        viewer.step_time(-5.0, &ctx);
+        assert_eq!(viewer.playhead_sec, 0.0);
+        viewer.step_time(20.0, &ctx);
+        assert!((viewer.playhead_sec - 10.0).abs() < 1e-6);
+
+        // Ensure pressing ArrowRight/ArrowLeft inside full egui update_ui never deadlocks ctx locks.
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 720.0),
+            ));
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostico de flechas en UI con OSV-001"]
+    fn arrow_keys_with_selected_clip_do_not_stall_on_osv() {
+        let path: PathBuf = std::env::var_os("REVERSE_DJI_TEST_OSV")
+            .expect("Falta OSV-001")
+            .into();
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, Some(path));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        while viewer.document.is_none() && Instant::now() < deadline {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1340.0, 805.0),
+            ));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        assert!(viewer.document.is_some(), "No cargó OSV-001");
+        assert!(viewer.selected_clip_id.is_some(), "No seleccionó clip");
+
+        let mut max_frame_ms = 0.0_f64;
+        for step in 0..40 {
+            let key = if step < 20 {
+                egui::Key::ArrowRight
+            } else {
+                egui::Key::ArrowLeft
+            };
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1340.0, 805.0),
+            ));
+            if step == 20 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::ArrowRight,
+                    physical_key: Some(egui::Key::ArrowRight),
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: step != 0 && step != 20,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let t0 = Instant::now();
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            max_frame_ms = max_frame_ms.max(ms);
+            eprintln!("step={step:02} key={key:?} ms={ms:.2} t={:.2} frame={} seek={:?}",
+                viewer.playhead_sec,
+                viewer.document.as_ref().map_or(0, |d| d.frame),
+                viewer.document.as_ref().and_then(|d| d.seek_to),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        eprintln!("max_frame_ms={max_frame_ms:.2}");
+        assert!(max_frame_ms < 250.0, "Frame tardó demasiado: {max_frame_ms:.2} ms");
+    }
+
+    #[test]
+    fn autosave_updates_assigned_project_on_each_change() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let tmp = std::env::temp_dir().join(format!("reversedji-autosave-{}.rdji", std::process::id()));
+        viewer.project_path = Some(tmp.clone());
+        let cid = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        viewer.maybe_autosave(false);
+        let first = crate::project::load_project(&tmp).unwrap();
+        assert!((first.timeline.tracks[0].clips[0].edits.reverb_mix - 0.0).abs() < 1e-4);
+
+        viewer.timeline.find_clip_mut(cid).unwrap().2.edits.reverb_mix = 0.42;
+        viewer.maybe_autosave(false);
+        let second = crate::project::load_project(&tmp).unwrap();
+        assert!((second.timeline.tracks[0].clips[0].edits.reverb_mix - 0.42).abs() < 1e-4);
+        assert_eq!(viewer.autosave_note.as_deref(), Some("Auto-guardado"));
+        let _ = std::fs::remove_file(&tmp);
+        crate::project::clear_pending_recovery();
+    }
+
+    #[test]
+    fn panels_stay_stable_on_pointer_move() {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            for (init_lib, init_insp, init_tl, with_media, n_tracks) in [
+                (160.0_f32, 200.0_f32, 160.0_f32, false, 1_usize),
+                (200.0, 220.0, 240.0, true, 1),
+                (280.0, 310.0, 360.0, true, 2),
+            ] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(ppp);
+                let mut viewer = Viewer::new(&ctx, None);
+                viewer.library_width = Some(init_lib);
+                viewer.inspector_width = Some(init_insp);
+                viewer.timeline_height = Some(init_tl);
+                if with_media {
+                    let poster = ctx.load_texture(
+                        "test-poster",
+                        egui::ColorImage::new([16, 9], Color32::DARK_GRAY),
+                        egui::TextureOptions::LINEAR,
+                    );
+                    viewer.media.push(MediaItem {
+                        path: PathBuf::from("CAM_20260725181741_0035_D.OSV"),
+                        poster,
+                        seconds: 10.0,
+                        frames: 300,
+                        fps: 30.0,
+                    });
+                }
+                if n_tracks > 1 {
+                    viewer.timeline.add_track();
+                }
+                let cid = viewer
+                    .timeline
+                    .add_clip(0, PathBuf::from("CAM_20260725181741_0035_D.OSV"), 10.0, 300, 30.0, Some(0.0))
+                    .unwrap();
+                viewer.selected_clip_id = Some(cid);
+
+                for tab in 0..4 {
+                    viewer.inspector_tab = tab;
+                    let mut base: Option<(f32, f32, f32)> = None;
+                    for step in 0..8 {
+                        let mut raw = egui::RawInput::default();
+                        raw.screen_rect = Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200.0, 720.0),
+                        ));
+                        let hover_pos = match step {
+                            5 => egui::pos2(init_lib, 360.0),
+                            6 => egui::pos2(1200.0 - init_insp, 360.0),
+                            7 => egui::pos2(600.0, 720.0 - init_tl),
+                            _ => egui::pos2(180.0 + step as f32 * 90.0, 350.0 + (step % 4) as f32 * 80.0),
+                        };
+                        raw.events.push(egui::Event::PointerMoved(hover_pos));
+                        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+                        let cur = (
+                            viewer.library_width.unwrap(),
+                            viewer.inspector_width.unwrap(),
+                            viewer.timeline_height.unwrap(),
+                        );
+                        assert!(
+                            (cur.0 - init_lib).abs() <= 1.0
+                                && (cur.1 - init_insp).abs() <= 1.0
+                                && (cur.2 - init_tl).abs() <= 1.0,
+                            "Salto respecto al tamaño elegido en ppp={ppp} init=({init_lib},{init_insp},{init_tl}) tab={tab} step={step}: cur={cur:?}"
+                        );
+                        if step == 1 {
+                            base = Some(cur);
+                        } else if let Some(b) = base {
+                            assert!(
+                                (cur.0 - b.0).abs() < 0.2
+                                    && (cur.1 - b.1).abs() < 0.2
+                                    && (cur.2 - b.2).abs() < 0.2,
+                                "Deriva en ppp={ppp} init=({init_lib},{init_insp},{init_tl}) media={with_media} tracks={n_tracks} tab={tab} step={step}: base={b:?} cur={cur:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_zoom_scales_deeply_and_anchors_cursor_or_playhead() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let _ = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("long.osv"), 600.0, 18000, 30.0, Some(0.0))
+            .unwrap();
+        viewer.timeline_height = Some(250.0);
+        viewer.playhead_sec = 180.0;
+
+        viewer.zoom_timeline_anchored_playhead(40.0);
+        let span40 = viewer.timeline_view_span(600.0);
+        assert!((span40 - 15.0).abs() < 1e-4);
+        let playhead_frac = (viewer.playhead_sec - f64::from(viewer.timeline_scroll)) / span40;
+        assert!((playhead_frac - 0.3).abs() < 1e-3, "frac={playhead_frac}");
+
+        let max_z = max_timeline_zoom(600.0);
+        assert!(max_z >= 2000.0);
+        viewer.set_timeline_zoom(max_z, 250.0, 0.25);
+        let deep_span = viewer.timeline_view_span(600.0);
+        assert!(deep_span <= 0.35, "deep_span={deep_span}");
+        let anchor_frac = (250.0 - f64::from(viewer.timeline_scroll)) / deep_span;
+        assert!((anchor_frac - 0.25).abs() < 1e-3, "anchor_frac={anchor_frac}");
+
+        for step in 0..4 {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            ));
+            raw.events.push(egui::Event::PointerMoved(egui::pos2(
+                450.0 + step as f32 * 40.0,
+                600.0,
+            )));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            assert!((viewer.timeline_height.unwrap() - 250.0).abs() <= 1.0);
+        }
+    }
 }
