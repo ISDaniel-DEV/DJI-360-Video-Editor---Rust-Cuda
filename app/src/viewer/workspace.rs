@@ -1036,10 +1036,20 @@ impl Viewer {
                     .color(MUTED),
             );
             ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-            if ui
-                .add(egui::Slider::new(&mut self.camera.correction, 0.0..=1.0).fixed_decimals(2))
-                .changed()
+            let mut corr = self.camera.correction;
+            let corr_resp = ui.add(
+                egui::Slider::new(&mut corr, 0.0..=1.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .fixed_decimals(2),
+            );
+            if corr_resp.changed()
+                && (corr_resp.dragged()
+                    || corr_resp.clicked()
+                    || corr_resp.is_pointer_button_down_on()
+                    || corr_resp.has_focus()
+                    || corr_resp.lost_focus())
             {
+                self.camera.correction = corr.clamp(0.0, 1.0);
                 self.camera.fov = self.camera.fov.min(self.camera.max_fov());
                 self.camera_user_edited = true;
                 self.stop_tracking();
@@ -1061,7 +1071,7 @@ impl Viewer {
         }
         ui.separator();
         ui.label(RichText::new("Fotogramas clave").strong());
-        let active_clip_for_kf = self.current_clip().cloned();
+        let active_clip_for_kf = self.playhead_clip().cloned();
         let active_kf = active_clip_for_kf
             .as_ref()
             .and_then(|c| self.active_keyframe_for_clip(c));
@@ -1106,7 +1116,11 @@ impl Viewer {
             );
         }
         let labels = ["Lineal", "Suave", "Entrada", "Salida"];
-        let mut easing = self.current_edits().easing.min(3);
+        let mut easing = active_clip_for_kf
+            .as_ref()
+            .map_or_else(|| self.current_edits().easing, |c| c.edits.easing)
+            .min(3);
+        let prev_easing = easing;
         egui::ComboBox::from_id_salt("camera-easing")
             .selected_text(labels[easing])
             .show_ui(ui, |ui| {
@@ -1114,21 +1128,30 @@ impl Viewer {
                     ui.selectable_value(&mut easing, index, label);
                 }
             });
-        self.current_edits_mut().easing = easing;
+        if easing != prev_easing {
+            if let Some(clip) = &active_clip_for_kf {
+                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                    c.edits.easing = easing;
+                }
+            } else {
+                self.current_edits_mut().easing = easing;
+            }
+        }
 
-        let previous = self
-            .current_edits()
-            .keyframes
-            .range(..frame)
-            .next_back()
-            .map(|(f, _)| *f);
-        let next = self
-            .current_edits()
-            .keyframes
-            .range(frame.saturating_add(1)..)
+        let kf_frame = active_clip_for_kf
+            .as_ref()
+            .map(|c| c.source_frame_at(self.playhead_sec))
+            .unwrap_or(frame);
+        let kf_map = active_clip_for_kf
+            .as_ref()
+            .map(|c| &c.edits.keyframes)
+            .unwrap_or(&self.current_edits().keyframes);
+        let previous = kf_map.range(..kf_frame).next_back().map(|(f, _)| *f);
+        let next = kf_map
+            .range(kf_frame.saturating_add(1)..)
             .next()
             .map(|(f, _)| *f);
-        let active_clip = self.current_clip().cloned();
+        let active_clip = active_clip_for_kf;
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(previous.is_some() && active_clip.is_some(), egui::Button::new("Anterior"))
@@ -1953,7 +1976,7 @@ impl Viewer {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let active_kf = self
-                    .current_clip()
+                    .playhead_clip()
                     .and_then(|c| self.active_keyframe_for_clip(c));
                 let can_kf = self.current_clip_source_frame().is_some();
                 let kf_tip = if active_kf.is_some() {
@@ -2654,11 +2677,35 @@ impl Viewer {
                     Sense::click_and_drag(),
                 );
 
+                let ky_mid = clip_rect.center().y;
+                let visible_kfs: Vec<(u32, f64, f32, Rect)> = clip
+                    .edits
+                    .keyframes
+                    .keys()
+                    .filter_map(|&kf| {
+                        let kf_src_t = f64::from(kf) / clip.fps;
+                        if kf_src_t < clip.in_time - 1e-4 || kf_src_t > clip.out_time + 1e-4 {
+                            return None;
+                        }
+                        let kx = t_to_x(clip.timeline_start + (kf_src_t - clip.in_time));
+                        if kx < clip_rect.left() - 8.0 || kx > clip_rect.right() + 8.0 {
+                            return None;
+                        }
+                        let hit =
+                            Rect::from_center_size(egui::pos2(kx, ky_mid), egui::vec2(18.0, 18.0));
+                        Some((kf, kf_src_t, kx, hit))
+                    })
+                    .collect();
+                let pointer_over_kf = ui
+                    .ctx()
+                    .pointer_hover_pos()
+                    .is_some_and(|p| visible_kfs.iter().any(|(_, _, _, h)| h.contains(p)));
+
                 let dragging_this_vol = matches!(
                     self.clip_drag,
                     Some(ClipDragMode::Volume { clip_id, .. }) if clip_id == clip.id
                 );
-                let vol_active = v_resp.hovered() || dragging_this_vol;
+                let vol_active = (v_resp.hovered() && !pointer_over_kf) || dragging_this_vol;
                 if vol_active {
                     let mid_y = 0.5 * (vol_top + vol_bot);
                     clip_painter.line_segment(
@@ -2749,19 +2796,13 @@ impl Viewer {
                 // Interactive mid-height keyframe diamonds (registered after clip/vol rects so clicks target them first)
                 let active_kf_on_clip = self.active_keyframe_for_clip(&clip);
                 let mut kf_clicked = false;
-                let ky_mid = clip_rect.center().y;
-                for kf in clip.edits.keyframes.keys() {
-                    let kf_src_t = f64::from(*kf) / clip.fps;
-                    if kf_src_t < clip.in_time - 1e-4 || kf_src_t > clip.out_time + 1e-4 {
-                        continue;
-                    }
-                    let kx = t_to_x(clip.timeline_start + (kf_src_t - clip.in_time));
-                    if kx < clip_rect.left() - 8.0 || kx > clip_rect.right() + 8.0 {
-                        continue;
-                    }
-                    let hit = Rect::from_center_size(egui::pos2(kx, ky_mid), egui::vec2(18.0, 18.0));
+                for (kf, kf_src_t, kx, hit) in visible_kfs {
                     let kf_resp = ui
-                        .interact(hit, egui::Id::new(("clip-kf", clip.id, *kf)), Sense::click())
+                        .interact(
+                            hit,
+                            egui::Id::new(("clip-kf", clip.id, kf)),
+                            Sense::click_and_drag(),
+                        )
                         .on_hover_text(format!(
                             "Fotograma clave #{} ({}) · Clic para ir y editar cámara",
                             kf,
@@ -2770,8 +2811,8 @@ impl Viewer {
                     if kf_resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
-                    let is_selected_kf = active_kf_on_clip == Some(*kf)
-                        || self.selected_keyframe == Some((clip.id, *kf));
+                    let is_selected_kf = active_kf_on_clip == Some(kf)
+                        || self.selected_keyframe == Some((clip.id, kf));
                     let r = if is_selected_kf || kf_resp.hovered() {
                         8.5
                     } else {
@@ -2809,14 +2850,14 @@ impl Viewer {
                             Stroke::new(1.3_f32, INK),
                         ));
                     }
-                    if kf_resp.clicked() {
-                        select_keyframe = Some((clip.id, *kf));
+                    if kf_resp.clicked() || kf_resp.drag_started() {
+                        select_keyframe = Some((clip.id, kf));
                         kf_clicked = true;
                     }
                 }
 
-                if kf_clicked {
-                    // Keyframe click already selected & sought; skip body/trim click handling.
+                if kf_clicked || pointer_over_kf {
+                    // Keyframe click already selected & sought; skip body/trim/volume handling.
                 } else if v_resp.drag_started() {
                     self.selected_clip_id = Some(clip.id);
                     self.clip_drag = Some(ClipDragMode::Volume {
@@ -3126,15 +3167,28 @@ fn locked_panel_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
 fn angle(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
     ui.label(RichText::new(label).size(12.0).color(MUTED));
     ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
+    let mut v = *value;
     let resp = ui
         .add(
-            egui::Slider::new(value, range)
+            egui::Slider::new(&mut v, range.clone())
+                .clamping(egui::SliderClamping::Edits)
                 .fixed_decimals(0)
                 .suffix("°"),
         )
         .on_hover_text(label);
     ui.add_space(5.0);
-    resp.changed()
+    if resp.changed()
+        && (resp.dragged()
+            || resp.clicked()
+            || resp.is_pointer_button_down_on()
+            || resp.has_focus()
+            || resp.lost_focus())
+    {
+        *value = v.clamp(*range.start(), *range.end());
+        true
+    } else {
+        false
+    }
 }
 
 fn property(ui: &mut Ui, label: &str, value: &str) {

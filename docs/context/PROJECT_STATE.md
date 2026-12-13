@@ -1,6 +1,6 @@
 # Estado del Proyecto (`PROJECT_STATE`)
 
-> **Última actualización**: 2026-12-12
+> **Última actualización**: 2026-12-13
 > **Fase actual**: `Fase 2 — Aceleración GPU dual (CUDA / wgpu), costura y exportación 360°`
 
 ## Objetivo general
@@ -24,7 +24,15 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
 
 ## Progreso reciente
 - **2026-12-13**:
-  - **Fix de movimiento progresivo de cámara entre fotogramas clave (`camera_user_edited` + interpolación por pista activa y al arrastrar regla)** en [viewer.rs](../../app/src/viewer.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
+  - **Fix definitivo de interpolación progresiva de fotogramas clave (causa raíz en `egui::Slider` + selección multiclip + colisión rombo/volumen)** en [viewer.rs](../../app/src/viewer.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
+    - **Causa raíz verificada en reproducción real** (reproducida con `diagnose_keyframes_real_osv` sobre `E:\DJI Studio\CAM_20260725182409_0033_D.OSV`): `egui::Slider` con `.fixed_decimals(0)`/`(2)` y su modo por defecto `SliderClamping::Always` llama a `set_value(old_value)` en **cada fotograma aunque nadie toque el control**, redondeando valores interpolados fraccionarios (`yaw = 1.53° -> 2.0°`) y disparando `resp.changed() == true` en el fotograma `1` de reproducción; eso activaba `camera_user_edited = true` -> `camera_free_look = true` al instante y congelaba la cámara durante todo el clip.
+    - **Correcciones aplicadas**:
+      - `angle()` y el slider `Corrección de perspectiva` en [workspace.rs](../../app/src/viewer/workspace.rs) operan ahora sobre una copia local con `.clamping(egui::SliderClamping::Edits)` y solo modifican `self.camera` o devuelven `true` ante interacción real (`dragged || clicked || is_pointer_button_down_on || has_focus || lost_focus`).
+      - Añadido `playhead_clip()` en [viewer.rs](../../app/src/viewer.rs) para que `K`, el botón rombo, el panel `Fotogramas clave` (`Anterior`/`Siguiente`/`Easing`) y la edición en vivo operen siempre sobre el clip bajo el cabezal aunque haya otro clip seleccionado.
+      - Resuelta la colisión en la pista entre los rombos de fotograma clave y la línea de volumen `100%` (`pointer_over_kf` suprime `vol_active`, `kf_resp` usa `Sense::click_and_drag()`).
+      - `pending_playhead_sync` conserva `camera_free_look` tras pasos con flechas y `step_time` limpia `selected_keyframe` al alejarse.
+    - **Verificación**: `23 passed; 0 failed; 15 ignored` (incl. regresión de sliders fraccionarios sin redondeo ni `free_look` y `playhead_clip` multiclip) + `diagnose_keyframes_real_osv` (`1 passed; 0 failed`) sobre `.OSV` real mostrando progresión continua fotograma a fotograma (`f=000 yaw=0.00° -> f=001 1.53° -> f=002 3.05° -> ... -> f=039 59.49°`, `48` fotogramas, `free=false`, más mirada libre y recolocación al pausar/reanudar). Compilado en [reversedji.exe](../../app/target/smooth_kf/release/reversedji.exe).
+  - **Fix previo de movimiento progresivo de cámara (`camera_user_edited` + interpolación por pista activa y al arrastrar regla)** en [viewer.rs](../../app/src/viewer.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
     - **Causa raíz**: en `update_ui`, el chequeo genérico `self.camera != cam_before_ui` tras `workspace(ctx)` confundía los cambios internos de `toggle_playback` (al pulsar el botón Play en pantalla) o el redondeo de `egui::Slider` con un giro manual del usuario, activando `camera_free_look = true` nada más darle a Play y congelando la interpolación; además, `advance_camera` leía `current_edits()` en lugar del clip activo en `playhead_sec`, y arrastrar la regla (`scrub_time`) no interpolaba la cámara en vivo.
     - **Solución**: añadido flag explícito `camera_user_edited` (solo se marca cuando el usuario arrastra el visor, usa la rueda/teclas `R`/`Alt+Flechas` o cambia un control `.changed()`/`.clicked()` en `framing_controls` / `Esfera 360°`), actualizado `advance_camera` y `sync_camera_at` para interpolar siempre sobre el clip activo en `playhead_sec`, e interpolación en vivo al arrastrar la regla. Verificado con `23 passed; 0 failed; 14 ignored` y compilado en [reversedji.exe](../../app/target/smooth_kf/release/reversedji.exe).
   - **Cámara predeterminada con `FOV 130°` y `0.5` de corrección de perspectiva** en [projection.rs](../../app/src/projection.rs): `Camera::default()` ajustado a `fov = 130.0` y `correction = 0.5` (`max_fov() = 238.0°`); verificado con `23 passed; 0 failed; 14 ignored` (incl. `default_camera_uses_130_fov_and_half_correction`) y compilado en [reversedji.exe](../../app/target/keyframes/release/reversedji.exe).

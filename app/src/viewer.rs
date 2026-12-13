@@ -1098,13 +1098,16 @@ impl Viewer {
         self.selection_start = None;
     }
 
+    pub(super) fn playhead_clip(&self) -> Option<&TimelineClip> {
+        let t = self.playhead_sec;
+        self.selected_clip_id
+            .and_then(|id| self.timeline.find_clip(id).map(|(_, _, c)| c))
+            .filter(|c| t >= c.timeline_start - 1e-4 && t <= c.timeline_end() + 1e-4)
+            .or_else(|| self.timeline.active_clip_at(t).map(|(_, c)| c))
+    }
+
     pub(super) fn current_clip_source_frame(&self) -> Option<(u64, u32, f64)> {
-        let clip = self.current_clip()?;
-        if self.playhead_sec < clip.timeline_start - 1e-4
-            || self.playhead_sec > clip.timeline_end() + 1e-4
-        {
-            return None;
-        }
+        let clip = self.playhead_clip()?;
         Some((clip.id, clip.source_frame_at(self.playhead_sec), clip.fps))
     }
 
@@ -1144,6 +1147,7 @@ impl Viewer {
         let cam = self.camera;
         if let Some((_, _, clip)) = self.timeline.find_clip_mut(clip_id) {
             clip.edits.keyframes.insert(target, cam);
+            self.selected_clip_id = Some(clip_id);
             self.selected_keyframe = Some((clip_id, target));
             self.camera_free_look = false;
             self.rendered = None;
@@ -1160,6 +1164,7 @@ impl Viewer {
             .and_then(|(_, _, clip)| self.active_keyframe_for_clip(clip));
         let cam = self.camera;
         if let Some((_, _, clip)) = self.timeline.find_clip_mut(clip_id) {
+            self.selected_clip_id = Some(clip_id);
             if let Some(kf) = existing {
                 clip.edits.keyframes.remove(&kf);
                 if self.selected_keyframe == Some((clip_id, kf)) {
@@ -1273,6 +1278,15 @@ impl Viewer {
         self.playhead_sec = target;
         self.scrub_time = None;
         self.stop_tracking();
+        if let Some((kid, kframe)) = self.selected_keyframe {
+            let keep = self.timeline.find_clip(kid).is_some_and(|(_, _, c)| {
+                let kf_t = c.timeline_start + (f64::from(kframe) / c.fps - c.in_time);
+                (target - kf_t).abs() <= (1.5 / c.fps).max(0.05)
+            });
+            if !keep {
+                self.selected_keyframe = None;
+            }
+        }
         if !self.camera_free_look {
             self.sync_camera_to_playhead();
         }
@@ -2244,7 +2258,7 @@ impl Viewer {
             if (seek_idle || key_released) && cooldown_ok {
                 self.pending_playhead_sync = false;
                 self.last_seek_spawn = Instant::now();
-                self.seek_timeline(self.playhead_sec, ctx);
+                self.seek_timeline_impl(self.playhead_sec, !self.camera_free_look, ctx);
             } else {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
             }
@@ -2362,7 +2376,7 @@ impl Viewer {
                 && self.selected_clip_id == clip_before_ui
                 && self.selected_keyframe == kf_before_ui
             {
-                if let Some(clip) = self.current_clip().cloned() {
+                if let Some(clip) = self.playhead_clip().cloned() {
                     if let Some(active_kf) = self.active_keyframe_for_clip(&clip) {
                         let cam = self.camera;
                         if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
@@ -2896,13 +2910,189 @@ mod tests {
         assert!((viewer.camera.yaw + 135.0).abs() < 1e-3);
 
         // Check progressive interpolation between kf 120 (-135 deg) and kf 150 (-80 deg)
+        // AND verify that rendering framing_controls with fractional values NEVER rounds camera or enables free_look!
+        viewer.inspector_tab = 0;
+        viewer.timeline_playing = true;
+        viewer.camera_free_look = false;
         for (t, expected_yaw) in [(4.25, -121.25_f32), (4.5, -107.5), (4.75, -93.75), (5.0, -80.0)] {
+            viewer.playhead_sec = t;
             viewer.sync_camera_at(t);
+            let before_cam = viewer.camera;
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            ));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            assert!(
+                !viewer.camera_free_look,
+                "t={t}: idle slider unexpectedly triggered camera_free_look!"
+            );
+            assert!(
+                (viewer.camera.yaw - before_cam.yaw).abs() < 1e-5,
+                "t={t}: idle slider mutated yaw from {} to {}",
+                before_cam.yaw,
+                viewer.camera.yaw
+            );
             assert!(
                 (viewer.camera.yaw - expected_yaw).abs() < 1.5,
                 "t={t}: expected {expected_yaw}, got {}",
                 viewer.camera.yaw
             );
         }
+
+        // Regression: idle sliders must not round fractional pitch/roll/fov/correction either
+        viewer.camera = Camera {
+            yaw: 1.5254,
+            pitch: 12.34,
+            roll: -4.67,
+            fov: 117.42,
+            correction: 0.333,
+            panorama: false,
+        };
+        viewer.camera_free_look = false;
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(!viewer.camera_free_look);
+        assert!((viewer.camera.yaw - 1.5254).abs() < 1e-5);
+        assert!((viewer.camera.pitch - 12.34).abs() < 1e-5);
+        assert!((viewer.camera.roll + 4.67).abs() < 1e-5);
+        assert!((viewer.camera.fov - 117.42).abs() < 1e-4);
+        assert!((viewer.camera.correction - 0.333).abs() < 1e-5);
+
+        // Multi-clip playhead_clip fallback: selecting clip A while playhead is on clip B still allows keyframes on B
+        let cid2 = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("dummy2.osv"), 10.0, 300, 30.0, None)
+            .expect("add_clip cid2");
+        viewer.selected_clip_id = Some(cid);
+        viewer.playhead_sec = 12.0; // inside cid2 (10..20s), outside cid (0..10s)
+        let (target_cid, target_f, _) = viewer
+            .current_clip_source_frame()
+            .expect("should resolve clip under playhead even when another clip is selected");
+        assert_eq!(target_cid, cid2);
+        assert_eq!(target_f, 60);
+    }
+
+    #[test]
+    #[ignore = "diagnostico real de keyframes en reproduccion con OSV-001"]
+    fn diagnose_keyframes_real_osv() {
+        let path = std::env::var_os("REVERSE_DJI_TEST_OSV").expect("Falta REVERSE_DJI_TEST_OSV");
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, Some(PathBuf::from(path)));
+        let run_frame = |ctx: &egui::Context, viewer: &mut Viewer, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            ));
+            raw.events = events;
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        };
+        for _ in 0..200 {
+            run_frame(&ctx, &mut viewer, vec![]);
+            if viewer.document.is_some() && viewer.loading.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(viewer.document.is_some(), "No cargo OSV-001");
+        let cid = viewer.timeline.tracks[0].clips[0].id;
+        viewer.selected_clip_id = Some(cid);
+        // Keyframe 1 at t=0.0 (yaw=0, pitch=0, fov=130)
+        viewer.playhead_sec = 0.0;
+        viewer.camera.yaw = 0.0;
+        viewer.camera.pitch = 0.0;
+        viewer.add_or_update_keyframe_at_playhead();
+        // Seek to t=2.0, turn camera to yaw=90, pitch=20, add Keyframe 2
+        viewer.seek_timeline(2.0, &ctx);
+        for _ in 0..40 {
+            run_frame(&ctx, &mut viewer, vec![]);
+            if viewer.document.as_ref().is_some_and(|d| d.seek_to.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        viewer.camera.yaw = 90.0;
+        viewer.camera.pitch = 20.0;
+        viewer.add_or_update_keyframe_at_playhead();
+        eprintln!(
+            "keyframes={:?}",
+            viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes.keys().collect::<Vec<_>>()
+        );
+        // Seek back to 0.0 and press Play
+        viewer.seek_timeline(0.0, &ctx);
+        for _ in 0..40 {
+            run_frame(&ctx, &mut viewer, vec![]);
+            if viewer.document.as_ref().is_some_and(|d| d.seek_to.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        viewer.toggle_playback(&ctx);
+        let start = Instant::now();
+        let mut yaws = Vec::new();
+        while start.elapsed() < std::time::Duration::from_millis(2200) {
+            run_frame(&ctx, &mut viewer, vec![]);
+            if yaws.last().is_none_or(|&(prev_f, _)| prev_f != viewer.document.as_ref().unwrap().frame) {
+                let f = viewer.document.as_ref().unwrap().frame;
+                yaws.push((f, viewer.camera.yaw));
+                assert!(!viewer.camera_free_look, "free_look activo sin interaccion en f={f}");
+                if yaws.len() <= 8 || yaws.len() % 10 == 0 {
+                    eprintln!(
+                        "f={f:03} t={:.2} playing={} free={} yaw={:.2} pitch={:.2}",
+                        viewer.playhead_sec,
+                        viewer.timeline_playing,
+                        viewer.camera_free_look,
+                        viewer.camera.yaw,
+                        viewer.camera.pitch
+                    );
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let min_y = yaws.iter().map(|&(_, y)| y).fold(f32::INFINITY, f32::min);
+        let max_y = yaws.iter().map(|&(_, y)| y).fold(f32::NEG_INFINITY, f32::max);
+        eprintln!("frames={} min_yaw={min_y:.2} max_yaw={max_y:.2}", yaws.len());
+        assert!(yaws.len() > 20 && max_y - min_y > 70.0, "No hubo interpolacion real: {yaws:?}");
+        // Verify smooth monotonic progression across the sampled frames
+        for w in yaws.windows(2) {
+            assert!(w[1].1 >= w[0].1 - 0.1, "Salto hacia atras en yaw: {:?} -> {:?}", w[0], w[1]);
+        }
+
+        // Verify free-look while playing, then Pause -> Play re-aligns to curve
+        if viewer.timeline_playing {
+            viewer.toggle_playback(&ctx);
+        }
+        viewer.seek_timeline(0.5, &ctx);
+        for _ in 0..40 {
+            run_frame(&ctx, &mut viewer, vec![]);
+            if viewer.document.as_ref().is_some_and(|d| d.seek_to.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        viewer.toggle_playback(&ctx);
+        // Simulate user looking away during playback
+        viewer.camera.yaw = -120.0;
+        viewer.camera_free_look = true;
+        for _ in 0..10 {
+            run_frame(&ctx, &mut viewer, vec![]);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(viewer.camera_free_look);
+        assert!((viewer.camera.yaw + 120.0).abs() < 1e-3, "free_look yaw drifted: {}", viewer.camera.yaw);
+        // Pause preserves free look; Play again re-aligns to keyframe curve (> 0 deg)
+        viewer.toggle_playback(&ctx);
+        assert!(!viewer.timeline_playing);
+        assert!((viewer.camera.yaw + 120.0).abs() < 1e-3);
+        viewer.toggle_playback(&ctx);
+        assert!(viewer.timeline_playing);
+        assert!(!viewer.camera_free_look);
+        assert!(viewer.camera.yaw > 10.0, "No se recoloco la camara al reanudar: {}", viewer.camera.yaw);
     }
 }
