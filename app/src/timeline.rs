@@ -26,7 +26,7 @@ impl Default for ClipEdits {
             keyframes: BTreeMap::new(),
             stabilization: Stabilization::default(), // Direction lock
             aspect_index: 0,
-            easing: 0,
+            easing: 4, // Gentle ease-in / ease-out by default
             volume: 1.0,
             limit_enabled: false,
             limit_db: -1.0,

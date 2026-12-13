@@ -1143,17 +1143,26 @@ impl Viewer {
                 .wrap(),
             );
         }
-        let labels = ["Lineal", "Suave", "Entrada", "Salida"];
+        let easing_options: [(usize, &str); 5] = [
+            (4, "Suave ligero"),
+            (1, "Suave"),
+            (0, "Lineal"),
+            (2, "Entrada"),
+            (3, "Salida"),
+        ];
         let mut easing = active_clip_for_kf
             .as_ref()
-            .map_or_else(|| self.current_edits().easing, |c| c.edits.easing)
-            .min(3);
+            .map_or_else(|| self.current_edits().easing, |c| c.edits.easing);
+        let selected_label = easing_options
+            .iter()
+            .find(|(id, _)| *id == easing)
+            .map_or("Suave ligero", |(_, label)| *label);
         let prev_easing = easing;
         egui::ComboBox::from_id_salt("camera-easing")
-            .selected_text(labels[easing])
+            .selected_text(selected_label)
             .show_ui(ui, |ui| {
-                for (index, label) in labels.into_iter().enumerate() {
-                    ui.selectable_value(&mut easing, index, label);
+                for (id, label) in easing_options {
+                    ui.selectable_value(&mut easing, id, label);
                 }
             });
         if easing != prev_easing {

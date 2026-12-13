@@ -2985,11 +2985,13 @@ mod tests {
         assert!((viewer.camera.yaw + 135.0).abs() < 1e-3);
 
         // Check progressive interpolation between kf 120 (-135 deg) and kf 150 (-80 deg)
+        // with default gentle ease-in/out ("Suave ligero", easing=4)
         // AND verify that rendering framing_controls with fractional values NEVER rounds camera or enables free_look!
         viewer.inspector_tab = 0;
         viewer.timeline_playing = true;
         viewer.camera_free_look = false;
-        for (t, expected_yaw) in [(4.25, -121.25_f32), (4.5, -107.5), (4.75, -93.75), (5.0, -80.0)] {
+        let mut prev_yaw = -135.0_f32;
+        for (t, expected_yaw) in [(4.25, -124.52_f32), (4.5, -107.5), (4.75, -91.47), (5.0, -80.0)] {
             viewer.playhead_sec = t;
             viewer.sync_camera_at(t);
             let before_cam = viewer.camera;
@@ -3009,6 +3011,8 @@ mod tests {
                 before_cam.yaw,
                 viewer.camera.yaw
             );
+            assert!(viewer.camera.yaw > prev_yaw);
+            prev_yaw = viewer.camera.yaw;
             assert!(
                 (viewer.camera.yaw - expected_yaw).abs() < 1.5,
                 "t={t}: expected {expected_yaw}, got {}",

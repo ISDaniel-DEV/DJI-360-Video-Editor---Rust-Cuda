@@ -303,7 +303,7 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                     edits: ClipEdits {
                         aspect_index: parts[8].parse().unwrap_or(0),
                         stabilization: id_to_stab(parts[9].parse().unwrap_or(3)),
-                        easing: parts[10].parse().unwrap_or(1),
+                        easing: parts[10].parse().unwrap_or(4),
                         keyframes: BTreeMap::new(),
                         volume: parts
                             .get(12)

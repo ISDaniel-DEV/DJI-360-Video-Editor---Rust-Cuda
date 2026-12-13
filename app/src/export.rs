@@ -167,6 +167,10 @@ pub fn interpolate_camera(
                 1 => t * t * (3.0 - 2.0 * t),
                 2 => t * t,
                 3 => 1.0 - (1.0 - t) * (1.0 - t),
+                4 => {
+                    let s = t * t * (3.0 - 2.0 * t);
+                    t + (s - t) * 0.45
+                }
                 _ => t,
             };
             Some(first.blend(*last, t))
@@ -1098,5 +1102,28 @@ mod tests {
             String::from_utf8_lossy(&check.stderr)
         );
         Ok(())
+    }
+
+    #[test]
+    fn default_keyframe_easing_is_gentle_ease_in_out() {
+        let default_easing = crate::timeline::ClipEdits::default().easing;
+        assert_eq!(default_easing, 4);
+
+        let mut kfs = BTreeMap::new();
+        kfs.insert(0, Camera { yaw: 0.0, ..Camera::default() });
+        kfs.insert(100, Camera { yaw: 100.0, ..Camera::default() });
+
+        let q1_linear = interpolate_camera(&kfs, 25, 0).unwrap().yaw;
+        let q1_full = interpolate_camera(&kfs, 25, 1).unwrap().yaw;
+        let q1_gentle = interpolate_camera(&kfs, 25, default_easing).unwrap().yaw;
+        let mid_gentle = interpolate_camera(&kfs, 50, default_easing).unwrap().yaw;
+        let q3_linear = interpolate_camera(&kfs, 75, 0).unwrap().yaw;
+        let q3_full = interpolate_camera(&kfs, 75, 1).unwrap().yaw;
+        let q3_gentle = interpolate_camera(&kfs, 75, default_easing).unwrap().yaw;
+
+        assert!(q1_gentle > q1_full && q1_gentle < q1_linear, "q1={q1_gentle}");
+        assert!((mid_gentle - 50.0).abs() < 1e-4, "mid={mid_gentle}");
+        assert!(q3_gentle > q3_linear && q3_gentle < q3_full, "q3={q3_gentle}");
+        assert!(((q1_gentle + q3_gentle) - 100.0).abs() < 1e-3, "symmetric ease-in/out");
     }
 }
