@@ -292,6 +292,7 @@ pub struct Viewer {
     last_seek_spawn: Instant,
     timeline_zoom: f32,
     timeline_scroll: f32,
+    hscroll_drag_offset: Option<f32>,
     clip_drag: Option<ClipDragMode>,
     dragging_media: Option<usize>,
     error: Option<String>,
@@ -412,6 +413,7 @@ impl Viewer {
             last_seek_spawn: Instant::now(),
             timeline_zoom: 1.0,
             timeline_scroll: 0.0,
+            hscroll_drag_offset: None,
             clip_drag: None,
             dragging_media: None,
             error: None,
@@ -683,8 +685,11 @@ impl Viewer {
 
         self.timeline = saved.timeline;
         self.playhead_sec = saved.playhead_sec.max(0.0);
-        let max_zoom = max_timeline_zoom(self.timeline_duration());
-        self.timeline_zoom = saved.timeline_zoom.clamp(1.0, max_zoom);
+        let min_zoom = min_timeline_zoom(self.timeline_duration());
+        self.timeline_zoom = saved.timeline_zoom.clamp(min_zoom, MAX_TIMELINE_ZOOM);
+        self.timeline_scroll = self
+            .timeline_scroll
+            .clamp(0.0, self.timeline_max_scroll() as f32);
         self.select_clip_by_index(saved.selected_clip_idx);
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -1666,27 +1671,52 @@ impl Viewer {
         }
     }
 
-    pub(super) fn timeline_view_span(&self, total_dur: f64) -> f64 {
-        let dur = total_dur.max(10.0);
-        let max_zoom = max_timeline_zoom(dur);
-        let zoom = f64::from(self.timeline_zoom.clamp(1.0, max_zoom));
-        (dur / zoom).max(0.25).min(dur)
+    /// Fixed visible time span determined solely by `timeline_zoom` (independent of total clip length).
+    pub(super) fn timeline_view_span(&self) -> f64 {
+        let zoom = f64::from(self.timeline_zoom.clamp(0.002, MAX_TIMELINE_ZOOM));
+        (TIMELINE_BASE_SPAN_SEC / zoom).max(0.25)
+    }
+
+    /// Total scrollable canvas duration: keeps right-hand breathing room without changing zoom scale.
+    pub(super) fn timeline_canvas_duration(&self) -> f64 {
+        let span = self.timeline_view_span();
+        let content = self.timeline_duration();
+        let padded = (content + (span * 0.45).max(10.0)).max(span);
+        if self.clip_drag.is_some() || self.dragging_media.is_some() {
+            padded.max(f64::from(self.timeline_scroll) + span)
+        } else {
+            padded
+        }
+    }
+
+    pub(super) fn timeline_max_scroll(&self) -> f64 {
+        (self.timeline_canvas_duration() - self.timeline_view_span()).max(0.0)
     }
 
     pub(super) fn set_timeline_zoom(&mut self, new_zoom: f32, anchor_sec: f64, anchor_frac: f64) {
-        let total_dur = self.timeline_duration().max(10.0);
-        let max_zoom = max_timeline_zoom(total_dur);
-        let clamped = new_zoom.clamp(1.0, max_zoom);
+        let min_z = min_timeline_zoom(self.timeline_duration());
+        let clamped = new_zoom.clamp(min_z, MAX_TIMELINE_ZOOM);
         self.timeline_zoom = clamped;
-        let new_span = (total_dur / f64::from(clamped)).max(0.25).min(total_dur);
-        let max_scroll = (total_dur - new_span).max(0.0);
+        let new_span = self.timeline_view_span();
+        let max_scroll = self.timeline_max_scroll();
         let desired_start = anchor_sec - anchor_frac.clamp(0.0, 1.0) * new_span;
         self.timeline_scroll = desired_start.clamp(0.0, max_scroll) as f32;
     }
 
+    pub(super) fn fit_timeline_zoom(&mut self) {
+        let dur = self.timeline_duration();
+        let target_span = if dur > 0.1 {
+            (dur * 1.08).max(10.0)
+        } else {
+            TIMELINE_BASE_SPAN_SEC
+        };
+        let min_z = min_timeline_zoom(dur);
+        self.timeline_zoom = ((TIMELINE_BASE_SPAN_SEC / target_span) as f32).clamp(min_z, MAX_TIMELINE_ZOOM);
+        self.timeline_scroll = 0.0;
+    }
+
     pub(super) fn zoom_timeline_anchored_playhead(&mut self, new_zoom: f32) {
-        let total_dur = self.timeline_duration().max(10.0);
-        let span = self.timeline_view_span(total_dur);
+        let span = self.timeline_view_span();
         let start = f64::from(self.timeline_scroll);
         let frac = if self.playhead_sec >= start && self.playhead_sec <= start + span {
             (self.playhead_sec - start) / span
@@ -1697,13 +1727,12 @@ impl Viewer {
     }
 
     fn keep_playhead_in_view(&mut self) {
-        let total_dur = self.timeline_duration().max(10.0);
-        let span = self.timeline_view_span(total_dur);
-        if span >= total_dur - 1e-3 {
+        let span = self.timeline_view_span();
+        let max_scroll = self.timeline_max_scroll();
+        if max_scroll <= 1e-3 {
             self.timeline_scroll = 0.0;
             return;
         }
-        let max_scroll = (total_dur - span).max(0.0);
         let start = f64::from(self.timeline_scroll);
         let end = start + span;
         let margin = (span * 0.08).min(0.5);
@@ -2298,7 +2327,7 @@ impl Viewer {
             } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Minus)) {
                 self.zoom_timeline_anchored_playhead(self.timeline_zoom / 1.4);
             } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Num0)) {
-                self.set_timeline_zoom(1.0, 0.0, 0.0);
+                self.fit_timeline_zoom();
             }
         }
         let before_edit = (!self.history_acted).then(|| self.snapshot_undo_state());
@@ -2509,8 +2538,14 @@ fn is_project_file(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rdji"))
 }
 
-pub(super) fn max_timeline_zoom(total_dur: f64) -> f32 {
-    ((total_dur.max(10.0) / 0.25) as f32).clamp(24.0, 2000.0)
+pub(super) const TIMELINE_BASE_SPAN_SEC: f64 = 30.0;
+pub(super) const MAX_TIMELINE_ZOOM: f32 = 120.0;
+
+pub(super) fn min_timeline_zoom(total_dur: f64) -> f32 {
+    let fit_dur = (total_dur * 1.15).max(TIMELINE_BASE_SPAN_SEC);
+    ((TIMELINE_BASE_SPAN_SEC / fit_dur) as f32)
+        .min(0.05)
+        .max(0.002)
 }
 
 fn timecode(seconds: f64) -> String {
@@ -2845,40 +2880,73 @@ mod tests {
     fn timeline_zoom_scales_deeply_and_anchors_cursor_or_playhead() {
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx, None);
-        let _ = viewer
+        let cid = viewer
             .timeline
-            .add_clip(0, PathBuf::from("long.osv"), 600.0, 18000, 30.0, Some(0.0))
+            .add_clip(0, PathBuf::from("long.osv"), 20.0, 600, 30.0, Some(0.0))
             .unwrap();
         viewer.timeline_height = Some(250.0);
-        viewer.playhead_sec = 180.0;
 
-        viewer.zoom_timeline_anchored_playhead(40.0);
-        let span40 = viewer.timeline_view_span(600.0);
-        assert!((span40 - 15.0).abs() < 1e-4);
-        let playhead_frac = (viewer.playhead_sec - f64::from(viewer.timeline_scroll)) / span40;
-        assert!((playhead_frac - 0.3).abs() < 1e-3, "frac={playhead_frac}");
+        // Moving a clip far right or back left must NOT rescale the timeline (constant px/sec)
+        let span_before = viewer.timeline_view_span();
+        assert!((span_before - TIMELINE_BASE_SPAN_SEC).abs() < 1e-4);
+        viewer.timeline.move_clip(cid, 0, 120.0);
+        assert!(
+            (viewer.timeline_view_span() - span_before).abs() < 1e-6,
+            "Dragging clip right changed timeline scale!"
+        );
+        viewer.timeline.move_clip(cid, 0, 0.0);
+        assert!(
+            (viewer.timeline_view_span() - span_before).abs() < 1e-6,
+            "Dragging clip left changed timeline scale!"
+        );
 
-        let max_z = max_timeline_zoom(600.0);
-        assert!(max_z >= 2000.0);
-        viewer.set_timeline_zoom(max_z, 250.0, 0.25);
-        let deep_span = viewer.timeline_view_span(600.0);
-        assert!(deep_span <= 0.35, "deep_span={deep_span}");
+        // Deep zoom reaches 0.25s visible span and anchors accurately on cursor or playhead
+        viewer.timeline.move_clip(cid, 0, 240.0);
+        viewer.playhead_sec = 250.0;
+        viewer.set_timeline_zoom(MAX_TIMELINE_ZOOM, 250.0, 0.25);
+        let deep_span = viewer.timeline_view_span();
+        assert!(deep_span <= 0.26, "deep_span={deep_span}");
         let anchor_frac = (250.0 - f64::from(viewer.timeline_scroll)) / deep_span;
         assert!((anchor_frac - 0.25).abs() < 1e-3, "anchor_frac={anchor_frac}");
 
-        for step in 0..4 {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1200.0, 720.0),
-            ));
-            raw.events.push(egui::Event::PointerMoved(egui::pos2(
-                450.0 + step as f32 * 40.0,
-                600.0,
-            )));
-            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
-            assert!((viewer.timeline_height.unwrap() - 250.0).abs() <= 1.0);
-        }
+        // Zoom out via fit_timeline_zoom fits the whole timeline cleanly
+        viewer.fit_timeline_zoom();
+        assert!(viewer.timeline_view_span() >= viewer.timeline_duration());
+        assert_eq!(viewer.timeline_scroll, 0.0);
+
+        // Horizontal wheel/touchpad swipe slides left and right cleanly without altering zoom or height
+        viewer.set_timeline_zoom(2.0, 0.0, 0.0);
+        let zoom_fixed = viewer.timeline_zoom;
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::PointerMoved(egui::pos2(500.0, 600.0)));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-6.0, 0.0), // swipe left -> scroll right
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.timeline_scroll > 0.0, "Horizontal scroll right failed");
+        assert!((viewer.timeline_zoom - zoom_fixed).abs() < 1e-5);
+        let scrolled_right = viewer.timeline_scroll;
+
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::PointerMoved(egui::pos2(500.0, 600.0)));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(6.0, 0.0), // swipe right -> scroll left
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.timeline_scroll < scrolled_right, "Horizontal scroll left failed");
+        assert!((viewer.timeline_height.unwrap() - 250.0).abs() <= 1.0);
     }
 
     #[test]

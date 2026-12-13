@@ -2136,8 +2136,8 @@ impl Viewer {
                 self.delete_selected_clip(ui.ctx());
             }
             ui.separator();
-            let total_dur_bar = self.timeline_duration().max(10.0);
-            let max_zoom = super::max_timeline_zoom(total_dur_bar);
+            let min_zoom = super::min_timeline_zoom(self.timeline_duration());
+            let max_zoom = super::MAX_TIMELINE_ZOOM;
             if ui
                 .small_button("-")
                 .on_hover_text("Alejar zoom en línea de tiempo (Ctrl+- / Ctrl+Rueda)")
@@ -2145,8 +2145,10 @@ impl Viewer {
             {
                 self.zoom_timeline_anchored_playhead(self.timeline_zoom / 1.4);
             }
-            let ln_max = max_zoom.ln().max(1.0);
-            let mut zoom_pos = (self.timeline_zoom.clamp(1.0, max_zoom).ln() / ln_max).clamp(0.0, 1.0);
+            let log_span = (max_zoom / min_zoom).ln().max(1.0);
+            let mut zoom_pos = ((self.timeline_zoom.clamp(min_zoom, max_zoom) / min_zoom).ln()
+                / log_span)
+                .clamp(0.0, 1.0);
             let old_slider_w = ui.spacing().slider_width;
             ui.spacing_mut().slider_width = 76.0;
             if ui
@@ -2154,7 +2156,7 @@ impl Viewer {
                 .on_hover_text("Ajustar zoom de la línea de tiempo (Ctrl+Rueda)")
                 .changed()
             {
-                self.zoom_timeline_anchored_playhead((zoom_pos * ln_max).exp());
+                self.zoom_timeline_anchored_playhead(min_zoom * (zoom_pos * log_span).exp());
             }
             ui.spacing_mut().slider_width = old_slider_w;
             if ui
@@ -2166,15 +2168,17 @@ impl Viewer {
             }
             let zoom_text = if self.timeline_zoom >= 10.0 {
                 format!("{:.0}x", self.timeline_zoom)
-            } else {
+            } else if self.timeline_zoom >= 1.0 {
                 format!("{:.1}x", self.timeline_zoom)
+            } else {
+                format!("{:.2}x", self.timeline_zoom)
             };
             if ui
-                .selectable_label(self.timeline_zoom > 1.01, zoom_text)
-                .on_hover_text("Restablecer zoom para ver todo (Ctrl+0)")
+                .selectable_label((self.timeline_zoom - 1.0).abs() > 0.02, zoom_text)
+                .on_hover_text("Ajustar zoom para ver todo el proyecto (Ctrl+0)")
                 .clicked()
             {
-                self.set_timeline_zoom(1.0, 0.0, 0.0);
+                self.fit_timeline_zoom();
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2201,8 +2205,9 @@ impl Viewer {
         });
         ui.separator();
 
-        let hbar_h = if self.timeline_zoom > 1.01 { 15.0 } else { 0.0 };
-        let avail = ui.available_size();
+        let hbar_h = 15.0_f32;
+        let avail_rect = ui.available_rect_before_wrap();
+        let avail = avail_rect.size();
         let scroll_avail_h = (avail.y - hbar_h).max(80.0);
         let head_width = 96.0;
         let lane_height = 64.0;
@@ -2214,6 +2219,62 @@ impl Viewer {
         let needed_h =
             ruler_height + top_drop_gap + n_tracks as f32 * (lane_height + lane_gap) + bottom_drop_gap;
         let canvas_h = scroll_avail_h.max(needed_h);
+
+        // Intercept Ctrl+Wheel/pinch zoom and horizontal swipe / Shift+Wheel / middle-drag
+        // BEFORE ScrollArea::vertical() so vertical ScrollArea never consumes or fights horizontal sliding.
+        let lanes_viewport_rect = Rect::from_min_size(
+            avail_rect.min,
+            egui::vec2(avail.x.max(1.0), scroll_avail_h),
+        );
+        let pre_lane_left = lanes_viewport_rect.left() + head_width;
+        let pre_visible_w = (lanes_viewport_rect.right() - 12.0 - pre_lane_left).max(60.0);
+        let hover_pos = ui.input(|i| i.pointer.hover_pos());
+        if let Some(hp) = hover_pos.filter(|p| lanes_viewport_rect.contains(*p)) {
+            let (zoom_delta, smooth_delta, shift_down, mid_down, mid_dx) = ui.input(|i| {
+                (
+                    i.zoom_delta(),
+                    i.smooth_scroll_delta,
+                    i.modifiers.shift,
+                    i.pointer.button_down(egui::PointerButton::Middle),
+                    i.pointer.delta().x,
+                )
+            });
+            let initial_span = self.timeline_view_span();
+            let canvas_dur = self.timeline_canvas_duration();
+            if (zoom_delta - 1.0).abs() > 1e-3 {
+                let frac = ((hp.x - pre_lane_left) / pre_visible_w).clamp(0.0, 1.0);
+                let anchor_t = (f64::from(self.timeline_scroll)
+                    + f64::from(frac) * initial_span)
+                    .clamp(0.0, canvas_dur);
+                self.set_timeline_zoom(self.timeline_zoom * zoom_delta, anchor_t, f64::from(frac));
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta = egui::Vec2::ZERO;
+                });
+            }
+            let cur_span = self.timeline_view_span();
+            let max_scroll = self.timeline_max_scroll() as f32;
+            let cur_px_per_sec = pre_visible_w as f64 / cur_span;
+            // egui already routes Shift+Wheel into smooth_scroll_delta.x; handle x (and fallback y if shift is held).
+            let mut pan_px = smooth_delta.x;
+            if shift_down && pan_px == 0.0 && smooth_delta.y != 0.0 {
+                pan_px = smooth_delta.y;
+            }
+            if pan_px != 0.0 {
+                ui.ctx().input_mut(|i| {
+                    i.smooth_scroll_delta.x = 0.0;
+                    if shift_down {
+                        i.smooth_scroll_delta.y = 0.0;
+                    }
+                });
+            }
+            if mid_down && mid_dx != 0.0 {
+                pan_px += mid_dx;
+            }
+            if pan_px != 0.0 {
+                self.timeline_scroll =
+                    (self.timeline_scroll - pan_px / cur_px_per_sec as f32).clamp(0.0, max_scroll);
+            }
+        }
 
         let mut pending_seek: Option<f64> = None;
         let mut toggle_hide: Option<usize> = None;
@@ -2246,53 +2307,39 @@ impl Viewer {
 
             let lane_left = rect.left() + head_width;
             let visible_w = (rect.right() - 12.0 - lane_left).max(60.0);
-            let total_dur = self.timeline_duration().max(10.0);
-            let initial_span = self.timeline_view_span(total_dur);
-            if self.timeline_scroll > (total_dur - initial_span).max(0.0) as f32 {
-                self.timeline_scroll = (total_dur - initial_span).max(0.0) as f32;
-            }
+            let view_span = self.timeline_view_span();
+            let max_scroll = self.timeline_max_scroll() as f32;
+            self.timeline_scroll = self.timeline_scroll.clamp(0.0, max_scroll);
 
-            // Ctrl+Wheel / pinch zoom centered at pointer + Shift+Wheel / trackpad / middle-drag pan
-            let hover_pos = ui.input(|i| i.pointer.hover_pos());
-            if let Some(hp) = hover_pos.filter(|p| rect.contains(*p)) {
-                let (zoom_delta, scroll_delta, shift_down, mid_down, mid_dx) = ui.input(|i| {
-                    (
-                        i.zoom_delta(),
-                        i.smooth_scroll_delta,
-                        i.modifiers.shift,
-                        i.pointer.button_down(egui::PointerButton::Middle),
-                        i.pointer.delta().x,
-                    )
-                });
-                if (zoom_delta - 1.0).abs() > 1e-3 {
-                    let frac = ((hp.x - lane_left) / visible_w).clamp(0.0, 1.0);
-                    let anchor_t =
-                        (f64::from(self.timeline_scroll) + f64::from(frac) * initial_span).clamp(0.0, total_dur);
-                    self.set_timeline_zoom(self.timeline_zoom * zoom_delta, anchor_t, f64::from(frac));
-                }
-                let cur_span = self.timeline_view_span(total_dur);
-                let max_scroll = (total_dur - cur_span).max(0.0) as f32;
-                let cur_px_per_sec = visible_w as f64 / cur_span;
-                let mut pan_px = scroll_delta.x;
-                if shift_down && scroll_delta.y != 0.0 {
-                    pan_px += scroll_delta.y;
-                    ui.ctx().input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
-                } else if pan_px != 0.0 {
-                    ui.ctx().input_mut(|i| i.smooth_scroll_delta.x = 0.0);
-                }
-                if mid_down && mid_dx != 0.0 {
-                    pan_px += mid_dx;
-                }
-                if pan_px != 0.0 {
-                    self.timeline_scroll = (self.timeline_scroll - pan_px / cur_px_per_sec as f32)
-                        .clamp(0.0, max_scroll);
+            // Auto-pan smoothly when dragging a clip, keyframe, or media near the left/right edges
+            if matches!(
+                self.clip_drag,
+                Some(
+                    ClipDragMode::Move { .. }
+                        | ClipDragMode::TrimLeft { .. }
+                        | ClipDragMode::TrimRight { .. }
+                        | ClipDragMode::Keyframe { moved: true, .. }
+                )
+            ) || self.dragging_media.is_some()
+            {
+                if let Some(pointer) = ui.ctx().pointer_interact_pos().or(hover_pos) {
+                    let edge = 36.0_f32;
+                    let lane_right = lane_left + visible_w;
+                    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.05);
+                    if pointer.x > lane_right - edge {
+                        let strength = ((pointer.x - (lane_right - edge)) / edge).clamp(0.0, 2.0);
+                        let step = (view_span as f32 * 0.45 * strength * dt).max(0.0);
+                        self.timeline_scroll = (self.timeline_scroll + step).max(0.0);
+                        ui.ctx().request_repaint();
+                    } else if pointer.x < lane_left + edge && self.timeline_scroll > 0.0 {
+                        let strength = (((lane_left + edge) - pointer.x) / edge).clamp(0.0, 2.0);
+                        let step = (view_span as f32 * 0.45 * strength * dt).max(0.0);
+                        self.timeline_scroll = (self.timeline_scroll - step).max(0.0);
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
 
-            let view_span = self.timeline_view_span(total_dur);
-            if self.timeline_scroll > (total_dur - view_span).max(0.0) as f32 {
-                self.timeline_scroll = (total_dur - view_span).max(0.0) as f32;
-            }
             let view_start = f64::from(self.timeline_scroll);
             let view_end = view_start + view_span;
             let px_per_sec = visible_w as f64 / view_span;
@@ -3149,64 +3196,82 @@ impl Viewer {
             }
         });
 
-        if self.timeline_zoom > 1.01 {
-            let total_dur = self.timeline_duration().max(10.0);
-            let view_span = self.timeline_view_span(total_dur);
-            if view_span < total_dur - 1e-3 {
-                let (row_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), Sense::hover());
-                let bar_left = row_rect.left() + head_width;
-                let bar_w = (row_rect.right() - 12.0 - bar_left).max(60.0);
-                let bar_rect = Rect::from_min_size(
-                    egui::pos2(bar_left, row_rect.top() + 2.0),
-                    egui::vec2(bar_w, 8.0),
-                );
-                let bar_resp = ui.interact(
-                    bar_rect.expand2(egui::vec2(0.0, 2.0)),
-                    egui::Id::new("timeline-h-scrollbar"),
-                    Sense::click_and_drag(),
-                );
-                let thumb_frac = (view_span / total_dur).clamp(0.04, 1.0) as f32;
-                let thumb_w = (bar_w * thumb_frac).max(20.0).min(bar_w);
-                let max_scroll = (total_dur - view_span).max(0.0) as f32;
-                let scroll_ratio = if max_scroll > 0.0 {
-                    (self.timeline_scroll / max_scroll).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                let thumb_x = bar_left + (bar_w - thumb_w) * scroll_ratio;
-                let thumb_rect = Rect::from_min_size(
-                    egui::pos2(thumb_x, bar_rect.top() + 1.0),
-                    egui::vec2(thumb_w, 6.0),
-                );
+        {
+            let canvas_dur = self.timeline_canvas_duration();
+            let view_span = self.timeline_view_span();
+            let max_scroll = (canvas_dur - view_span).max(0.0) as f32;
+            let (row_rect, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), Sense::hover());
+            let bar_left = row_rect.left() + head_width;
+            let bar_w = (row_rect.right() - 12.0 - bar_left).max(60.0);
+            let bar_rect = Rect::from_min_size(
+                egui::pos2(bar_left, row_rect.top() + 2.0),
+                egui::vec2(bar_w, 8.0),
+            );
+            let bar_resp = ui.interact(
+                bar_rect.expand2(egui::vec2(0.0, 3.0)),
+                egui::Id::new("timeline-h-scrollbar"),
+                Sense::click_and_drag(),
+            );
+            let thumb_frac = (view_span / canvas_dur.max(view_span)).clamp(0.05, 1.0) as f32;
+            let thumb_w = (bar_w * thumb_frac).max(24.0).min(bar_w);
+            let travel = (bar_w - thumb_w).max(0.0);
+            let scroll_ratio = if max_scroll > 1e-3 {
+                (self.timeline_scroll / max_scroll).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let thumb_x = bar_left + travel * scroll_ratio;
+            let thumb_rect = Rect::from_min_size(
+                egui::pos2(thumb_x, bar_rect.top() + 1.0),
+                egui::vec2(thumb_w, 6.0),
+            );
+            if max_scroll > 1e-3 && travel > 0.5 {
+                if bar_resp.drag_started() {
+                    if let Some(p) = bar_resp.interact_pointer_pos() {
+                        if p.x >= thumb_rect.left() - 2.0 && p.x <= thumb_rect.right() + 2.0 {
+                            self.hscroll_drag_offset = Some(p.x - thumb_rect.left());
+                        } else {
+                            let offset = thumb_w * 0.5;
+                            self.hscroll_drag_offset = Some(offset);
+                            let ratio = ((p.x - bar_left - offset) / travel).clamp(0.0, 1.0);
+                            self.timeline_scroll = ratio * max_scroll;
+                        }
+                    }
+                }
                 if bar_resp.dragged() {
-                    let dx = bar_resp.drag_delta().x;
-                    if dx != 0.0 && bar_w > thumb_w + 0.5 {
-                        let d_scroll = (dx / (bar_w - thumb_w)) * max_scroll;
-                        self.timeline_scroll = (self.timeline_scroll + d_scroll).clamp(0.0, max_scroll);
+                    if let Some(p) = bar_resp.interact_pointer_pos() {
+                        let offset = self.hscroll_drag_offset.unwrap_or(thumb_w * 0.5);
+                        let ratio = ((p.x - bar_left - offset) / travel).clamp(0.0, 1.0);
+                        self.timeline_scroll = ratio * max_scroll;
                     }
                 } else if bar_resp.clicked() {
                     if let Some(p) = bar_resp.interact_pointer_pos() {
-                        if bar_w > thumb_w + 0.5 {
-                            let target_ratio = ((p.x - bar_left - thumb_w * 0.5) / (bar_w - thumb_w)).clamp(0.0, 1.0);
-                            self.timeline_scroll = target_ratio * max_scroll;
-                        }
+                        let ratio = ((p.x - bar_left - thumb_w * 0.5) / travel).clamp(0.0, 1.0);
+                        self.timeline_scroll = ratio * max_scroll;
                     }
+                }
+                if ui.ctx().input(|i| i.pointer.any_released()) {
+                    self.hscroll_drag_offset = None;
                 }
                 if bar_resp.hovered() || bar_resp.dragged() {
                     ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
                 }
-                let p = ui.painter();
-                p.rect_filled(bar_rect, 4.0, SUBTLE);
-                let thumb_color = if bar_resp.dragged() {
-                    SIGNAL
-                } else if bar_resp.hovered() {
-                    INK.gamma_multiply(0.75)
-                } else {
-                    MUTED.gamma_multiply(0.7)
-                };
-                p.rect_filled(thumb_rect, 3.0, thumb_color);
+            } else {
+                self.hscroll_drag_offset = None;
             }
+            let p = ui.painter();
+            p.rect_filled(bar_rect, 4.0, SUBTLE);
+            let thumb_color = if bar_resp.dragged() {
+                SIGNAL
+            } else if bar_resp.hovered() && max_scroll > 1e-3 {
+                INK.gamma_multiply(0.75)
+            } else if max_scroll > 1e-3 {
+                MUTED.gamma_multiply(0.75)
+            } else {
+                MUTED.gamma_multiply(0.32)
+            };
+            p.rect_filled(thumb_rect, 3.0, thumb_color);
         }
 
         if let Some(ti) = toggle_hide {
