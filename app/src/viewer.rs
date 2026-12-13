@@ -287,6 +287,7 @@ pub struct Viewer {
     error: Option<String>,
     camera: Camera,
     camera_free_look: bool,
+    camera_user_edited: bool,
     stitch: StitchOptions,
     engine: BackendEngine,
     preview_quality: PreviewQuality,
@@ -404,6 +405,7 @@ impl Viewer {
             error: None,
             camera: Camera::default(),
             camera_free_look: false,
+            camera_user_edited: false,
             stitch: StitchOptions::default(),
             engine: BackendEngine::new(ComputeBackend::Auto),
             preview_quality: PreviewQuality::Medium,
@@ -1191,21 +1193,26 @@ impl Viewer {
         self.rendered = None;
     }
 
-    fn sync_camera_to_playhead(&mut self) {
-        let clip = self
-            .current_clip()
-            .filter(|c| {
-                self.playhead_sec >= c.timeline_start - 1e-4
-                    && self.playhead_sec <= c.timeline_end() + 1e-4
-            })
-            .cloned()
-            .or_else(|| {
-                self.timeline
-                    .active_clip_at(self.playhead_sec)
-                    .map(|(_, c)| c.clone())
-            });
+    pub(super) fn sync_camera_at(&mut self, timeline_sec: f64) {
+        let clip = if self.timeline_playing {
+            self.timeline
+                .active_clip_at(timeline_sec)
+                .map(|(_, c)| c.clone())
+        } else {
+            self.current_clip()
+                .filter(|c| {
+                    timeline_sec >= c.timeline_start - 1e-4
+                        && timeline_sec <= c.timeline_end() + 1e-4
+                })
+                .cloned()
+                .or_else(|| {
+                    self.timeline
+                        .active_clip_at(timeline_sec)
+                        .map(|(_, c)| c.clone())
+                })
+        };
         if let Some(clip) = clip {
-            let frame = clip.source_frame_at(self.playhead_sec);
+            let frame = clip.source_frame_at(timeline_sec);
             if let Some(cam) = crate::export::interpolate_camera(
                 &clip.edits.keyframes,
                 frame,
@@ -1214,6 +1221,10 @@ impl Viewer {
                 self.camera = cam;
             }
         }
+    }
+
+    fn sync_camera_to_playhead(&mut self) {
+        self.sync_camera_at(self.playhead_sec);
     }
 
     fn advance_camera(&mut self) {
@@ -1229,11 +1240,22 @@ impl Viewer {
                 self.tracking_curve.insert(doc.frame, self.camera);
             }
         } else if !self.camera_free_look {
-            let edits = self.current_edits();
-            if let Some(camera) =
-                crate::export::interpolate_camera(&edits.keyframes, doc.frame, edits.easing)
-            {
-                self.camera = camera;
+            if let Some((_, clip)) = self.timeline.active_clip_at(self.playhead_sec) {
+                let frame = clip.source_frame_at(self.playhead_sec);
+                if let Some(camera) = crate::export::interpolate_camera(
+                    &clip.edits.keyframes,
+                    frame,
+                    clip.edits.easing,
+                ) {
+                    self.camera = camera;
+                }
+            } else {
+                let edits = self.current_edits();
+                if let Some(camera) =
+                    crate::export::interpolate_camera(&edits.keyframes, doc.frame, edits.easing)
+                {
+                    self.camera = camera;
+                }
             }
         }
     }
@@ -1781,14 +1803,18 @@ impl Viewer {
                 self.stop_tracking();
             }
             let delta = response.drag_delta();
-            let speed = self.camera.fov / area.width().max(1.0);
-            self.camera.turn(-delta.x * speed, delta.y * speed);
+            if delta.x != 0.0 || delta.y != 0.0 {
+                let speed = self.camera.fov / area.width().max(1.0);
+                self.camera.turn(-delta.x * speed, delta.y * speed);
+                self.camera_user_edited = true;
+            }
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
         if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll != 0.0 {
                 self.camera.zoom((-scroll * 0.002).exp());
+                self.camera_user_edited = true;
             }
         }
         if !self.timeline.is_empty() && self.timeline.active_clip_at(self.playhead_sec).is_none() {
@@ -2227,7 +2253,7 @@ impl Viewer {
         let playhead_before_ui = self.playhead_sec;
         let clip_before_ui = self.selected_clip_id;
         let kf_before_ui = self.selected_keyframe;
-        let cam_before_ui = self.camera;
+        self.camera_user_edited = false;
 
         if !self.import_modal_open
             && (self.document.is_some() || !self.timeline.is_empty())
@@ -2245,6 +2271,7 @@ impl Viewer {
                 let no_cmd = !input.modifiers.command && !input.modifiers.ctrl;
                 if plain && input.key_pressed(Key::R) {
                     self.camera = Camera::default();
+                    self.camera_user_edited = true;
                 }
                 if plain && input.key_pressed(Key::K) {
                     do_keyframe = true;
@@ -2297,7 +2324,10 @@ impl Viewer {
                 } else {
                     0
                 };
-                self.camera.turn(dx as f32 * 4.0, dy as f32 * 4.0);
+                if dx != 0 || dy != 0 {
+                    self.camera.turn(dx as f32 * 4.0, dy as f32 * 4.0);
+                    self.camera_user_edited = true;
+                }
             });
             if let Some(wait) = step_wait {
                 ctx.request_repaint_after(wait);
@@ -2325,7 +2355,7 @@ impl Viewer {
         }
         self.workspace(ctx);
 
-        if self.camera != cam_before_ui {
+        if self.camera_user_edited {
             if self.timeline_playing {
                 self.camera_free_look = true;
             } else if (self.playhead_sec - playhead_before_ui).abs() < 1e-6
@@ -2839,5 +2869,40 @@ mod tests {
         assert!(viewer.timeline_playing);
         assert!(!viewer.camera_free_look);
         assert!((viewer.camera.yaw + 107.5).abs() < 1e-3, "yaw={}", viewer.camera.yaw);
+
+        // Regression: clicking Play inside UI (causing sync_camera_to_playhead during workspace())
+        // must NOT falsely re-enable camera_free_look, and camera must interpolate progressively across keyframes.
+        viewer.loading = None;
+        viewer.pending_switch = None;
+        viewer.timeline_playing = false;
+        viewer.playhead_sec = 4.0; // kf 120: -135
+        viewer.camera.yaw = 25.0;
+        viewer.camera_free_look = true;
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: Some(egui::Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.timeline_playing);
+        assert!(!viewer.camera_free_look);
+        assert!((viewer.camera.yaw + 135.0).abs() < 1e-3);
+
+        // Check progressive interpolation between kf 120 (-135 deg) and kf 150 (-80 deg)
+        for (t, expected_yaw) in [(4.25, -121.25_f32), (4.5, -107.5), (4.75, -93.75), (5.0, -80.0)] {
+            viewer.sync_camera_at(t);
+            assert!(
+                (viewer.camera.yaw - expected_yaw).abs() < 1.5,
+                "t={t}: expected {expected_yaw}, got {}",
+                viewer.camera.yaw
+            );
+        }
     }
 }

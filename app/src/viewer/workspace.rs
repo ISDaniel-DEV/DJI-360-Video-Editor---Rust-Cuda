@@ -983,6 +983,7 @@ impl Viewer {
             ui.selectable_value(&mut self.camera.panorama, false, "Reencuadre");
             ui.selectable_value(&mut self.camera.panorama, true, "Esfera");
             if previous != self.camera.panorama {
+                self.camera_user_edited = true;
                 self.stop_tracking();
             }
         });
@@ -1015,17 +1016,20 @@ impl Viewer {
                         self.camera.fov = fov;
                         self.camera.pitch = pitch;
                         self.camera.roll = 0.0;
+                        self.camera_user_edited = true;
                         ui.close_menu();
                     }
                 }
             });
             let max_fov = self.camera.max_fov();
-            angle(
+            if angle(
                 ui,
                 "Campo de visión horizontal",
                 &mut self.camera.fov,
                 15.0..=max_fov,
-            );
+            ) {
+                self.camera_user_edited = true;
+            }
             ui.label(
                 RichText::new("Corrección de perspectiva")
                     .size(12.0)
@@ -1037,14 +1041,22 @@ impl Viewer {
                 .changed()
             {
                 self.camera.fov = self.camera.fov.min(self.camera.max_fov());
+                self.camera_user_edited = true;
                 self.stop_tracking();
             }
         }
-        angle(ui, "Giro", &mut self.camera.yaw, -180.0..=180.0);
-        angle(ui, "Inclinación", &mut self.camera.pitch, -89.5..=89.5);
-        angle(ui, "Rotación", &mut self.camera.roll, -180.0..=180.0);
+        if angle(ui, "Giro", &mut self.camera.yaw, -180.0..=180.0) {
+            self.camera_user_edited = true;
+        }
+        if angle(ui, "Inclinación", &mut self.camera.pitch, -89.5..=89.5) {
+            self.camera_user_edited = true;
+        }
+        if angle(ui, "Rotación", &mut self.camera.roll, -180.0..=180.0) {
+            self.camera_user_edited = true;
+        }
         if ui.button("Centrar cámara").on_hover_text("R").clicked() {
             self.camera = Camera::default();
+            self.camera_user_edited = true;
             self.stop_tracking();
         }
         ui.separator();
@@ -1969,6 +1981,7 @@ impl Viewer {
                     .clicked()
                 {
                     self.camera.panorama = !self.camera.panorama;
+                    self.camera_user_edited = true;
                     self.stop_tracking();
                 }
             });
@@ -2247,6 +2260,8 @@ impl Viewer {
                 let t = x_to_t(pointer.x).min(self.timeline_duration());
                 if ruler_resp.dragged() {
                     self.scrub_time = Some(t);
+                    self.camera_free_look = false;
+                    self.sync_camera_at(t);
                 }
                 if ruler_resp.clicked() || ruler_resp.drag_stopped() {
                     pending_seek = Some(t);
@@ -3108,16 +3123,18 @@ fn locked_panel_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     add_contents(&mut child);
 }
 
-fn angle(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
+fn angle(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
     ui.label(RichText::new(label).size(12.0).color(MUTED));
     ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-    ui.add(
-        egui::Slider::new(value, range)
-            .fixed_decimals(0)
-            .suffix("°"),
-    )
-    .on_hover_text(label);
+    let resp = ui
+        .add(
+            egui::Slider::new(value, range)
+                .fixed_decimals(0)
+                .suffix("°"),
+        )
+        .on_hover_text(label);
     ui.add_space(5.0);
+    resp.changed()
 }
 
 fn property(ui: &mut Ui, label: &str, value: &str) {
