@@ -286,6 +286,7 @@ pub struct Viewer {
     dragging_media: Option<usize>,
     error: Option<String>,
     camera: Camera,
+    camera_free_look: bool,
     stitch: StitchOptions,
     engine: BackendEngine,
     preview_quality: PreviewQuality,
@@ -402,6 +403,7 @@ impl Viewer {
             dragging_media: None,
             error: None,
             camera: Camera::default(),
+            camera_free_look: false,
             stitch: StitchOptions::default(),
             engine: BackendEngine::new(ComputeBackend::Auto),
             preview_quality: PreviewQuality::Medium,
@@ -1141,6 +1143,7 @@ impl Viewer {
         if let Some((_, _, clip)) = self.timeline.find_clip_mut(clip_id) {
             clip.edits.keyframes.insert(target, cam);
             self.selected_keyframe = Some((clip_id, target));
+            self.camera_free_look = false;
             self.rendered = None;
         }
     }
@@ -1164,6 +1167,7 @@ impl Viewer {
                 clip.edits.keyframes.insert(frame, cam);
                 self.selected_keyframe = Some((clip_id, frame));
             }
+            self.camera_free_look = false;
             self.rendered = None;
         }
     }
@@ -1224,7 +1228,7 @@ impl Viewer {
             } else if doc.frame % 3 == 0 {
                 self.tracking_curve.insert(doc.frame, self.camera);
             }
-        } else {
+        } else if !self.camera_free_look {
             let edits = self.current_edits();
             if let Some(camera) =
                 crate::export::interpolate_camera(&edits.keyframes, doc.frame, edits.easing)
@@ -1247,7 +1251,9 @@ impl Viewer {
         self.playhead_sec = target;
         self.scrub_time = None;
         self.stop_tracking();
-        self.sync_camera_to_playhead();
+        if !self.camera_free_look {
+            self.sync_camera_to_playhead();
+        }
         self.rendered = None;
 
         let Some((_, clip)) = self.timeline.active_clip_at(target) else {
@@ -1273,7 +1279,7 @@ impl Viewer {
                 self.last_seek_spawn = Instant::now();
             }
             self.pending_playhead_sync = false;
-            self.seek_timeline(target, ctx);
+            self.seek_timeline_impl(target, !self.camera_free_look, ctx);
         } else {
             self.pending_playhead_sync = true;
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1305,6 +1311,10 @@ impl Viewer {
     }
 
     fn seek_timeline(&mut self, timeline_sec: f64, ctx: &egui::Context) {
+        self.seek_timeline_impl(timeline_sec, true, ctx);
+    }
+
+    fn seek_timeline_impl(&mut self, timeline_sec: f64, sync_camera: bool, ctx: &egui::Context) {
         let total = self.timeline_duration();
         let clamped = timeline_sec.clamp(0.0, total);
         self.playhead_sec = clamped;
@@ -1331,7 +1341,10 @@ impl Viewer {
         } else if let Some(doc) = &mut self.document {
             doc.pause();
         }
-        self.sync_camera_to_playhead();
+        if sync_camera {
+            self.camera_free_look = false;
+            self.sync_camera_to_playhead();
+        }
         self.rendered = None;
     }
 
@@ -1390,6 +1403,9 @@ impl Viewer {
         if self.playhead_sec >= total - 0.02 {
             self.playhead_sec = 0.0;
         }
+        self.camera_free_look = false;
+        self.sync_camera_to_playhead();
+        self.rendered = None;
         self.timeline_playing = true;
         self.last_gap_tick = Instant::now();
         if let Some((_, clip)) = self.timeline.active_clip_at(self.playhead_sec) {
@@ -2309,18 +2325,23 @@ impl Viewer {
         }
         self.workspace(ctx);
 
-        if !self.timeline_playing
-            && (self.playhead_sec - playhead_before_ui).abs() < 1e-6
-            && self.selected_clip_id == clip_before_ui
-            && self.selected_keyframe == kf_before_ui
-            && self.camera != cam_before_ui
-        {
-            if let Some(clip) = self.current_clip().cloned() {
-                if let Some(active_kf) = self.active_keyframe_for_clip(&clip) {
-                    let cam = self.camera;
-                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                        c.edits.keyframes.insert(active_kf, cam);
-                        self.selected_keyframe = Some((clip.id, active_kf));
+        if self.camera != cam_before_ui {
+            if self.timeline_playing {
+                self.camera_free_look = true;
+            } else if (self.playhead_sec - playhead_before_ui).abs() < 1e-6
+                && self.selected_clip_id == clip_before_ui
+                && self.selected_keyframe == kf_before_ui
+            {
+                if let Some(clip) = self.current_clip().cloned() {
+                    if let Some(active_kf) = self.active_keyframe_for_clip(&clip) {
+                        let cam = self.camera;
+                        if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                            c.edits.keyframes.insert(active_kf, cam);
+                            self.selected_keyframe = Some((clip.id, active_kf));
+                            self.camera_free_look = false;
+                        }
+                    } else {
+                        self.camera_free_look = true;
                     }
                 }
             }
@@ -2788,5 +2809,35 @@ mod tests {
         let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
         assert!((viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes[&90].yaw - 72.0).abs() < 1e-4);
         assert_eq!(viewer.selected_keyframe, Some((cid, 90)));
+
+        // Free-look during playback overrides earlier keyframe without snapping back,
+        // saves current look on K, and re-aligns to keyframe curve on pause -> play.
+        viewer.playhead_sec = 4.0;
+        viewer.timeline_playing = true;
+        viewer.camera_free_look = true;
+        viewer.camera.yaw = -135.0;
+        viewer.camera.pitch = 18.0;
+        assert!((viewer.camera.yaw + 135.0).abs() < 1e-4);
+
+        // Pausing preserves free look; pressing Play again snaps back to keyframe curve
+        viewer.toggle_playback(&ctx);
+        assert!(!viewer.timeline_playing);
+        assert!((viewer.camera.yaw + 135.0).abs() < 1e-4);
+
+        // Saving a keyframe while looking elsewhere stores that exact view
+        viewer.add_or_update_keyframe_at_playhead();
+        let kf120 = viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes[&120];
+        assert!((kf120.yaw + 135.0).abs() < 1e-4);
+        assert!((kf120.pitch - 18.0).abs() < 1e-4);
+        assert!(!viewer.camera_free_look);
+
+        // Looking away again while paused at 4.5s, then pressing Play re-aligns to interpolated keyframe curve
+        viewer.playhead_sec = 4.5; // halfway between kf 120 (-135) and kf 150 (-80) -> -107.5
+        viewer.camera_free_look = true;
+        viewer.camera.yaw = 10.0;
+        viewer.toggle_playback(&ctx);
+        assert!(viewer.timeline_playing);
+        assert!(!viewer.camera_free_look);
+        assert!((viewer.camera.yaw + 107.5).abs() < 1e-3, "yaw={}", viewer.camera.yaw);
     }
 }
