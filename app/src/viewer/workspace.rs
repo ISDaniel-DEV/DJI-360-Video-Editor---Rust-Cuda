@@ -17,6 +17,7 @@ const CLIP: Color32 = Color32::from_rgb(33, 52, 74);
 const CLIP_STRIPE: Color32 = Color32::from_rgb(76, 158, 255);
 const CLIP_ALT: Color32 = Color32::from_rgb(52, 42, 74);
 const CLIP_ALT_STRIPE: Color32 = Color32::from_rgb(165, 126, 255);
+const KF_ACTIVE: Color32 = Color32::from_rgb(48, 232, 196);
 const UV: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
 
 impl Viewer {
@@ -1048,23 +1049,50 @@ impl Viewer {
         }
         ui.separator();
         ui.label(RichText::new("Fotogramas clave").strong());
-        let present = self.current_edits().keyframes.contains_key(&frame);
+        let active_clip_for_kf = self.current_clip().cloned();
+        let active_kf = active_clip_for_kf
+            .as_ref()
+            .and_then(|c| self.active_keyframe_for_clip(c));
+        let can_add_kf = self.current_clip_source_frame().is_some();
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button(if present {
-                    "Actualizar"
-                } else {
-                    "Añadir clave"
-                })
-                .clicked()
-            {
-                let cam = self.camera;
-                self.current_edits_mut().keyframes.insert(frame, cam);
+            let tip = if active_kf.is_some() {
+                "Quitar este fotograma clave (los cambios de cámara mientras estás encima se guardan automáticamente)"
+            } else {
+                "Añadir fotograma clave de cámara en esta posición"
+            };
+            if diamond_keyframe_button(ui, can_add_kf, active_kf.is_some(), tip).clicked() {
+                self.toggle_keyframe_at_playhead();
             }
-            if present && ui.button("Quitar").clicked() {
-                self.current_edits_mut().keyframes.remove(&frame);
+            ui.label(
+                RichText::new(if let Some(kf) = active_kf {
+                    format!("Clave activa (#{kf})")
+                } else {
+                    "Añadir clave".to_owned()
+                })
+                .size(12.0)
+                .color(if active_kf.is_some() { KF_ACTIVE } else { INK }),
+            );
+            if let Some(kf) = active_kf {
+                if ui.button("Quitar").clicked() {
+                    if let Some(clip) = &active_clip_for_kf {
+                        if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                            c.edits.keyframes.remove(&kf);
+                        }
+                    }
+                    self.selected_keyframe = None;
+                }
             }
         });
+        if active_kf.is_some() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new("Editando clave: mueve el visor o los controles de cámara para actualizarla al instante.")
+                        .size(11.0)
+                        .color(MUTED),
+                )
+                .wrap(),
+            );
+        }
         let labels = ["Lineal", "Suave", "Entrada", "Salida"];
         let mut easing = self.current_edits().easing.min(3);
         egui::ComboBox::from_id_salt("camera-easing")
@@ -1095,9 +1123,7 @@ impl Viewer {
                 .clicked()
             {
                 if let (Some(f), Some(clip)) = (previous, &active_clip) {
-                    let src_t = f64::from(f) / clip.fps;
-                    let tl_t = clip.timeline_start + (src_t - clip.in_time).max(0.0);
-                    self.seek_timeline(tl_t, ui.ctx());
+                    self.select_and_seek_keyframe(clip.id, f, ui.ctx());
                 }
             }
             if ui
@@ -1105,9 +1131,7 @@ impl Viewer {
                 .clicked()
             {
                 if let (Some(f), Some(clip)) = (next, &active_clip) {
-                    let src_t = f64::from(f) / clip.fps;
-                    let tl_t = clip.timeline_start + (src_t - clip.in_time).max(0.0);
-                    self.seek_timeline(tl_t, ui.ctx());
+                    self.select_and_seek_keyframe(clip.id, f, ui.ctx());
                 }
             }
         });
@@ -1916,23 +1940,17 @@ impl Viewer {
                 target = Some((duration - 0.01).max(0.0));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let frame = self.document.as_ref().map_or(0, |d| d.frame);
-                let has_kf = self.current_edits().keyframes.contains_key(&frame);
-                if ui
-                    .add_enabled(
-                        self.document.is_some(),
-                        egui::Button::new(
-                            RichText::new(if has_kf { "◆ Clave" } else { "+ Clave" })
-                                .size(11.5)
-                                .color(if has_kf { SIGNAL } else { INK }),
-                        )
-                        .min_size(egui::vec2(72.0, 26.0)),
-                    )
-                    .on_hover_text("Añadir o actualizar fotograma clave en la posición actual")
-                    .clicked()
-                {
-                    let cam = self.camera;
-                    self.current_edits_mut().keyframes.insert(frame, cam);
+                let active_kf = self
+                    .current_clip()
+                    .and_then(|c| self.active_keyframe_for_clip(c));
+                let can_kf = self.current_clip_source_frame().is_some();
+                let kf_tip = if active_kf.is_some() {
+                    "Quitar fotograma clave activo"
+                } else {
+                    "Añadir fotograma clave de cámara en esta posición"
+                };
+                if diamond_keyframe_button(ui, can_kf, active_kf.is_some(), kf_tip).clicked() {
+                    self.toggle_keyframe_at_playhead();
                 }
                 if ui
                     .add_enabled(
@@ -2132,6 +2150,7 @@ impl Viewer {
         let mut drop_media_new_track: Option<(usize, bool, f64)> = None;
         let mut move_clip_new_track: Option<(u64, bool, f64)> = None;
         let mut select_and_seek: Option<(u64, f64)> = None;
+        let mut select_keyframe: Option<(u64, u32)> = None;
         let mut deselect_clip = false;
 
         egui::ScrollArea::vertical()
@@ -2563,28 +2582,6 @@ impl Viewer {
                     SIGNAL,
                 );
 
-                // Keyframe diamonds on clip
-                for kf in clip.edits.keyframes.keys() {
-                    let kf_src_t = f64::from(*kf) / clip.fps;
-                    if kf_src_t >= clip.in_time && kf_src_t <= clip.out_time {
-                        let kx = t_to_x(clip.timeline_start + (kf_src_t - clip.in_time));
-                        if kx < clip_rect.left() - 5.0 || kx > clip_rect.right() + 5.0 {
-                            continue;
-                        }
-                        let ky = clip_rect.bottom() - 7.0;
-                        clip_painter.add(Shape::convex_polygon(
-                            vec![
-                                egui::pos2(kx, ky - 4.0),
-                                egui::pos2(kx + 4.0, ky),
-                                egui::pos2(kx, ky + 4.0),
-                                egui::pos2(kx - 4.0, ky),
-                            ],
-                            INK,
-                            Stroke::NONE,
-                        ));
-                    }
-                }
-
                 // Left & right trim handles + body drag + CapCut horizontal volume line
                 let can_trim_l = x0 >= lane_rect.left() - 2.0;
                 let can_trim_r = x1 <= lane_rect.right() + 2.0;
@@ -2734,7 +2731,78 @@ impl Viewer {
                     ui.ctx().set_cursor_icon(CursorIcon::Grab);
                 }
 
-                if v_resp.drag_started() {
+                // Interactive mid-height keyframe diamonds (registered after clip/vol rects so clicks target them first)
+                let active_kf_on_clip = self.active_keyframe_for_clip(&clip);
+                let mut kf_clicked = false;
+                let ky_mid = clip_rect.center().y;
+                for kf in clip.edits.keyframes.keys() {
+                    let kf_src_t = f64::from(*kf) / clip.fps;
+                    if kf_src_t < clip.in_time - 1e-4 || kf_src_t > clip.out_time + 1e-4 {
+                        continue;
+                    }
+                    let kx = t_to_x(clip.timeline_start + (kf_src_t - clip.in_time));
+                    if kx < clip_rect.left() - 8.0 || kx > clip_rect.right() + 8.0 {
+                        continue;
+                    }
+                    let hit = Rect::from_center_size(egui::pos2(kx, ky_mid), egui::vec2(18.0, 18.0));
+                    let kf_resp = ui
+                        .interact(hit, egui::Id::new(("clip-kf", clip.id, *kf)), Sense::click())
+                        .on_hover_text(format!(
+                            "Fotograma clave #{} ({}) · Clic para ir y editar cámara",
+                            kf,
+                            timecode(kf_src_t)
+                        ));
+                    if kf_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let is_selected_kf = active_kf_on_clip == Some(*kf)
+                        || self.selected_keyframe == Some((clip.id, *kf));
+                    let r = if is_selected_kf || kf_resp.hovered() {
+                        8.5
+                    } else {
+                        7.0
+                    };
+                    let fill = if is_selected_kf {
+                        KF_ACTIVE
+                    } else if kf_resp.hovered() {
+                        ACCENT_BLUE
+                    } else {
+                        INK
+                    };
+                    let outline = if is_selected_kf {
+                        Stroke::new(1.8_f32, Color32::from_rgb(10, 14, 18))
+                    } else {
+                        Stroke::new(1.5_f32, Color32::from_rgb(16, 20, 26))
+                    };
+                    let diamond = vec![
+                        egui::pos2(kx, ky_mid - r),
+                        egui::pos2(kx + r, ky_mid),
+                        egui::pos2(kx, ky_mid + r),
+                        egui::pos2(kx - r, ky_mid),
+                    ];
+                    clip_painter.add(Shape::convex_polygon(diamond, fill, outline));
+                    if is_selected_kf {
+                        let ir = 4.0;
+                        clip_painter.add(Shape::convex_polygon(
+                            vec![
+                                egui::pos2(kx, ky_mid - ir),
+                                egui::pos2(kx + ir, ky_mid),
+                                egui::pos2(kx, ky_mid + ir),
+                                egui::pos2(kx - ir, ky_mid),
+                            ],
+                            Color32::TRANSPARENT,
+                            Stroke::new(1.3_f32, INK),
+                        ));
+                    }
+                    if kf_resp.clicked() {
+                        select_keyframe = Some((clip.id, *kf));
+                        kf_clicked = true;
+                    }
+                }
+
+                if kf_clicked {
+                    // Keyframe click already selected & sought; skip body/trim click handling.
+                } else if v_resp.drag_started() {
                     self.selected_clip_id = Some(clip.id);
                     self.clip_drag = Some(ClipDragMode::Volume {
                         clip_id: clip.id,
@@ -2997,7 +3065,9 @@ impl Viewer {
             }
             self.dragging_media = None;
         }
-        if let Some((cid, t)) = select_and_seek {
+        if let Some((cid, kf)) = select_keyframe {
+            self.select_and_seek_keyframe(cid, kf, ui.ctx());
+        } else if let Some((cid, t)) = select_and_seek {
             self.selected_clip_id = Some(cid);
             self.seek_timeline(t, ui.ctx());
         } else if let Some(t) = pending_seek {
@@ -3011,6 +3081,7 @@ impl Viewer {
             }
         } else if deselect_clip {
             self.selected_clip_id = None;
+            self.selected_keyframe = None;
         }
     }
 }
@@ -3175,6 +3246,52 @@ fn icon_button(ui: &mut Ui, enabled: bool, label: &str, control: Control) -> egu
                 );
             }
         }
+    }
+    response
+}
+
+/// Diamond-shaped button to add or toggle a camera keyframe at the current playhead.
+fn diamond_keyframe_button(ui: &mut Ui, enabled: bool, active: bool, tooltip: &str) -> egui::Response {
+    let size = egui::vec2(30.0, 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    let response = response.on_hover_text(tooltip);
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let p = rect.center();
+    let hovered = enabled && response.hovered();
+    let r = if hovered { 10.5 } else { 9.5 };
+    let outer = vec![
+        p + egui::vec2(0.0, -r),
+        p + egui::vec2(r, 0.0),
+        p + egui::vec2(0.0, r),
+        p + egui::vec2(-r, 0.0),
+    ];
+    let fill = if !enabled {
+        SUBTLE.gamma_multiply(0.5)
+    } else if active {
+        KF_ACTIVE
+    } else if hovered {
+        ACCENT_BLUE.gamma_multiply(0.32)
+    } else {
+        SUBTLE
+    };
+    let stroke = if !enabled {
+        Stroke::new(1.2_f32, EDGE)
+    } else if active {
+        Stroke::new(1.6_f32, INK)
+    } else if hovered {
+        Stroke::new(1.6_f32, ACCENT_BLUE)
+    } else {
+        Stroke::new(1.6_f32, INK)
+    };
+    let painter = ui.painter();
+    painter.add(Shape::convex_polygon(outer, fill, stroke));
+    if !active {
+        let arm = 3.2;
+        let plus_color = if enabled { INK } else { MUTED.gamma_multiply(0.55) };
+        painter.line_segment([p - egui::vec2(arm, 0.0), p + egui::vec2(arm, 0.0)], Stroke::new(1.5_f32, plus_color));
+        painter.line_segment([p - egui::vec2(0.0, arm), p + egui::vec2(0.0, arm)], Stroke::new(1.5_f32, plus_color));
     }
     response
 }

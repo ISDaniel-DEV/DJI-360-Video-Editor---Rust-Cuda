@@ -271,6 +271,7 @@ pub struct Viewer {
     last_gap_tick: Instant,
     timeline: TimelineProject,
     selected_clip_id: Option<u64>,
+    selected_keyframe: Option<(u64, u32)>,
     undo_stack: Vec<UndoState>,
     redo_stack: Vec<UndoState>,
     pending_undo_before: Option<UndoState>,
@@ -386,6 +387,7 @@ impl Viewer {
             last_gap_tick: Instant::now(),
             timeline: TimelineProject::new(),
             selected_clip_id: None,
+            selected_keyframe: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             pending_undo_before: None,
@@ -1092,12 +1094,96 @@ impl Viewer {
         self.selection_start = None;
     }
 
-    fn sync_camera_to_playhead(&mut self) {
-        let active = self
+    pub(super) fn current_clip_source_frame(&self) -> Option<(u64, u32, f64)> {
+        let clip = self.current_clip()?;
+        if self.playhead_sec < clip.timeline_start - 1e-4
+            || self.playhead_sec > clip.timeline_end() + 1e-4
+        {
+            return None;
+        }
+        Some((clip.id, clip.source_frame_at(self.playhead_sec), clip.fps))
+    }
+
+    pub(super) fn active_keyframe_for_clip(&self, clip: &TimelineClip) -> Option<u32> {
+        let keyframe_tl_time = |kf: u32| -> f64 {
+            clip.timeline_start + (f64::from(kf) / clip.fps - clip.in_time)
+        };
+        if let Some((sid, skf)) = self.selected_keyframe {
+            if sid == clip.id && clip.edits.keyframes.contains_key(&skf) {
+                let tol = (1.5 / clip.fps).max(0.05);
+                if (self.playhead_sec - keyframe_tl_time(skf)).abs() <= tol {
+                    return Some(skf);
+                }
+            }
+        }
+        let tol = (0.8 / clip.fps).max(0.025);
+        clip.edits
+            .keyframes
+            .keys()
+            .filter_map(|&kf| {
+                let dt = (self.playhead_sec - keyframe_tl_time(kf)).abs();
+                (dt <= tol).then_some((kf, dt))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(kf, _)| kf)
+    }
+
+    pub(super) fn toggle_keyframe_at_playhead(&mut self) {
+        let Some((clip_id, frame, _)) = self.current_clip_source_frame() else {
+            return;
+        };
+        let existing = self
             .timeline
-            .active_clip_at(self.playhead_sec)
-            .map(|(_, c)| c.clone());
-        if let Some(clip) = active {
+            .find_clip(clip_id)
+            .and_then(|(_, _, clip)| self.active_keyframe_for_clip(clip));
+        let cam = self.camera;
+        if let Some((_, _, clip)) = self.timeline.find_clip_mut(clip_id) {
+            if let Some(kf) = existing {
+                clip.edits.keyframes.remove(&kf);
+                if self.selected_keyframe == Some((clip_id, kf)) {
+                    self.selected_keyframe = None;
+                }
+            } else {
+                clip.edits.keyframes.insert(frame, cam);
+                self.selected_keyframe = Some((clip_id, frame));
+            }
+            self.rendered = None;
+        }
+    }
+
+    pub(super) fn select_and_seek_keyframe(&mut self, clip_id: u64, kf: u32, ctx: &egui::Context) {
+        let Some((tl_t, cam)) = self.timeline.find_clip(clip_id).and_then(|(_, _, clip)| {
+            clip.edits.keyframes.get(&kf).map(|c| {
+                let src_t = f64::from(kf) / clip.fps;
+                let tl_t = clip.timeline_start + (src_t - clip.in_time).max(0.0);
+                (tl_t, *c)
+            })
+        }) else {
+            return;
+        };
+        self.selected_clip_id = Some(clip_id);
+        self.selected_keyframe = Some((clip_id, kf));
+        self.seek_timeline(tl_t, ctx);
+        self.selected_clip_id = Some(clip_id);
+        self.selected_keyframe = Some((clip_id, kf));
+        self.camera = cam;
+        self.rendered = None;
+    }
+
+    fn sync_camera_to_playhead(&mut self) {
+        let clip = self
+            .current_clip()
+            .filter(|c| {
+                self.playhead_sec >= c.timeline_start - 1e-4
+                    && self.playhead_sec <= c.timeline_end() + 1e-4
+            })
+            .cloned()
+            .or_else(|| {
+                self.timeline
+                    .active_clip_at(self.playhead_sec)
+                    .map(|(_, c)| c.clone())
+            });
+        if let Some(clip) = clip {
             let frame = clip.source_frame_at(self.playhead_sec);
             if let Some(cam) = crate::export::interpolate_camera(
                 &clip.edits.keyframes,
@@ -1207,6 +1293,15 @@ impl Viewer {
         self.playhead_sec = clamped;
         self.scrub_time = None;
         self.stop_tracking();
+        if let Some((kid, kframe)) = self.selected_keyframe {
+            let keep = self.timeline.find_clip(kid).is_some_and(|(_, _, c)| {
+                let kf_t = c.timeline_start + (f64::from(kframe) / c.fps - c.in_time);
+                (clamped - kf_t).abs() <= (1.5 / c.fps).max(0.05)
+            });
+            if !keep {
+                self.selected_keyframe = None;
+            }
+        }
 
         let active = self
             .timeline
@@ -2096,6 +2191,11 @@ impl Viewer {
             }
         }
 
+        let playhead_before_ui = self.playhead_sec;
+        let clip_before_ui = self.selected_clip_id;
+        let kf_before_ui = self.selected_keyframe;
+        let cam_before_ui = self.camera;
+
         if !self.import_modal_open
             && (self.document.is_some() || !self.timeline.is_empty())
             && !ctx.wants_keyboard_input()
@@ -2184,6 +2284,23 @@ impl Viewer {
             self.key_step_dir = 0;
         }
         self.workspace(ctx);
+
+        if !self.timeline_playing
+            && (self.playhead_sec - playhead_before_ui).abs() < 1e-6
+            && self.selected_clip_id == clip_before_ui
+            && self.selected_keyframe == kf_before_ui
+            && self.camera != cam_before_ui
+        {
+            if let Some(clip) = self.current_clip().cloned() {
+                if let Some(active_kf) = self.active_keyframe_for_clip(&clip) {
+                    let cam = self.camera;
+                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                        c.edits.keyframes.insert(active_kf, cam);
+                        self.selected_keyframe = Some((clip.id, active_kf));
+                    }
+                }
+            }
+        }
 
         let pointer_down = ctx.input(|i| i.pointer.any_down());
         if !self.history_acted {
@@ -2598,5 +2715,35 @@ mod tests {
             let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
             assert!((viewer.timeline_height.unwrap() - 250.0).abs() <= 1.0);
         }
+    }
+
+    #[test]
+    fn keyframe_selection_and_live_camera_sync() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let cid = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("kf.osv"), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        viewer.selected_clip_id = Some(cid);
+        viewer.playhead_sec = 2.0; // frame 60
+        viewer.camera.yaw = 35.0;
+        viewer.toggle_keyframe_at_playhead();
+        assert_eq!(viewer.selected_keyframe, Some((cid, 60)));
+        assert!((viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes[&60].yaw - 35.0).abs() < 1e-4);
+
+        viewer.playhead_sec = 5.0; // frame 150
+        viewer.camera.yaw = -80.0;
+        viewer.toggle_keyframe_at_playhead();
+        assert_eq!(viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes.len(), 2);
+
+        // Select keyframe 60 -> playhead jumps onto frame 60 and loads yaw=35
+        viewer.select_and_seek_keyframe(cid, 60, &ctx);
+        assert!((viewer.playhead_sec - 2.0).abs() < 1e-4);
+        assert!((viewer.camera.yaw - 35.0).abs() < 1e-4);
+
+        // Toggle removes active keyframe when playhead sits on it
+        viewer.toggle_keyframe_at_playhead();
+        assert!(!viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes.contains_key(&60));
     }
 }
