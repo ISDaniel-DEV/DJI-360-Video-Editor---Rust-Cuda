@@ -1128,6 +1128,23 @@ impl Viewer {
             .map(|(kf, _)| kf)
     }
 
+    pub(super) fn add_or_update_keyframe_at_playhead(&mut self) {
+        let Some((clip_id, frame, _)) = self.current_clip_source_frame() else {
+            return;
+        };
+        let target = self
+            .timeline
+            .find_clip(clip_id)
+            .and_then(|(_, _, clip)| self.active_keyframe_for_clip(clip))
+            .unwrap_or(frame);
+        let cam = self.camera;
+        if let Some((_, _, clip)) = self.timeline.find_clip_mut(clip_id) {
+            clip.edits.keyframes.insert(target, cam);
+            self.selected_keyframe = Some((clip_id, target));
+            self.rendered = None;
+        }
+    }
+
     pub(super) fn toggle_keyframe_at_playhead(&mut self) {
         let Some((clip_id, frame, _)) = self.current_clip_source_frame() else {
             return;
@@ -2204,6 +2221,7 @@ impl Viewer {
             let mut do_trim_start = false;
             let mut do_trim_end = false;
             let mut do_delete = false;
+            let mut do_keyframe = false;
             let mut time_step = 0.0_f64;
             let mut step_wait: Option<std::time::Duration> = None;
             ctx.input(|input| {
@@ -2211,6 +2229,9 @@ impl Viewer {
                 let no_cmd = !input.modifiers.command && !input.modifiers.ctrl;
                 if plain && input.key_pressed(Key::R) {
                     self.camera = Camera::default();
+                }
+                if plain && input.key_pressed(Key::K) {
+                    do_keyframe = true;
                 }
                 if plain && (input.key_pressed(Key::S) || input.key_pressed(Key::B)) {
                     do_split = true;
@@ -2267,6 +2288,9 @@ impl Viewer {
             }
             if time_step != 0.0 {
                 self.step_time(time_step, ctx);
+            }
+            if do_keyframe {
+                self.add_or_update_keyframe_at_playhead();
             }
             if do_split {
                 self.split_selected_at_playhead();
@@ -2745,5 +2769,24 @@ mod tests {
         // Toggle removes active keyframe when playhead sits on it
         viewer.toggle_keyframe_at_playhead();
         assert!(!viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes.contains_key(&60));
+
+        // Pressing K inserts a keyframe at the current playhead
+        viewer.playhead_sec = 3.0; // frame 90
+        viewer.camera.yaw = 72.0;
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::K,
+            physical_key: Some(egui::Key::K),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!((viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes[&90].yaw - 72.0).abs() < 1e-4);
+        assert_eq!(viewer.selected_keyframe, Some((cid, 90)));
     }
 }

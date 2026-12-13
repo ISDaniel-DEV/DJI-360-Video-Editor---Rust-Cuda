@@ -1058,7 +1058,7 @@ impl Viewer {
             let tip = if active_kf.is_some() {
                 "Quitar este fotograma clave (los cambios de cámara mientras estás encima se guardan automáticamente)"
             } else {
-                "Añadir fotograma clave de cámara en esta posición"
+                "Añadir fotograma clave de cámara en esta posición (K)"
             };
             if diamond_keyframe_button(ui, can_add_kf, active_kf.is_some(), tip).clicked() {
                 self.toggle_keyframe_at_playhead();
@@ -1945,9 +1945,9 @@ impl Viewer {
                     .and_then(|c| self.active_keyframe_for_clip(c));
                 let can_kf = self.current_clip_source_frame().is_some();
                 let kf_tip = if active_kf.is_some() {
-                    "Quitar fotograma clave activo"
+                    "Quitar fotograma clave activo (K para fijar/actualizar)"
                 } else {
-                    "Añadir fotograma clave de cámara en esta posición"
+                    "Añadir fotograma clave de cámara en esta posición (K)"
                 };
                 if diamond_keyframe_button(ui, can_kf, active_kf.is_some(), kf_tip).clicked() {
                     self.toggle_keyframe_at_playhead();
