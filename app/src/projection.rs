@@ -355,9 +355,9 @@ impl Default for Camera {
         Self {
             yaw: 0.0,
             pitch: 0.0,
-            fov: 80.0,
+            fov: 130.0,
             roll: 0.0,
-            correction: 0.0,
+            correction: 0.5,
             panorama: false,
         }
     }
@@ -821,5 +821,13 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn default_camera_uses_130_fov_and_half_correction() {
+        let cam = Camera::default();
+        assert!((cam.fov - 130.0).abs() < 1e-4);
+        assert!((cam.correction - 0.5).abs() < 1e-4);
+        assert!(cam.fov <= cam.max_fov());
     }
 }

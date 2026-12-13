@@ -24,6 +24,7 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
 
 ## Progreso reciente
 - **2026-12-13**:
+  - **Cámara predeterminada con `FOV 130°` y `0.5` de corrección de perspectiva** en [projection.rs](../../app/src/projection.rs): `Camera::default()` ajustado a `fov = 130.0` y `correction = 0.5` (`max_fov() = 238.0°`); verificado con `23 passed; 0 failed; 14 ignored` (incl. `default_camera_uses_130_fov_and_half_correction`) y compilado en [reversedji.exe](../../app/target/keyframes/release/reversedji.exe).
   - **Rediseño visual e interactivo de fotogramas clave (rombos centrados, botón rombo y edición en vivo)** en [viewer.rs](../../app/src/viewer.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
     - **Botón en forma de rombo (`diamond_keyframe_button`)**: tanto en la barra del reproductor como en **Inspector → Vista → Fotogramas clave**, el botón de añadir/alternar clave dibuja un rombo geométrico (`+` interior al añadir; relleno turquesa `#30E8C4` cuando está activo).
     - **Rombos en el centro vertical del clip y más grandes**: posicionados a media altura del clip (`clip_rect.center().y`) con mayor tamaño (`r = 7.0 px` normal, `8.5 px` al pasar el cursor o seleccionarse) y color distinto al seleccionarse o situar el cabezal encima (blanco `INK` sin seleccionar, azul al pasar el cursor, **turquesa brillante `KF_ACTIVE` + borde doble** cuando está seleccionado o bajo el marcador de tiempo).
