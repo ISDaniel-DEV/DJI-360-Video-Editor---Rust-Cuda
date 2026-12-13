@@ -1164,116 +1164,169 @@ impl Viewer {
                                     &video_badge,
                                     true,
                                     |ui| {
-                                        // Projection mode
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Formato").size(12.0).color(MUTED));
-                                            ui.selectable_value(
-                                                &mut self.export_dialog.spatial_360,
-                                                false,
-                                                "Reencuadre plano",
-                                            );
-                                            ui.selectable_value(
-                                                &mut self.export_dialog.spatial_360,
-                                                true,
-                                                "Esfera 360° (st3d/sv3d)",
-                                            );
-                                        });
-                                        ui.add_space(4.0);
-
-                                        // Resolution
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("Resolución").size(12.0).color(MUTED),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!("{}×{}", dims[0], dims[1]))
-                                                    .monospace()
-                                                    .size(11.5)
-                                                    .color(SIGNAL),
-                                            );
-                                        });
-                                        ui.horizontal_wrapped(|ui| {
-                                            for res in ExportResolution::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.export_dialog.resolution,
-                                                    res,
-                                                    res.label(self.export_dialog.spatial_360),
-                                                );
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-
-                                        // FPS
-                                        ui.label(
-                                            RichText::new("Fotogramas por segundo (FPS)")
-                                                .size(12.0)
-                                                .color(MUTED),
-                                        );
-                                        ui.horizontal_wrapped(|ui| {
-                                            for fps_opt in ExportFps::ALL {
-                                                let lbl = if fps_opt == ExportFps::Original {
-                                                    format!("Original ({src_fps:.2})")
+                                        let combo_w = (ui.available_width() - 165.0).clamp(170.0, 320.0);
+                                        egui::Grid::new("export-video-grid")
+                                            .num_columns(2)
+                                            .spacing([12.0, 8.0])
+                                            .min_col_width(140.0)
+                                            .show(ui, |ui| {
+                                                // Projection mode
+                                                ui.label(RichText::new("Formato").size(12.0).color(MUTED));
+                                                let proj_label = if self.export_dialog.spatial_360 {
+                                                    "Esfera 360° (st3d/sv3d)"
                                                 } else {
-                                                    fps_opt.label().to_owned()
+                                                    "Reencuadre plano"
                                                 };
-                                                ui.selectable_value(
-                                                    &mut self.export_dialog.fps,
-                                                    fps_opt,
-                                                    lbl,
-                                                );
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-
-                                        // Video Quality
-                                        ui.label(
-                                            RichText::new("Calidad de vídeo").size(12.0).color(MUTED),
-                                        );
-                                        ui.horizontal_wrapped(|ui| {
-                                            for q in VideoQuality::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.export_dialog.video_quality,
-                                                    q,
-                                                    q.label(),
-                                                );
-                                            }
-                                        });
-                                        ui.add_space(4.0);
-
-                                        // Codec + GPU engine
-                                        ui.horizontal(|ui| {
-                                            ui.label(RichText::new("Códec").size(12.0).color(MUTED));
-                                            egui::ComboBox::from_id_salt("export-modal-codec")
-                                                .selected_text(self.export_codec.label())
-                                                .show_ui(ui, |ui| {
-                                                    for c in ExportCodec::ALL {
+                                                egui::ComboBox::from_id_salt("export-modal-proj")
+                                                    .width(combo_w)
+                                                    .selected_text(proj_label)
+                                                    .show_ui(ui, |ui| {
                                                         ui.selectable_value(
-                                                            &mut self.export_codec,
-                                                            c,
-                                                            c.label(),
+                                                            &mut self.export_dialog.spatial_360,
+                                                            false,
+                                                            "Reencuadre plano",
                                                         );
-                                                    }
-                                                });
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "· {}",
-                                                    self.engine.status_label()
-                                                ))
-                                                .size(11.0)
-                                                .color(MUTED),
+                                                        ui.selectable_value(
+                                                            &mut self.export_dialog.spatial_360,
+                                                            true,
+                                                            "Esfera 360° (st3d/sv3d)",
+                                                        );
+                                                    });
+                                                ui.end_row();
+
+                                                // Resolution
+                                                ui.label(RichText::new("Resolución").size(12.0).color(MUTED));
+                                                let cur_res_label = format!(
+                                                    "{} · {}×{}",
+                                                    self.export_dialog
+                                                        .resolution
+                                                        .label(self.export_dialog.spatial_360),
+                                                    dims[0],
+                                                    dims[1]
+                                                );
+                                                egui::ComboBox::from_id_salt("export-modal-res")
+                                                    .width(combo_w)
+                                                    .selected_text(cur_res_label)
+                                                    .show_ui(ui, |ui| {
+                                                        for res in ExportResolution::ALL {
+                                                            let d = res.dimensions(
+                                                                aspect,
+                                                                self.export_dialog.spatial_360,
+                                                            );
+                                                            let lbl = format!(
+                                                                "{} · {}×{}",
+                                                                res.label(
+                                                                    self.export_dialog.spatial_360
+                                                                ),
+                                                                d[0],
+                                                                d[1]
+                                                            );
+                                                            ui.selectable_value(
+                                                                &mut self.export_dialog.resolution,
+                                                                res,
+                                                                lbl,
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+
+                                                // FPS
+                                                ui.label(
+                                                    RichText::new("Fotogramas (FPS)")
+                                                        .size(12.0)
+                                                        .color(MUTED),
+                                                );
+                                                let cur_fps_label =
+                                                    if self.export_dialog.fps == ExportFps::Original
+                                                    {
+                                                        format!("Original ({src_fps:.2} fps)")
+                                                    } else {
+                                                        self.export_dialog.fps.label().to_owned()
+                                                    };
+                                                egui::ComboBox::from_id_salt("export-modal-fps")
+                                                    .width(combo_w)
+                                                    .selected_text(cur_fps_label)
+                                                    .show_ui(ui, |ui| {
+                                                        for fps_opt in ExportFps::ALL {
+                                                            let lbl = if fps_opt
+                                                                == ExportFps::Original
+                                                            {
+                                                                format!(
+                                                                    "Original ({src_fps:.2} fps)"
+                                                                )
+                                                            } else {
+                                                                fps_opt.label().to_owned()
+                                                            };
+                                                            ui.selectable_value(
+                                                                &mut self.export_dialog.fps,
+                                                                fps_opt,
+                                                                lbl,
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+
+                                                // Video Quality
+                                                ui.label(
+                                                    RichText::new("Calidad de vídeo")
+                                                        .size(12.0)
+                                                        .color(MUTED),
+                                                );
+                                                egui::ComboBox::from_id_salt("export-modal-quality")
+                                                    .width(combo_w)
+                                                    .selected_text(
+                                                        self.export_dialog.video_quality.label(),
+                                                    )
+                                                    .show_ui(ui, |ui| {
+                                                        for q in VideoQuality::ALL {
+                                                            ui.selectable_value(
+                                                                &mut self.export_dialog.video_quality,
+                                                                q,
+                                                                q.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+
+                                                // Codec
+                                                ui.label(RichText::new("Códec").size(12.0).color(MUTED));
+                                                egui::ComboBox::from_id_salt("export-modal-codec")
+                                                    .width(combo_w)
+                                                    .selected_text(self.export_codec.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for c in ExportCodec::ALL {
+                                                            ui.selectable_value(
+                                                                &mut self.export_codec,
+                                                                c,
+                                                                c.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+                                            });
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.checkbox(
+                                                &mut self.export_dialog.include_audio,
+                                                "Incluir pista de audio mezclada",
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(self.engine.status_label())
+                                                            .size(11.0)
+                                                            .color(MUTED),
+                                                    );
+                                                },
                                             );
                                         });
-                                        ui.add_space(4.0);
-                                        ui.checkbox(
-                                            &mut self.export_dialog.include_audio,
-                                            "Incluir pista de audio mezclada",
-                                        );
                                     },
                                 );
                                 ui.add_space(6.0);
                             }
 
-                            // 3. Audio section (collapsible; open by default in AudioOnly, collapsed in Video mode)
+                            // 3. Audio section (collapsible; dropdowns for format, bitrate, and sample rate)
                             if self.export_dialog.mode == ExportMode::AudioOnly
                                 || self.export_dialog.include_audio
                             {
@@ -1312,65 +1365,95 @@ impl Viewer {
                                     &audio_badge,
                                     is_audio_only,
                                     |ui| {
-                                        if is_audio_only {
-                                            ui.label(
-                                                RichText::new("Formato de audio")
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            );
-                                            ui.horizontal_wrapped(|ui| {
-                                                for fmt in AudioFormat::ALL {
-                                                    ui.selectable_value(
-                                                        &mut self.export_dialog.audio_format,
-                                                        fmt,
-                                                        fmt.label(),
+                                        let combo_w = (ui.available_width() - 165.0).clamp(170.0, 320.0);
+                                        egui::Grid::new("export-audio-grid")
+                                            .num_columns(2)
+                                            .spacing([12.0, 8.0])
+                                            .min_col_width(140.0)
+                                            .show(ui, |ui| {
+                                                if is_audio_only {
+                                                    ui.label(
+                                                        RichText::new("Formato de audio")
+                                                            .size(12.0)
+                                                            .color(MUTED),
                                                     );
+                                                    egui::ComboBox::from_id_salt("export-modal-afmt")
+                                                        .width(combo_w)
+                                                        .selected_text(
+                                                            self.export_dialog.audio_format.label(),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for fmt in AudioFormat::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut self
+                                                                        .export_dialog
+                                                                        .audio_format,
+                                                                    fmt,
+                                                                    fmt.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                    ui.end_row();
                                                 }
-                                            });
-                                            ui.add_space(4.0);
-                                        }
 
-                                        let lossless = is_audio_only
-                                            && self.export_dialog.audio_format.is_lossless();
-                                        if lossless {
-                                            ui.label(
-                                                RichText::new(
-                                                    "Calidad: Sin pérdida (PCM / FLAC sin compresión con pérdida)",
-                                                )
-                                                .size(11.5)
-                                                .color(KF_ACTIVE),
-                                            );
-                                        } else {
-                                            ui.label(
-                                                RichText::new("Calidad de audio (bitrate)")
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            );
-                                            ui.horizontal_wrapped(|ui| {
-                                                for br in AudioBitrate::ALL {
-                                                    ui.selectable_value(
-                                                        &mut self.export_dialog.audio_bitrate,
-                                                        br,
-                                                        br.label(),
-                                                    );
-                                                }
-                                            });
-                                        }
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("Frecuencia de muestreo")
-                                                    .size(12.0)
-                                                    .color(MUTED),
-                                            );
-                                            for sr in AudioSampleRate::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.export_dialog.audio_sample_rate,
-                                                    sr,
-                                                    sr.label(),
+                                                let lossless = is_audio_only
+                                                    && self.export_dialog.audio_format.is_lossless();
+                                                ui.label(
+                                                    RichText::new("Calidad de audio")
+                                                        .size(12.0)
+                                                        .color(MUTED),
                                                 );
-                                            }
-                                        });
+                                                if lossless {
+                                                    ui.label(
+                                                        RichText::new("Sin pérdida (PCM / FLAC)")
+                                                            .size(12.0)
+                                                            .color(KF_ACTIVE),
+                                                    );
+                                                } else {
+                                                    egui::ComboBox::from_id_salt("export-modal-abr")
+                                                        .width(combo_w)
+                                                        .selected_text(
+                                                            self.export_dialog.audio_bitrate.label(),
+                                                        )
+                                                        .show_ui(ui, |ui| {
+                                                            for br in AudioBitrate::ALL {
+                                                                ui.selectable_value(
+                                                                    &mut self
+                                                                        .export_dialog
+                                                                        .audio_bitrate,
+                                                                    br,
+                                                                    br.label(),
+                                                                );
+                                                            }
+                                                        });
+                                                }
+                                                ui.end_row();
+
+                                                ui.label(
+                                                    RichText::new("Frecuencia")
+                                                        .size(12.0)
+                                                        .color(MUTED),
+                                                );
+                                                egui::ComboBox::from_id_salt("export-modal-asr")
+                                                    .width(combo_w)
+                                                    .selected_text(
+                                                        self.export_dialog
+                                                            .audio_sample_rate
+                                                            .label(),
+                                                    )
+                                                    .show_ui(ui, |ui| {
+                                                        for sr in AudioSampleRate::ALL {
+                                                            ui.selectable_value(
+                                                                &mut self
+                                                                    .export_dialog
+                                                                    .audio_sample_rate,
+                                                                sr,
+                                                                sr.label(),
+                                                            );
+                                                        }
+                                                    });
+                                                ui.end_row();
+                                            });
                                     },
                                 );
                             }
