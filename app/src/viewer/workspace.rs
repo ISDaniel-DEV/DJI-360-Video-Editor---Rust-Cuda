@@ -2729,11 +2729,13 @@ impl Viewer {
                     .pointer_hover_pos()
                     .is_some_and(|p| visible_kfs.iter().any(|(_, _, _, h)| h.contains(p)));
 
+                let dragging_any_kf = matches!(self.clip_drag, Some(ClipDragMode::Keyframe { .. }));
                 let dragging_this_vol = matches!(
                     self.clip_drag,
                     Some(ClipDragMode::Volume { clip_id, .. }) if clip_id == clip.id
                 );
-                let vol_active = (v_resp.hovered() && !pointer_over_kf) || dragging_this_vol;
+                let vol_active =
+                    !dragging_any_kf && ((v_resp.hovered() && !pointer_over_kf) || dragging_this_vol);
                 if vol_active {
                     let mid_y = 0.5 * (vol_top + vol_bot);
                     clip_painter.line_segment(
@@ -2832,16 +2834,26 @@ impl Viewer {
                             Sense::click_and_drag(),
                         )
                         .on_hover_text(format!(
-                            "Fotograma clave #{} ({}) · Clic para ir y editar cámara",
+                            "Fotograma clave #{} ({}) · Clic para ir y editar · Arrastra izq./der. para mover",
                             kf,
                             timecode(kf_src_t)
                         ));
-                    if kf_resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    let is_dragging_this_kf = matches!(
+                        self.clip_drag,
+                        Some(ClipDragMode::Keyframe { clip_id, current_frame, moved: true, .. })
+                            if clip_id == clip.id && current_frame == kf
+                    );
+                    if is_dragging_this_kf {
+                        ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                    } else if kf_resp.hovered() && !dragging_any_kf {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grab);
                     }
-                    let is_selected_kf = active_kf_on_clip == Some(kf)
+                    let is_selected_kf = is_dragging_this_kf
+                        || active_kf_on_clip == Some(kf)
                         || self.selected_keyframe == Some((clip.id, kf));
-                    let r = if is_selected_kf || kf_resp.hovered() {
+                    let r = if is_dragging_this_kf {
+                        9.5
+                    } else if is_selected_kf || kf_resp.hovered() {
                         8.5
                     } else {
                         7.0
@@ -2858,6 +2870,15 @@ impl Viewer {
                     } else {
                         Stroke::new(1.5_f32, Color32::from_rgb(16, 20, 26))
                     };
+                    if is_dragging_this_kf {
+                        clip_painter.line_segment(
+                            [
+                                egui::pos2(kx, clip_rect.top() + 1.0),
+                                egui::pos2(kx, clip_rect.bottom() - 1.0),
+                            ],
+                            Stroke::new(1.2_f32, KF_ACTIVE.gamma_multiply(0.85)),
+                        );
+                    }
                     let diamond = vec![
                         egui::pos2(kx, ky_mid - r),
                         egui::pos2(kx + r, ky_mid),
@@ -2878,14 +2899,61 @@ impl Viewer {
                             Stroke::new(1.3_f32, INK),
                         ));
                     }
-                    if kf_resp.clicked() || kf_resp.drag_started() {
+                    if is_dragging_this_kf {
+                        let kf_tl_t = clip.timeline_start + (kf_src_t - clip.in_time);
+                        let badge = timecode_hundredths(kf_tl_t);
+                        let badge_rect = Rect::from_center_size(
+                            egui::pos2(
+                                kx.clamp(clip_rect.left() + 34.0, clip_rect.right() - 34.0),
+                                (clip_rect.top() + 10.0).min(ky_mid - 14.0),
+                            ),
+                            egui::vec2(64.0, 15.0),
+                        );
+                        clip_painter.rect_filled(
+                            badge_rect,
+                            4.0,
+                            Color32::from_rgba_unmultiplied(12, 16, 22, 235),
+                        );
+                        clip_painter.rect_stroke(
+                            badge_rect,
+                            4.0,
+                            Stroke::new(1.0_f32, KF_ACTIVE),
+                            StrokeKind::Inside,
+                        );
+                        clip_painter.text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            badge,
+                            FontId::monospace(10.0),
+                            KF_ACTIVE,
+                        );
+                    }
+                    if kf_resp.drag_started() {
+                        if let Some(&cam) = clip.edits.keyframes.get(&kf) {
+                            let kf_tl_t = clip.timeline_start + (kf_src_t - clip.in_time);
+                            let grab_pos = kf_resp.interact_pointer_pos();
+                            let grab_t = grab_pos.map_or(kf_tl_t, |p| x_to_t(p.x));
+                            let start_x = grab_pos.map_or(kx, |p| p.x);
+                            self.selected_clip_id = Some(clip.id);
+                            self.selected_keyframe = Some((clip.id, kf));
+                            self.clip_drag = Some(ClipDragMode::Keyframe {
+                                clip_id: clip.id,
+                                current_frame: kf,
+                                camera: cam,
+                                grab_offset_sec: grab_t - kf_tl_t,
+                                start_x,
+                                moved: false,
+                            });
+                            kf_clicked = true;
+                        }
+                    } else if kf_resp.clicked() {
                         select_keyframe = Some((clip.id, kf));
                         kf_clicked = true;
                     }
                 }
 
-                if kf_clicked || pointer_over_kf {
-                    // Keyframe click already selected & sought; skip body/trim/volume handling.
+                if kf_clicked || pointer_over_kf || dragging_any_kf {
+                    // Keyframe click/drag already handled; skip body/trim/volume handling.
                 } else if v_resp.drag_started() {
                     self.selected_clip_id = Some(clip.id);
                     self.clip_drag = Some(ClipDragMode::Volume {
@@ -2946,6 +3014,37 @@ impl Viewer {
                             }
                             if let Some((_, _, c)) = self.timeline.find_clip_mut(clip_id) {
                                 c.edits.volume = new_vol;
+                            }
+                        }
+                        ClipDragMode::Keyframe {
+                            clip_id,
+                            current_frame,
+                            camera,
+                            grab_offset_sec,
+                            start_x,
+                            moved,
+                        } => {
+                            let is_moving = moved || (pointer.x - start_x).abs() >= 3.0;
+                            if is_moving {
+                                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                                let next_frame = self
+                                    .move_keyframe_to_time(
+                                        clip_id,
+                                        current_frame,
+                                        camera,
+                                        t - grab_offset_sec,
+                                    )
+                                    .unwrap_or(current_frame);
+                                self.clip_drag = Some(ClipDragMode::Keyframe {
+                                    clip_id,
+                                    current_frame: next_frame,
+                                    camera,
+                                    grab_offset_sec,
+                                    start_x,
+                                    moved: true,
+                                });
+                            } else if released {
+                                select_keyframe = Some((clip_id, current_frame));
                             }
                         }
                         ClipDragMode::Move {

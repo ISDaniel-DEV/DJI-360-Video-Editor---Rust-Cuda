@@ -213,6 +213,14 @@ enum ClipDragMode {
         top: f32,
         bot: f32,
     },
+    Keyframe {
+        clip_id: u64,
+        current_frame: u32,
+        camera: Camera,
+        grab_offset_sec: f64,
+        start_x: f32,
+        moved: bool,
+    },
 }
 
 struct PendingClipSwitch {
@@ -1186,6 +1194,64 @@ impl Viewer {
             self.camera_free_look = false;
             self.rendered = None;
         }
+    }
+
+    pub(super) fn move_keyframe_to_time(
+        &mut self,
+        clip_id: u64,
+        current_frame: u32,
+        camera: Camera,
+        timeline_sec: f64,
+    ) -> Option<u32> {
+        let (_, _, clip) = self.timeline.find_clip_mut(clip_id)?;
+        let clamped_t = timeline_sec.clamp(clip.timeline_start, clip.timeline_end());
+        let min_frame = (clip.in_time * clip.fps + 1e-4).floor().max(0.0) as u32;
+        let max_frame = (clip.out_time * clip.fps + 1e-4)
+            .floor()
+            .max(f64::from(min_frame))
+            .min(f64::from(clip.source_frames.saturating_sub(1))) as u32;
+        let desired = clip.source_frame_at(clamped_t).clamp(min_frame, max_frame);
+        if desired == current_frame {
+            return Some(current_frame);
+        }
+        // Never overwrite another existing keyframe when dragging past it.
+        let mut target = None;
+        if !clip.edits.keyframes.contains_key(&desired) {
+            target = Some(desired);
+        } else {
+            let max_delta = (desired - min_frame).max(max_frame - desired);
+            for delta in 1..=max_delta {
+                let candidates = if desired >= current_frame {
+                    [desired.checked_add(delta), desired.checked_sub(delta)]
+                } else {
+                    [desired.checked_sub(delta), desired.checked_add(delta)]
+                };
+                for cand in candidates.into_iter().flatten() {
+                    if cand >= min_frame
+                        && cand <= max_frame
+                        && (cand == current_frame || !clip.edits.keyframes.contains_key(&cand))
+                    {
+                        target = Some(cand);
+                        break;
+                    }
+                }
+                if target.is_some() {
+                    break;
+                }
+            }
+        }
+        let target = target?;
+        if target != current_frame {
+            clip.edits.keyframes.remove(&current_frame);
+            clip.edits.keyframes.insert(target, camera);
+        }
+        self.selected_clip_id = Some(clip_id);
+        self.selected_keyframe = Some((clip_id, target));
+        if !self.camera_free_look && !self.timeline_playing {
+            self.sync_camera_to_playhead();
+        }
+        self.rendered = None;
+        Some(target)
     }
 
     pub(super) fn select_and_seek_keyframe(&mut self, clip_id: u64, kf: u32, ctx: &egui::Context) {
@@ -3040,6 +3106,64 @@ mod tests {
         let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
         assert!(!viewer.import_modal_open);
         assert!(viewer.import_modal_selected.is_empty());
+    }
+
+    #[test]
+    fn keyframe_drag_moves_frame_and_preserves_other_keyframes() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        viewer.scan_rx = None;
+        let cid = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("dummy.osv"), 10.0, 300, 30.0, None)
+            .expect("add clip");
+        let cam_a = Camera {
+            yaw: 25.0,
+            ..Camera::default()
+        };
+        let cam_b = Camera {
+            yaw: -90.0,
+            ..Camera::default()
+        };
+        if let Some((_, _, clip)) = viewer.timeline.find_clip_mut(cid) {
+            clip.edits.keyframes.insert(30, cam_a); // t = 1.0s
+            clip.edits.keyframes.insert(60, cam_b); // t = 2.0s
+        }
+
+        // Dragging keyframe A onto frame 60 (occupied by B) must NOT overwrite B
+        let moved1 = viewer
+            .move_keyframe_to_time(cid, 30, cam_a, 2.0)
+            .expect("move onto occupied frame");
+        assert_ne!(moved1, 60);
+        {
+            let kfs = &viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes;
+            assert_eq!(kfs.len(), 2);
+            assert!((kfs[&60].yaw + 90.0).abs() < 1e-4, "keyframe B must stay intact");
+            assert!((kfs[&moved1].yaw - 25.0).abs() < 1e-4);
+        }
+
+        // Dragging keyframe A further right to t = 5.0s (frame 150) moves it cleanly
+        let moved2 = viewer
+            .move_keyframe_to_time(cid, moved1, cam_a, 5.0)
+            .expect("move to t=5.0");
+        assert_eq!(moved2, 150);
+        assert_eq!(viewer.selected_keyframe, Some((cid, 150)));
+        {
+            let kfs = &viewer.timeline.find_clip(cid).unwrap().2.edits.keyframes;
+            assert_eq!(kfs.len(), 2);
+            assert!((kfs[&60].yaw + 90.0).abs() < 1e-4);
+            assert!((kfs[&150].yaw - 25.0).abs() < 1e-4);
+        }
+
+        // Dragging past left/right bounds clamps cleanly inside clip [0..299]
+        let clamped_left = viewer
+            .move_keyframe_to_time(cid, 150, cam_a, -5.0)
+            .expect("clamp left");
+        assert_eq!(clamped_left, 0);
+        let clamped_right = viewer
+            .move_keyframe_to_time(cid, 0, cam_a, 99.0)
+            .expect("clamp right");
+        assert_eq!(clamped_right, 299);
     }
 
     #[test]
