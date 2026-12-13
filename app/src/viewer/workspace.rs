@@ -467,6 +467,9 @@ impl Viewer {
             .count();
         let all_selected = !unimported_filtered.is_empty() && sel_count == unimported_filtered.len();
 
+        let opened_this_frame = std::mem::take(&mut self.import_modal_opened_this_frame);
+        let mut lost_focus = false;
+
         let viewport_id = egui::ViewportId::from_hash_of("reversedji-import-media-window");
         let builder = egui::ViewportBuilder::default()
             .with_title("Importar vídeos .OSV · ReverseDJI")
@@ -474,6 +477,13 @@ impl Viewer {
             .with_min_inner_size([560.0, 380.0]);
 
         ctx.show_viewport_immediate(viewport_id, builder, |vp_ctx, _class| {
+            let vp_focused = vp_ctx.input(|i| i.viewport().focused);
+            if vp_focused == Some(true) {
+                self.import_modal_had_focus = true;
+            } else if !opened_this_frame && self.import_modal_had_focus && vp_focused == Some(false)
+            {
+                lost_focus = true;
+            }
             if vp_ctx.input(|i| i.viewport().close_requested())
                 || vp_ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
@@ -866,6 +876,8 @@ impl Viewer {
 
                                                 if img_resp.double_clicked() && !loaded {
                                                     import_paths.push(item.path.clone());
+                                                    self.import_modal_selected.remove(&key);
+                                                    close_modal = true;
                                                 } else if img_resp.clicked() && !loaded {
                                                     if selected {
                                                         self.import_modal_selected.remove(&key);
@@ -894,20 +906,36 @@ impl Viewer {
                 }
             }
         }
+        let clicked_main_window = !opened_this_frame && ctx.input(|i| i.pointer.any_pressed());
+        if !trigger_folder && !trigger_files && (lost_focus || clicked_main_window) {
+            close_modal = true;
+        }
         if trigger_scan {
             self.start_scan(ctx);
         }
         if trigger_folder {
             self.choose_folder(ctx);
+            self.import_modal_had_focus = false;
+            self.import_modal_opened_this_frame = true;
+            ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
         }
         if trigger_files {
-            self.choose(ctx);
+            if self.choose(ctx) {
+                close_modal = true;
+            } else {
+                self.import_modal_had_focus = false;
+                self.import_modal_opened_this_frame = true;
+                ctx.send_viewport_cmd_to(viewport_id, egui::ViewportCommand::Focus);
+            }
         }
         for path in import_paths {
             self.enqueue_import(ctx, path);
         }
         if close_modal {
             self.import_modal_open = false;
+            self.import_modal_had_focus = false;
+            self.import_modal_opened_this_frame = false;
+            self.import_modal_selected.clear();
         }
     }
 

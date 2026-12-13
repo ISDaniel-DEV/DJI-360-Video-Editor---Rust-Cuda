@@ -259,6 +259,8 @@ pub struct Viewer {
     cover_cache: HashMap<String, DetectedCover>,
     preview_rx: Option<Receiver<(PathBuf, Option<OsvPreview>)>>,
     import_modal_open: bool,
+    import_modal_opened_this_frame: bool,
+    import_modal_had_focus: bool,
     import_modal_filter: String,
     import_modal_selected: HashSet<String>,
     pending_switch: Option<PendingClipSwitch>,
@@ -377,6 +379,8 @@ impl Viewer {
             cover_cache: HashMap::new(),
             preview_rx: None,
             import_modal_open: false,
+            import_modal_opened_this_frame: false,
+            import_modal_had_focus: false,
             import_modal_filter: String::new(),
             import_modal_selected: HashSet::new(),
             pending_switch: None,
@@ -733,6 +737,8 @@ impl Viewer {
 
     fn open_import_modal(&mut self, ctx: &egui::Context) {
         self.import_modal_open = true;
+        self.import_modal_opened_this_frame = true;
+        self.import_modal_had_focus = false;
         if self.discovered.is_empty() && self.scan_rx.is_none() {
             self.start_scan(ctx);
         } else {
@@ -818,15 +824,18 @@ impl Viewer {
         }
     }
 
-    fn choose(&mut self, ctx: &egui::Context) {
+    fn choose(&mut self, ctx: &egui::Context) -> bool {
         if let Some(files) = rfd::FileDialog::new()
             .add_filter("Vídeo DJI 360", &["osv", "OSV"])
             .pick_files()
         {
+            let any = !files.is_empty();
             for path in files {
                 self.enqueue_import(ctx, path);
             }
+            return any;
         }
+        false
     }
 
     fn choose_folder(&mut self, ctx: &egui::Context) {
@@ -2976,6 +2985,61 @@ mod tests {
             .expect("should resolve clip under playhead even when another clip is selected");
         assert_eq!(target_cid, cid2);
         assert_eq!(target_f, 60);
+    }
+
+    #[test]
+    fn import_modal_closes_on_outside_click() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        viewer.scan_rx = None;
+        viewer.open_import_modal(&ctx);
+        viewer.import_modal_selected.insert("dummy.osv".to_owned());
+
+        // Same frame as opening click must keep modal open
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(80.0, 60.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.import_modal_open);
+
+        // Idle frame (pointer release / hover) keeps modal open
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(80.0, 60.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.import_modal_open);
+
+        // Clicking outside (on the main editor window) closes the import window
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(600.0, 360.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(!viewer.import_modal_open);
+        assert!(viewer.import_modal_selected.is_empty());
     }
 
     #[test]
