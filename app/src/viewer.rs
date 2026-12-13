@@ -24,7 +24,10 @@ use crate::{
         DiscoveredOsv, OsvPreview, collect_osv_in_dir, extract_osv_preview, is_osv_file,
         scan_default_locations,
     },
-    export::{ExportCodec, interpolate_camera},
+    export::{
+        AudioBitrate, AudioExportOptions, AudioFormat, AudioSampleRate, ExportCodec, ExportFps,
+        ExportMode, ExportResolution, TimelineExportOptions, VideoQuality, interpolate_camera,
+    },
     motion::Rotation,
     osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame},
     playback::Document,
@@ -219,6 +222,87 @@ enum ExportEvent {
     Done(anyhow::Result<PathBuf>),
 }
 
+pub(super) struct ExportDialogState {
+    pub open: bool,
+    pub mode: ExportMode,
+    pub spatial_360: bool,
+    pub resolution: ExportResolution,
+    pub fps: ExportFps,
+    pub video_quality: VideoQuality,
+    pub include_audio: bool,
+    pub audio_format: AudioFormat,
+    pub audio_bitrate: AudioBitrate,
+    pub audio_sample_rate: AudioSampleRate,
+    pub output_dir: PathBuf,
+    pub file_stem: String,
+    pub overwrite: bool,
+    pub error: Option<String>,
+    pub last_exported_path: Option<PathBuf>,
+}
+
+impl Default for ExportDialogState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            mode: ExportMode::VideoAndAudio,
+            spatial_360: false,
+            resolution: ExportResolution::FullHd1080,
+            fps: ExportFps::Original,
+            video_quality: VideoQuality::High,
+            include_audio: true,
+            audio_format: AudioFormat::Mp3,
+            audio_bitrate: AudioBitrate::Kbps192,
+            audio_sample_rate: AudioSampleRate::Hz48000,
+            output_dir: default_export_dir(),
+            file_stem: String::new(),
+            overwrite: false,
+            error: None,
+            last_exported_path: None,
+        }
+    }
+}
+
+fn default_export_dir() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let videos = PathBuf::from(&profile).join("Videos");
+        if videos.is_dir() {
+            return videos;
+        }
+        let desktop = PathBuf::from(profile).join("Desktop");
+        if desktop.is_dir() {
+            return desktop;
+        }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn sanitize_export_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_suffix(".mp4")
+        .or_else(|| trimmed.strip_suffix(".MP4"))
+        .or_else(|| trimmed.strip_suffix(".mp3"))
+        .or_else(|| trimmed.strip_suffix(".MP3"))
+        .or_else(|| trimmed.strip_suffix(".wav"))
+        .or_else(|| trimmed.strip_suffix(".WAV"))
+        .or_else(|| trimmed.strip_suffix(".m4a"))
+        .or_else(|| trimmed.strip_suffix(".M4A"))
+        .or_else(|| trimmed.strip_suffix(".flac"))
+        .or_else(|| trimmed.strip_suffix(".FLAC"))
+        .unwrap_or(trimmed);
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned.trim().trim_end_matches('.').to_owned()
+}
+
 #[derive(Clone, Copy)]
 enum ClipDragMode {
     Move {
@@ -353,6 +437,7 @@ pub struct Viewer {
     export: Option<Receiver<ExportEvent>>,
     export_progress: Option<(u32, u32)>,
     export_message: Option<String>,
+    export_dialog: ExportDialogState,
 }
 
 impl Viewer {
@@ -476,6 +561,7 @@ impl Viewer {
             export: None,
             export_progress: None,
             export_message: None,
+            export_dialog: ExportDialogState::default(),
         };
         if let Some(path) = source {
             if is_project_file(&path) {
@@ -2291,59 +2377,180 @@ impl Viewer {
             .then_some("Selecciona una zona con más contraste.");
     }
 
-    fn export_mp4(&mut self, ctx: &egui::Context) {
+    pub(super) fn source_fps_hint(&self) -> f64 {
+        if let Some(clip) = self
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter())
+            .next()
+        {
+            return clip.fps;
+        }
+        if let Some(doc) = &self.document {
+            return (1.0 / doc.source.timing.seconds(1)).max(1.0);
+        }
+        30.0
+    }
+
+    pub(super) fn export_extension(&self) -> &'static str {
+        match self.export_dialog.mode {
+            ExportMode::VideoAndAudio => "mp4",
+            ExportMode::AudioOnly => self.export_dialog.audio_format.extension(),
+        }
+    }
+
+    pub(super) fn export_target_path(&self) -> PathBuf {
+        let stem = sanitize_export_stem(&self.export_dialog.file_stem);
+        let name = if stem.is_empty() {
+            if self.export_dialog.mode == ExportMode::AudioOnly {
+                "audio_export".to_owned()
+            } else if self.export_dialog.spatial_360 {
+                "panorama360".to_owned()
+            } else {
+                "montaje".to_owned()
+            }
+        } else {
+            stem
+        };
+        let ext = self.export_extension();
+        self.export_dialog.output_dir.join(format!("{name}.{ext}"))
+    }
+
+    pub(super) fn open_export_modal(&mut self) {
         if self.timeline.is_empty() && self.document.is_none() {
             return;
         }
-        let spatial_360 = self.camera.panorama
-            && !self
-                .timeline
-                .tracks
-                .iter()
-                .flat_map(|t| t.clips.iter())
-                .flat_map(|c| c.edits.keyframes.values())
-                .any(|camera| !camera.panorama);
-        let default_name = if spatial_360 {
-            "panorama360.mp4"
-        } else {
-            "montaje.mp4"
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("Vídeo MP4", &["mp4"])
-            .set_file_name(default_name)
-            .save_file()
-        else {
-            return;
-        };
-        let path = if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("mp4"))
-        {
-            path
-        } else {
-            path.with_extension("mp4")
-        };
         self.timeline_playing = false;
         self.extra_audio.clear();
         if let Some(doc) = &mut self.document {
             doc.pause();
         }
-        let (width, height) = if spatial_360 {
-            (2560, 1280)
-        } else {
-            let aspect = self.ratio();
-            let width = if aspect >= 1.0 {
-                1280
-            } else {
-                (1280.0 * aspect / 2.0).round() as usize * 2
-            };
-            let height = if aspect <= 1.0 {
-                1280
-            } else {
-                (1280.0 / aspect / 2.0).round() as usize * 2
-            };
-            (width, height)
+        if !self.export_dialog.open {
+            let spatial_360 = self.camera.panorama
+                && !self
+                    .timeline
+                    .tracks
+                    .iter()
+                    .flat_map(|t| t.clips.iter())
+                    .flat_map(|c| c.edits.keyframes.values())
+                    .any(|camera| !camera.panorama);
+            self.export_dialog.spatial_360 = spatial_360;
+            if self.export_dialog.output_dir.as_os_str().is_empty()
+                || !self.export_dialog.output_dir.is_dir()
+            {
+                let fallback_dir = self
+                    .project_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(Path::to_path_buf))
+                    .or_else(|| {
+                        self.timeline
+                            .tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .next()
+                            .and_then(|c| c.path.parent().map(Path::to_path_buf))
+                    })
+                    .or_else(|| {
+                        self.document
+                            .as_ref()
+                            .and_then(|d| d.path.parent().map(Path::to_path_buf))
+                    })
+                    .filter(|d| d.is_dir())
+                    .unwrap_or_else(default_export_dir);
+                self.export_dialog.output_dir = fallback_dir;
+            }
+            if self.export_dialog.file_stem.trim().is_empty() {
+                let base = self
+                    .project_path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .or_else(|| {
+                        self.timeline
+                            .tracks
+                            .iter()
+                            .flat_map(|t| t.clips.iter())
+                            .next()
+                            .and_then(|c| c.path.file_stem())
+                    })
+                    .or_else(|| self.document.as_ref().and_then(|d| d.path.file_stem()))
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "montaje".to_owned());
+                self.export_dialog.file_stem = format!("{base}_export");
+            }
+            self.export_dialog.error = None;
+            self.export_dialog.last_exported_path = None;
+            self.export_dialog.open = true;
+        }
+    }
+
+    pub(super) fn choose_export_folder(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if self.export_dialog.output_dir.is_dir() {
+            dialog = dialog.set_directory(&self.export_dialog.output_dir);
+        }
+        if let Some(dir) = dialog.pick_folder() {
+            self.export_dialog.output_dir = dir;
+            self.export_dialog.error = None;
+        }
+    }
+
+    pub(super) fn choose_export_save_as(&mut self) {
+        let ext = self.export_extension();
+        let filter_name = match self.export_dialog.mode {
+            ExportMode::VideoAndAudio => "Vídeo MP4",
+            ExportMode::AudioOnly => self.export_dialog.audio_format.label(),
         };
+        let target = self.export_target_path();
+        let file_name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("montaje.mp4");
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(filter_name, &[ext])
+            .set_file_name(file_name);
+        if self.export_dialog.output_dir.is_dir() {
+            dialog = dialog.set_directory(&self.export_dialog.output_dir);
+        }
+        if let Some(chosen) = dialog.save_file() {
+            if let Some(parent) = chosen.parent() {
+                if !parent.as_os_str().is_empty() {
+                    self.export_dialog.output_dir = parent.to_path_buf();
+                }
+            }
+            if let Some(stem) = chosen.file_stem().and_then(|s| s.to_str()) {
+                self.export_dialog.file_stem = stem.to_owned();
+            }
+            self.export_dialog.overwrite = true;
+            self.export_dialog.error = None;
+        }
+    }
+
+    pub(super) fn start_export(&mut self, ctx: &egui::Context) {
+        if self.export.is_some() || (self.timeline.is_empty() && self.document.is_none()) {
+            return;
+        }
+        let stem = sanitize_export_stem(&self.export_dialog.file_stem);
+        if stem.is_empty() {
+            self.export_dialog.error = Some("Escribe un nombre de archivo válido.".to_owned());
+            return;
+        }
+        let path = self.export_target_path();
+        if path.exists() && !self.export_dialog.overwrite {
+            self.export_dialog.error = Some(
+                "Ese archivo ya existe. Cambia el nombre o marca «Sobrescribir si ya existe»."
+                    .to_owned(),
+            );
+            return;
+        }
+        self.export_dialog.error = None;
+        self.export_dialog.last_exported_path = None;
+
+        self.timeline_playing = false;
+        self.extra_audio.clear();
+        if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
 
         let mut tl_snapshot = crate::timeline::TimelineProject::new();
         if !self.timeline.is_empty() {
@@ -2352,37 +2559,80 @@ impl Viewer {
             let timing = doc.source.timing;
             let fps = (1.0 / timing.seconds(1)).max(1.0);
             let dur = timing.seconds(timing.frames);
-            if let Some(id) = tl_snapshot.add_clip(0, doc.path.clone(), dur, timing.frames, fps, Some(0.0)) {
+            if let Some(id) =
+                tl_snapshot.add_clip(0, doc.path.clone(), dur, timing.frames, fps, Some(0.0))
+            {
                 if let Some((_, _, c)) = tl_snapshot.find_clip_mut(id) {
                     c.edits = self.fallback_edits.clone();
                 }
             }
         }
 
-        let options = crate::export::TimelineExportOptions {
-            size: [width, height],
-            stitch: self.stitch,
-            backend: self.engine.requested(),
-            codec: self.export_codec,
-            spatial_360,
-            fallback_camera: self.camera,
-        };
+        let mode = self.export_dialog.mode;
+        let overwrite = self.export_dialog.overwrite;
         let (sender, receiver) = mpsc::channel();
         self.export = Some(receiver);
         self.export_progress = Some((0, 1));
         self.export_message = None;
         let ctx = ctx.clone();
-        thread::spawn(move || {
-            let result = crate::export::write_timeline_mp4(&tl_snapshot, &path, options, |done, total| {
-                sender
-                    .send(ExportEvent::Progress(done, total))
-                    .map_err(|_| anyhow::anyhow!("Exportación cerrada"))?;
-                ctx.request_repaint();
-                Ok(())
-            });
-            let _ = sender.send(ExportEvent::Done(result.map(|()| path)));
-            ctx.request_repaint();
-        });
+
+        match mode {
+            ExportMode::AudioOnly => {
+                let options = AudioExportOptions {
+                    format: self.export_dialog.audio_format,
+                    bitrate: self.export_dialog.audio_bitrate,
+                    sample_rate: self.export_dialog.audio_sample_rate,
+                    overwrite,
+                };
+                thread::spawn(move || {
+                    let result =
+                        crate::export::write_timeline_audio(&tl_snapshot, &path, options, |done, total| {
+                            sender
+                                .send(ExportEvent::Progress(done, total))
+                                .map_err(|_| anyhow::anyhow!("Exportación cerrada"))?;
+                            ctx.request_repaint();
+                            Ok(())
+                        });
+                    let _ = sender.send(ExportEvent::Done(result.map(|()| path)));
+                    ctx.request_repaint();
+                });
+            }
+            ExportMode::VideoAndAudio => {
+                let spatial_360 = self.export_dialog.spatial_360;
+                let aspect = if spatial_360 { 2.0 } else { self.ratio() };
+                let size = self.export_dialog.resolution.dimensions(aspect, spatial_360);
+                let mut fallback_cam = self.camera;
+                if spatial_360 {
+                    fallback_cam.panorama = true;
+                }
+                let options = TimelineExportOptions {
+                    size,
+                    fps: self.export_dialog.fps,
+                    stitch: self.stitch,
+                    backend: self.engine.requested(),
+                    codec: self.export_codec,
+                    video_quality: self.export_dialog.video_quality,
+                    include_audio: self.export_dialog.include_audio,
+                    audio_bitrate: self.export_dialog.audio_bitrate,
+                    audio_sample_rate: self.export_dialog.audio_sample_rate,
+                    spatial_360,
+                    fallback_camera: fallback_cam,
+                    overwrite,
+                };
+                thread::spawn(move || {
+                    let result =
+                        crate::export::write_timeline_mp4(&tl_snapshot, &path, options, |done, total| {
+                            sender
+                                .send(ExportEvent::Progress(done, total))
+                                .map_err(|_| anyhow::anyhow!("Exportación cerrada"))?;
+                            ctx.request_repaint();
+                            Ok(())
+                        });
+                    let _ = sender.send(ExportEvent::Done(result.map(|()| path)));
+                    ctx.request_repaint();
+                });
+            }
+        }
     }
 
     fn poll_export(&mut self) {
@@ -2393,10 +2643,18 @@ impl Viewer {
             match event {
                 ExportEvent::Progress(done, total) => self.export_progress = Some((done, total)),
                 ExportEvent::Done(result) => {
-                    self.export_message = Some(match result {
-                        Ok(path) => format!("MP4 guardado · {}", path.display()),
-                        Err(error) => format!("Error de exportación · {error:#}"),
-                    });
+                    match result {
+                        Ok(path) => {
+                            self.export_message = Some(format!("Guardado · {}", path.display()));
+                            self.export_dialog.last_exported_path = Some(path);
+                            self.export_dialog.error = None;
+                        }
+                        Err(error) => {
+                            let msg = format!("Error de exportación · {error:#}");
+                            self.export_message = Some(msg.clone());
+                            self.export_dialog.error = Some(msg);
+                        }
+                    }
                     self.export = None;
                     self.export_progress = None;
                     break;
@@ -2411,20 +2669,28 @@ impl Viewer {
         self.poll_load(ctx);
         self.poll_waveforms();
         self.poll_export();
+        if self.export_dialog.open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.export_dialog.open = false;
+        }
         if self.import_modal_open && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             self.import_modal_open = false;
         }
-        if ctx.input_mut(|input| {
-            input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
-        }) {
-            self.save_project(true);
-        } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
-            self.save_project(false);
+        let modal_open = self.import_modal_open || self.export_dialog.open;
+        if !self.export_dialog.open {
+            if ctx.input_mut(|input| {
+                input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
+            }) {
+                self.save_project(true);
+            } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
+                self.save_project(false);
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::O)) {
+                self.open_import_modal(ctx);
+            }
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::O)) {
-            self.open_import_modal(ctx);
-        }
-        if !self.import_modal_open && !ctx.wants_keyboard_input() {
+        if !modal_open && !ctx.wants_keyboard_input() {
             if ctx.input_mut(|input| {
                 input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::Z)
                     || input.consume_key(egui::Modifiers::COMMAND, Key::Y)
@@ -2457,7 +2723,7 @@ impl Viewer {
         for path in dropped {
             self.enqueue_path_or_dir(ctx, path);
         }
-        if !self.import_modal_open
+        if !modal_open
             && self.loading.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Space))
         {
@@ -2487,7 +2753,7 @@ impl Viewer {
         let kf_before_ui = self.selected_keyframe;
         self.camera_user_edited = false;
 
-        if !self.import_modal_open
+        if !modal_open
             && (self.document.is_some() || !self.timeline.is_empty())
             && !ctx.wants_keyboard_input()
         {
@@ -3350,6 +3616,72 @@ mod tests {
             .move_keyframe_to_time(cid, 0, cam_a, 99.0)
             .expect("clamp right");
         assert_eq!(clamped_right, 299);
+    }
+
+    #[test]
+    fn export_modal_stays_open_on_outside_click_and_updates_target_extension() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        viewer.scan_rx = None;
+        let _ = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        viewer.open_export_modal();
+        assert!(viewer.export_dialog.open);
+        assert_eq!(
+            viewer.export_target_path().extension().and_then(|e| e.to_str()),
+            Some("mp4")
+        );
+
+        // Clicking outside on the backdrop must NOT close the always-on-top export modal
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(12.0, 12.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.export_dialog.open, "Export modal must stay open on outside click");
+
+        // Switching to AudioOnly updates target file extension dynamically
+        viewer.export_dialog.mode = ExportMode::AudioOnly;
+        viewer.export_dialog.audio_format = AudioFormat::Mp3;
+        assert_eq!(
+            viewer.export_target_path().extension().and_then(|e| e.to_str()),
+            Some("mp3")
+        );
+        viewer.export_dialog.audio_format = AudioFormat::Wav;
+        assert_eq!(
+            viewer.export_target_path().extension().and_then(|e| e.to_str()),
+            Some("wav")
+        );
+        viewer.export_dialog.audio_format = AudioFormat::Flac;
+        assert_eq!(
+            viewer.export_target_path().extension().and_then(|e| e.to_str()),
+            Some("flac")
+        );
+
+        // Pressing Escape explicitly closes the export modal
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        raw.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: Some(egui::Key::Escape),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(!viewer.export_dialog.open);
     }
 
     #[test]

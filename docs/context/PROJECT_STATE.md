@@ -1,6 +1,6 @@
 # Estado del Proyecto (`PROJECT_STATE`)
 
-> **Última actualización**: 2026-12-13
+> **Última actualización**: 2026-12-14
 > **Fase actual**: `Fase 2 — Aceleración GPU dual (CUDA / wgpu), costura y exportación 360°`
 
 ## Objetivo general
@@ -23,6 +23,12 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
 - [ ] Validación visual pixel-a-pixel frente a un export sin estabilizar de DJI Studio y compensación radiométrica `YCrCb`.
 
 ## Progreso reciente
+- **2026-12-14**:
+  - **Ventana modal superpuesta de exportación completa (`Vídeo + Audio` y `Solo audio`)** en [export.rs](../../app/src/export.rs), [viewer.rs](../../app/src/viewer.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
+    - **Modal siempre superpuesto (`egui::Modal`)**: bloquea la interacción con el editor debajo y no se cierra al pulsar fuera (solo con `×`, `Cancelar`/`Cerrar`/`Ocultar` o `Esc`), con barra de progreso en vivo, resumen de parámetros y botón **`Abrir carpeta`** al finalizar.
+    - **Opciones clásicas de vídeo MP4**: proyección (`Reencuadre plano` o `Esfera 360° st3d/sv3d`), resolución (`720p HD`, `1080p Full HD`, `1440p 2K`, `2160p 4K` adaptadas al formato, o `2K/4K/5.7K/8K` en 360°), **FPS** (`Original`, `24`, `25`, `30`, `50`, `60`), **calidad de vídeo** (`Baja`, `Media`, `Alta`, `Máxima`), códec (`Auto`, `H.264`/`HEVC` CPU o NVENC) y opción `Incluir pista de audio`.
+    - **Exportación `Solo audio` y calidad de audio** (`write_timeline_audio` compartiendo la mezcla multipista `amix` con `normalize=0`): formatos **`MP3`**, **`M4A (AAC)`**, **`WAV (Sin pérdida)`** y **`FLAC (Sin pérdida)`**, bitrate (`128`, `192`, `256`, `320 kbps`), frecuencia (`44.1 kHz` / `48 kHz`), nombre editable, **`Elegir carpeta…`**, **`Guardar como…`** y control de sobrescritura.
+    - **Verificación**: `30 passed; 0 failed; 16 ignored` (incl. `export_resolution_dimensions_match_aspect_and_360` y `export_modal_stays_open_on_outside_click_and_updates_target_extension`) + `exports_multi_track_trimmed_timeline` (`1 passed`) + `exports_audio_only_mp3_and_wav` (`1 passed`) sobre `.OSV` real; compilado en [reversedji.exe](../../app/target/smooth_kf/release/reversedji.exe).
 - **2026-12-13**:
   - **Mezcla simultánea de audio multipista (en vivo + exportación MP4) y nueva pestaña `Imagen` en el Inspector** en [timeline.rs](../../app/src/timeline.rs), [backend.rs](../../app/src/backend.rs), [project.rs](../../app/src/project.rs), [export.rs](../../app/src/export.rs), [viewer.rs](../../app/src/viewer.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
     - **Audio combinado entre pistas superpuestas**: `audible_clips_at()` localiza todos los clips de pistas sin silenciar en `playhead_sec`; durante la reproducción en vivo (`sync_extra_audio` / `ExtraAudio`), todas las pistas superpuestas se reproducen simultáneamente con su propio volumen, limitador y reverb (respetando silencio de pista `A` y volumen `0%`); en exportación MP4 (`write_timeline_mp4`), FFmpeg mezcla todas las pistas superpuestas con `atrim` + `volume`/`aecho`/`alimiter` + `adelay` + `amix=...:normalize=0` + limitador final `0.98`.

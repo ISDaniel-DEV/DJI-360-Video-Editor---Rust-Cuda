@@ -30,6 +30,235 @@ use crate::{
 use crate::motion::Stabilization;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportMode {
+    #[default]
+    VideoAndAudio,
+    AudioOnly,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportResolution {
+    Hd720,
+    #[default]
+    FullHd1080,
+    Qhd1440,
+    Uhd4k2160,
+}
+
+impl ExportResolution {
+    pub const ALL: [Self; 4] = [
+        Self::Hd720,
+        Self::FullHd1080,
+        Self::Qhd1440,
+        Self::Uhd4k2160,
+    ];
+
+    pub fn label(self, spatial_360: bool) -> &'static str {
+        if spatial_360 {
+            match self {
+                Self::Hd720 => "2K (2048×1024)",
+                Self::FullHd1080 => "4K (3840×1920)",
+                Self::Qhd1440 => "5.7K (5760×2880)",
+                Self::Uhd4k2160 => "8K (7680×3840)",
+            }
+        } else {
+            match self {
+                Self::Hd720 => "720p (HD)",
+                Self::FullHd1080 => "1080p (Full HD)",
+                Self::Qhd1440 => "1440p (2K)",
+                Self::Uhd4k2160 => "2160p (4K UHD)",
+            }
+        }
+    }
+
+    pub fn dimensions(self, aspect: f32, spatial_360: bool) -> [usize; 2] {
+        if spatial_360 {
+            return match self {
+                Self::Hd720 => [2048, 1024],
+                Self::FullHd1080 => [3840, 1920],
+                Self::Qhd1440 => [5760, 2880],
+                Self::Uhd4k2160 => [7680, 3840],
+            };
+        }
+        let aspect = aspect.clamp(0.25, 4.0);
+        let short = match self {
+            Self::Hd720 => 720.0_f32,
+            Self::FullHd1080 => 1080.0,
+            Self::Qhd1440 => 1440.0,
+            Self::Uhd4k2160 => 2160.0,
+        };
+        let (w, h) = if aspect >= 1.0 {
+            (((short * aspect) / 2.0).round() as usize * 2, short as usize)
+        } else {
+            (short as usize, ((short / aspect) / 2.0).round() as usize * 2)
+        };
+        [w.max(2), h.max(2)]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportFps {
+    #[default]
+    Original,
+    Fps24,
+    Fps25,
+    Fps30,
+    Fps50,
+    Fps60,
+}
+
+impl ExportFps {
+    pub const ALL: [Self; 6] = [
+        Self::Original,
+        Self::Fps24,
+        Self::Fps25,
+        Self::Fps30,
+        Self::Fps50,
+        Self::Fps60,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Fps24 => "24 fps",
+            Self::Fps25 => "25 fps",
+            Self::Fps30 => "30 fps",
+            Self::Fps50 => "50 fps",
+            Self::Fps60 => "60 fps",
+        }
+    }
+
+    pub fn value(self) -> Option<(f64, &'static str)> {
+        match self {
+            Self::Original => None,
+            Self::Fps24 => Some((24.0, "24")),
+            Self::Fps25 => Some((25.0, "25")),
+            Self::Fps30 => Some((30.0, "30")),
+            Self::Fps50 => Some((50.0, "50")),
+            Self::Fps60 => Some((60.0, "60")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoQuality {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl VideoQuality {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Baja",
+            Self::Medium => "Media",
+            Self::High => "Alta",
+            Self::Ultra => "Máxima",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioFormat {
+    #[default]
+    Mp3,
+    M4a,
+    Wav,
+    Flac,
+}
+
+impl AudioFormat {
+    pub const ALL: [Self; 4] = [Self::Mp3, Self::M4a, Self::Wav, Self::Flac];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mp3 => "MP3",
+            Self::M4a => "M4A (AAC)",
+            Self::Wav => "WAV (Sin pérdida)",
+            Self::Flac => "FLAC (Sin pérdida)",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Mp3 => "mp3",
+            Self::M4a => "m4a",
+            Self::Wav => "wav",
+            Self::Flac => "flac",
+        }
+    }
+
+    pub fn is_lossless(self) -> bool {
+        matches!(self, Self::Wav | Self::Flac)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioBitrate {
+    Kbps128,
+    #[default]
+    Kbps192,
+    Kbps256,
+    Kbps320,
+}
+
+impl AudioBitrate {
+    pub const ALL: [Self; 4] = [
+        Self::Kbps128,
+        Self::Kbps192,
+        Self::Kbps256,
+        Self::Kbps320,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Kbps128 => "128 kbps (Estándar)",
+            Self::Kbps192 => "192 kbps (Alta)",
+            Self::Kbps256 => "256 kbps (Muy alta)",
+            Self::Kbps320 => "320 kbps (Máxima)",
+        }
+    }
+
+    pub fn ffmpeg_arg(self) -> &'static str {
+        match self {
+            Self::Kbps128 => "128k",
+            Self::Kbps192 => "192k",
+            Self::Kbps256 => "256k",
+            Self::Kbps320 => "320k",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum AudioSampleRate {
+    Hz44100,
+    #[default]
+    Hz48000,
+}
+
+impl AudioSampleRate {
+    pub const ALL: [Self; 2] = [Self::Hz44100, Self::Hz48000];
+
+    pub fn hz(self) -> u32 {
+        match self {
+            Self::Hz44100 => 44100,
+            Self::Hz48000 => 48000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hz44100 => "44.1 kHz",
+            Self::Hz48000 => "48 kHz",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportCodec {
     #[default]
     Auto,
@@ -58,7 +287,7 @@ impl ExportCodec {
         }
     }
 
-    fn ffmpeg_args(self, active_backend: ActiveBackendKind) -> &'static [&'static str] {
+    fn ffmpeg_args(self, active_backend: ActiveBackendKind, quality: VideoQuality) -> Vec<String> {
         let resolved = match self {
             Self::Auto => {
                 if active_backend == ActiveBackendKind::Cuda && nvenc_h264_supported() {
@@ -69,22 +298,29 @@ impl ExportCodec {
             }
             other => other,
         };
-        match resolved {
+        let (h264_crf, hevc_crf, nv_cq) = match quality {
+            VideoQuality::Low => ("26", "28", "27"),
+            VideoQuality::Medium => ("21", "23", "22"),
+            VideoQuality::High => ("18", "20", "19"),
+            VideoQuality::Ultra => ("14", "16", "15"),
+        };
+        let list: &[&str] = match resolved {
             Self::H264Nvenc => &[
-                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", "19", "-pix_fmt", "yuv420p",
+                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", nv_cq, "-pix_fmt", "yuv420p",
             ],
             Self::HevcNvenc => &[
-                "-c:v", "hevc_nvenc", "-preset", "p4", "-cq", "20", "-pix_fmt", "yuv420p", "-tag:v",
-                "hvc1",
+                "-c:v", "hevc_nvenc", "-preset", "p4", "-cq", nv_cq, "-pix_fmt", "yuv420p",
+                "-tag:v", "hvc1",
             ],
             Self::HevcCpu => &[
-                "-c:v", "libx265", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-tag:v",
-                "hvc1",
+                "-c:v", "libx265", "-preset", "fast", "-crf", hevc_crf, "-pix_fmt", "yuv420p",
+                "-tag:v", "hvc1",
             ],
             Self::H264Cpu | Self::Auto => &[
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", h264_crf, "-pix_fmt", "yuv420p",
             ],
-        }
+        };
+        list.iter().map(|s| (*s).to_owned()).collect()
     }
 }
 
@@ -147,11 +383,24 @@ pub struct ExportOptions {
 
 pub struct TimelineExportOptions {
     pub size: [usize; 2],
+    pub fps: ExportFps,
     pub stitch: StitchOptions,
     pub backend: ComputeBackend,
     pub codec: ExportCodec,
+    pub video_quality: VideoQuality,
+    pub include_audio: bool,
+    pub audio_bitrate: AudioBitrate,
+    pub audio_sample_rate: AudioSampleRate,
     pub spatial_360: bool,
     pub fallback_camera: Camera,
+    pub overwrite: bool,
+}
+
+pub struct AudioExportOptions {
+    pub format: AudioFormat,
+    pub bitrate: AudioBitrate,
+    pub sample_rate: AudioSampleRate,
+    pub overwrite: bool,
 }
 
 pub fn interpolate_camera(
@@ -181,68 +430,14 @@ pub fn interpolate_camera(
     }
 }
 
-pub fn write_timeline_mp4(
+fn build_timeline_audio_filter(
     timeline: &TimelineProject,
-    output: &Path,
-    options: TimelineExportOptions,
-    mut progress: impl FnMut(u32, u32) -> Result<()>,
-) -> Result<()> {
-    ensure!(!output.exists(), "El archivo de destino ya existe");
-    let segments = timeline.segments();
-    ensure!(!segments.is_empty(), "La línea de tiempo está vacía");
-
-    // Open unique .OSV sources once (including underlying tracks behind overlays)
-    let mut sources: HashMap<PathBuf, Source> = HashMap::new();
-    let mut base_fps = 0.0_f64;
-    let mut base_fps_str = None;
-    for track in &timeline.tracks {
-        if track.hidden && track.muted {
-            continue;
-        }
-        for clip in &track.clips {
-            if !sources.contains_key(&clip.path) {
-                let src = Source::open(&clip.path)?;
-                if base_fps_str.is_none() && !track.hidden {
-                    base_fps = 1.0 / src.timing.seconds(1);
-                    base_fps_str = Some(src.timing.fps());
-                }
-                sources.insert(clip.path.clone(), src);
-            }
-        }
-    }
-    if base_fps_str.is_none() {
-        if let Some(src) = sources.values().next() {
-            base_fps = 1.0 / src.timing.seconds(1);
-            base_fps_str = Some(src.timing.fps());
-        }
-    }
-    let fps_str = base_fps_str.context("No hay ningún clip de vídeo válido en la línea de tiempo")?;
-    let fps = base_fps.max(1.0);
-
-    // Compute exact integer frame count per segment so total frames & audio stay locked
-    struct PlannedSeg {
-        seg: TimelineSegment,
-        frame_count: u32,
-    }
-    let mut planned = Vec::with_capacity(segments.len());
-    let mut total_frames = 0_u32;
-    for seg in segments {
-        let count = ((seg.end - seg.start) * fps).round().max(1.0) as u32;
-        total_frames += count;
-        planned.push(PlannedSeg {
-            seg,
-            frame_count: count,
-        });
-    }
-
-    let [width, height] = options.size;
-    let mut engine = BackendEngine::new(options.backend);
-    let codec_args = options.codec.ffmpeg_args(engine.active_kind());
-    let staged = StagedFile::create(output)?;
-
-    // Build FFmpeg command: input 0 = rawvideo pipe, input 1 = anullsrc, inputs 2.. = unique OSV files
-    // Mix ALL overlapping unmuted tracks simultaneously (each clip keeps its own volume/reverb/limiter).
-    let total_dur_sec = f64::from(total_frames) / fps;
+    sources: &HashMap<PathBuf, Source>,
+    total_dur_sec: f64,
+    first_file_input_idx: usize,
+    anull_input_idx: usize,
+    sample_rate_hz: u32,
+) -> (Vec<PathBuf>, String) {
     let mut unique_audio_paths: Vec<PathBuf> = Vec::new();
     let mut path_to_input_idx: HashMap<PathBuf, usize> = HashMap::new();
     for track in &timeline.tracks {
@@ -253,7 +448,7 @@ pub fn write_timeline_mp4(
             let vol = clip.edits.volume.clamp(0.0, 2.0);
             let has_audio = sources.get(&clip.path).is_some_and(|s| s.has_audio);
             if vol > 0.001 && has_audio && !path_to_input_idx.contains_key(&clip.path) {
-                let idx = 2 + unique_audio_paths.len();
+                let idx = first_file_input_idx + unique_audio_paths.len();
                 path_to_input_idx.insert(clip.path.clone(), idx);
                 unique_audio_paths.push(clip.path.clone());
             }
@@ -313,7 +508,7 @@ pub fn write_timeline_mp4(
             let label = format!("[ac{clip_audio_idx}]");
             clip_audio_idx += 1;
             filter_parts.push(format!(
-                "[{inp}:a:0]atrim=start={:.6}:duration={dur:.6},asetpts=PTS-STARTPTS{vol_filter}{reverb_filter}{lim_filter},aformat=sample_rates=48000:channel_layouts=stereo{delay_filter}{label}",
+                "[{inp}:a:0]atrim=start={:.6}:duration={dur:.6},asetpts=PTS-STARTPTS{vol_filter}{reverb_filter}{lim_filter},aformat=sample_rates={sample_rate_hz}:channel_layouts=stereo{delay_filter}{label}",
                 clip.in_time
             ));
             mix_labels.push(label);
@@ -321,11 +516,11 @@ pub fn write_timeline_mp4(
     }
     if mix_labels.is_empty() {
         filter_parts.push(format!(
-            "[1:a]atrim=duration={total_dur_sec:.6},asetpts=PTS-STARTPTS[aout]"
+            "[{anull_input_idx}:a]atrim=duration={total_dur_sec:.6},asetpts=PTS-STARTPTS[aout]"
         ));
     } else {
         filter_parts.push(format!(
-            "[1:a]atrim=duration={total_dur_sec:.6},asetpts=PTS-STARTPTS[abase]"
+            "[{anull_input_idx}:a]atrim=duration={total_dur_sec:.6},asetpts=PTS-STARTPTS[abase]"
         ));
         let all_inputs = format!("[abase]{}", mix_labels.join(""));
         let n_inputs = 1 + mix_labels.len();
@@ -333,7 +528,172 @@ pub fn write_timeline_mp4(
             "{all_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50:level=disabled[aout]"
         ));
     }
-    let filter_complex = filter_parts.join(";");
+    (unique_audio_paths, filter_parts.join(";"))
+}
+
+pub fn write_timeline_audio(
+    timeline: &TimelineProject,
+    output: &Path,
+    options: AudioExportOptions,
+    mut progress: impl FnMut(u32, u32) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        options.overwrite || !output.exists(),
+        "El archivo de destino ya existe"
+    );
+    let total_dur = timeline.total_duration();
+    ensure!(total_dur > 1e-4, "La línea de tiempo está vacía");
+
+    let mut sources: HashMap<PathBuf, Source> = HashMap::new();
+    for track in &timeline.tracks {
+        if track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            if !sources.contains_key(&clip.path) {
+                let src = Source::open(&clip.path)?;
+                sources.insert(clip.path.clone(), src);
+            }
+        }
+    }
+
+    let sr = options.sample_rate.hz();
+    let (unique_audio_paths, filter_complex) =
+        build_timeline_audio_filter(timeline, &sources, total_dur, 1, 0, sr);
+    let staged = StagedFile::create(output)?;
+    progress(0, 1)?;
+
+    let mut command = Command::new(find_ffmpeg());
+    command.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-nostdin",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("anullsrc=r={sr}:cl=stereo"),
+    ]);
+    for p in &unique_audio_paths {
+        command.arg("-i").arg(p);
+    }
+    command.args(["-filter_complex", &filter_complex, "-map", "[aout]"]);
+    match options.format {
+        AudioFormat::Mp3 => {
+            command.args(["-c:a", "libmp3lame", "-b:a", options.bitrate.ffmpeg_arg()]);
+        }
+        AudioFormat::M4a => {
+            command.args([
+                "-c:a",
+                "aac",
+                "-b:a",
+                options.bitrate.ffmpeg_arg(),
+                "-movflags",
+                "+faststart",
+            ]);
+        }
+        AudioFormat::Wav => {
+            command.args(["-c:a", "pcm_s16le"]);
+        }
+        AudioFormat::Flac => {
+            command.args(["-c:a", "flac"]);
+        }
+    }
+    command
+        .arg(&staged.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let output_res = command
+        .output()
+        .context("No se pudo iniciar FFmpeg para exportar audio")?;
+    ensure!(
+        output_res.status.success(),
+        "FFmpeg no terminó la exportación de audio. {}",
+        String::from_utf8_lossy(&output_res.stderr).trim()
+    );
+    move_to_destination(&staged.0, output, options.overwrite)?;
+    progress(1, 1)?;
+    Ok(())
+}
+
+pub fn write_timeline_mp4(
+    timeline: &TimelineProject,
+    output: &Path,
+    options: TimelineExportOptions,
+    mut progress: impl FnMut(u32, u32) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        options.overwrite || !output.exists(),
+        "El archivo de destino ya existe"
+    );
+    let segments = timeline.segments();
+    ensure!(!segments.is_empty(), "La línea de tiempo está vacía");
+
+    // Open unique .OSV sources once (including underlying tracks behind overlays)
+    let mut sources: HashMap<PathBuf, Source> = HashMap::new();
+    let mut base_fps = 0.0_f64;
+    let mut base_fps_str = None;
+    for track in &timeline.tracks {
+        if track.hidden && track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            if !sources.contains_key(&clip.path) {
+                let src = Source::open(&clip.path)?;
+                if base_fps_str.is_none() && !track.hidden {
+                    base_fps = 1.0 / src.timing.seconds(1);
+                    base_fps_str = Some(src.timing.fps());
+                }
+                sources.insert(clip.path.clone(), src);
+            }
+        }
+    }
+    if base_fps_str.is_none() {
+        if let Some(src) = sources.values().next() {
+            base_fps = 1.0 / src.timing.seconds(1);
+            base_fps_str = Some(src.timing.fps());
+        }
+    }
+    let (fps, fps_str) = match options.fps.value() {
+        Some((f, s)) => (f, s.to_owned()),
+        None => (
+            base_fps.max(1.0),
+            base_fps_str.context("No hay ningún clip de vídeo válido en la línea de tiempo")?,
+        ),
+    };
+
+    // Compute exact integer frame count per segment so total frames & audio stay locked
+    struct PlannedSeg {
+        seg: TimelineSegment,
+        frame_count: u32,
+    }
+    let mut planned = Vec::with_capacity(segments.len());
+    let mut total_frames = 0_u32;
+    for seg in segments {
+        let count = ((seg.end - seg.start) * fps).round().max(1.0) as u32;
+        total_frames += count;
+        planned.push(PlannedSeg {
+            seg,
+            frame_count: count,
+        });
+    }
+
+    let [width, height] = options.size;
+    let mut engine = BackendEngine::new(options.backend);
+    let codec_args = options
+        .codec
+        .ffmpeg_args(engine.active_kind(), options.video_quality);
+    let staged = StagedFile::create(output)?;
+
+    let total_dur_sec = f64::from(total_frames) / fps;
+    let sr = options.audio_sample_rate.hz();
 
     let mut command = Command::new(find_ffmpeg());
     command.args([
@@ -352,17 +712,31 @@ pub fn write_timeline_mp4(
         &fps_str,
         "-i",
         "pipe:0",
-        "-f",
-        "lavfi",
-        "-i",
-        "anullsrc=r=48000:cl=stereo",
     ]);
-    for p in &unique_audio_paths {
-        command.arg("-i").arg(p);
+    if options.include_audio {
+        let (unique_audio_paths, filter_complex) =
+            build_timeline_audio_filter(timeline, &sources, total_dur_sec, 2, 1, sr);
+        command.args(["-f", "lavfi", "-i", &format!("anullsrc=r={sr}:cl=stereo")]);
+        for p in &unique_audio_paths {
+            command.arg("-i").arg(p);
+        }
+        command.args([
+            "-filter_complex",
+            &filter_complex,
+            "-map",
+            "0:v:0",
+            "-map",
+            "[aout]",
+            "-c:a",
+            "aac",
+            "-b:a",
+            options.audio_bitrate.ffmpeg_arg(),
+        ]);
+    } else {
+        command.args(["-map", "0:v:0", "-an"]);
     }
     command
-        .args(["-filter_complex", &filter_complex, "-map", "0:v:0", "-map", "[aout]", "-c:a", "aac", "-b:a", "192k"])
-        .args(codec_args)
+        .args(&codec_args)
         .args(["-movflags", "+faststart"])
         .arg(&staged.0)
         .stdin(Stdio::piped())
@@ -552,9 +926,9 @@ pub fn write_timeline_mp4(
     if options.spatial_360 {
         let spatial_stage = StagedFile::create(output)?;
         inject_spatial_360_atoms(&staged.0, &spatial_stage.0)?;
-        move_to_destination(&spatial_stage.0, output)?;
+        move_to_destination(&spatial_stage.0, output, options.overwrite)?;
     } else {
-        move_to_destination(&staged.0, output)?;
+        move_to_destination(&staged.0, output, options.overwrite)?;
     }
     Ok(())
 }
@@ -578,8 +952,9 @@ pub fn write_mp4(
     let total = last - first + 1;
     let [width, height] = options.size;
     let mut engine = BackendEngine::new(options.backend);
-    let codec_args = options.codec.ffmpeg_args(engine.active_kind());
-
+    let codec_args = options
+        .codec
+        .ffmpeg_args(engine.active_kind(), VideoQuality::High);
     let staged = StagedFile::create(output)?;
     let mut command = Command::new(find_ffmpeg());
     command.args([
@@ -678,20 +1053,28 @@ pub fn write_mp4(
     if options.spatial_360 {
         let spatial_stage = StagedFile::create(output)?;
         inject_spatial_360_atoms(&staged.0, &spatial_stage.0)?;
-        move_to_destination(&spatial_stage.0, output)?;
+        move_to_destination(&spatial_stage.0, output, false)?;
     } else {
-        move_to_destination(&staged.0, output)?;
+        move_to_destination(&staged.0, output, false)?;
     }
     Ok(())
 }
 
-fn move_to_destination(src: &Path, output: &Path) -> Result<()> {
+fn move_to_destination(src: &Path, output: &Path, overwrite: bool) -> Result<()> {
+    if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
     let mut video = File::open(src)?;
-    let mut dest = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    let mut dest = opts
         .open(output)
-        .context("No se pudo crear el archivo MP4 de destino")?;
+        .context("No se pudo crear el archivo de destino")?;
     if let Err(error) = io::copy(&mut video, &mut dest).and_then(|_| dest.sync_all()) {
         drop(dest);
         let _ = fs::remove_file(output);
@@ -917,8 +1300,18 @@ impl StagedFile {
     fn create(output: &Path) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stage =
-            output.with_file_name(format!(".reversedji-{}-{serial}.mp4", std::process::id()));
+        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let ext = output
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("mp4");
+        let stage = output.with_file_name(format!(
+            ".reversedji-{}-{serial}.{ext}",
+            std::process::id()
+        ));
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1116,11 +1509,17 @@ mod tests {
             &output.0,
             TimelineExportOptions {
                 size: [320, 180],
+                fps: ExportFps::Original,
                 stitch: StitchOptions::default(),
                 backend: ComputeBackend::Auto,
                 codec: ExportCodec::Auto,
+                video_quality: VideoQuality::High,
+                include_audio: true,
+                audio_bitrate: AudioBitrate::Kbps192,
+                audio_sample_rate: AudioSampleRate::Hz48000,
                 spatial_360: false,
                 fallback_camera: Camera::default(),
+                overwrite: true,
             },
             |_, _| Ok(()),
         )?;
@@ -1159,5 +1558,74 @@ mod tests {
         assert!((mid_gentle - 50.0).abs() < 1e-4, "mid={mid_gentle}");
         assert!(q3_gentle > q3_linear && q3_gentle < q3_full, "q3={q3_gentle}");
         assert!(((q1_gentle + q3_gentle) - 100.0).abs() < 1e-3, "symmetric ease-in/out");
+    }
+
+    #[test]
+    fn export_resolution_dimensions_match_aspect_and_360() {
+        assert_eq!(ExportResolution::Hd720.dimensions(16.0 / 9.0, false), [1280, 720]);
+        assert_eq!(ExportResolution::FullHd1080.dimensions(16.0 / 9.0, false), [1920, 1080]);
+        assert_eq!(ExportResolution::Qhd1440.dimensions(16.0 / 9.0, false), [2560, 1440]);
+        assert_eq!(ExportResolution::Uhd4k2160.dimensions(16.0 / 9.0, false), [3840, 2160]);
+        assert_eq!(ExportResolution::FullHd1080.dimensions(9.0 / 16.0, false), [1080, 1920]);
+        assert_eq!(ExportResolution::FullHd1080.dimensions(1.0, false), [1080, 1080]);
+        assert_eq!(ExportResolution::Hd720.dimensions(2.0, true), [2048, 1024]);
+        assert_eq!(ExportResolution::FullHd1080.dimensions(2.0, true), [3840, 1920]);
+        assert_eq!(ExportResolution::Qhd1440.dimensions(2.0, true), [5760, 2880]);
+        assert_eq!(ExportResolution::Uhd4k2160.dimensions(2.0, true), [7680, 3840]);
+    }
+
+    #[test]
+    #[ignore = "requiere OSV-001 y FFmpeg"]
+    fn exports_audio_only_mp3_and_wav() -> Result<()> {
+        let p1 = PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?);
+        let s1 = Source::open(&p1)?;
+        let mut tl = TimelineProject::new();
+        let dur = s1.timing.seconds(s1.timing.frames);
+        let fps = (1.0 / s1.timing.seconds(1)).max(1.0);
+        let c1 = tl.add_clip(0, p1.clone(), dur, s1.timing.frames, fps, Some(0.0)).unwrap();
+        tl.find_clip_mut(c1).unwrap().2.trim_right_to(0.8);
+        let c2 = tl.add_clip(1, p1, dur, s1.timing.frames, fps, Some(0.2)).unwrap();
+        tl.find_clip_mut(c2).unwrap().2.trim_right_to(0.7);
+
+        let mp3_out = StagedFile::create(&std::env::temp_dir().join("only_audio.mp3"))?;
+        fs::remove_file(&mp3_out.0)?;
+        write_timeline_audio(
+            &tl,
+            &mp3_out.0,
+            AudioExportOptions {
+                format: AudioFormat::Mp3,
+                bitrate: AudioBitrate::Kbps320,
+                sample_rate: AudioSampleRate::Hz48000,
+                overwrite: true,
+            },
+            |_, _| Ok(()),
+        )?;
+        let check_mp3 = Command::new(find_ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&mp3_out.0)
+            .args(["-map", "0:a:0", "-f", "null", "-"])
+            .output()?;
+        assert!(check_mp3.status.success(), "{}", String::from_utf8_lossy(&check_mp3.stderr));
+
+        let wav_out = StagedFile::create(&std::env::temp_dir().join("only_audio.wav"))?;
+        fs::remove_file(&wav_out.0)?;
+        write_timeline_audio(
+            &tl,
+            &wav_out.0,
+            AudioExportOptions {
+                format: AudioFormat::Wav,
+                bitrate: AudioBitrate::Kbps192,
+                sample_rate: AudioSampleRate::Hz44100,
+                overwrite: true,
+            },
+            |_, _| Ok(()),
+        )?;
+        let check_wav = Command::new(find_ffmpeg())
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(&wav_out.0)
+            .args(["-map", "0:a:0", "-f", "null", "-"])
+            .output()?;
+        assert!(check_wav.status.success(), "{}", String::from_utf8_lossy(&check_wav.stderr));
+        Ok(())
     }
 }

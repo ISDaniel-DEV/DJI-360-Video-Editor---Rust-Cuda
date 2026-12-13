@@ -76,6 +76,9 @@ impl Viewer {
         if self.import_modal_open {
             self.media_import_modal(ctx);
         }
+        if self.export_dialog.open {
+            self.export_modal(ctx);
+        }
 
         if let Some(idx) = self.dragging_media {
             if let Some(pos) = ctx.pointer_hover_pos() {
@@ -198,23 +201,30 @@ impl Viewer {
                     };
                     ui.label(RichText::new(proj_label).size(11.5).color(MUTED));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let export_ready = (self.document.is_some() || !self.timeline.is_empty())
-                            && self.export.is_none();
+                        let can_open_export = self.document.is_some() || !self.timeline.is_empty();
+                        let exporting = self.export.is_some();
+                        let export_label = if let Some((done, total)) = self.export_progress {
+                            let pct = (done as f32 / total.max(1) as f32 * 100.0).round() as u32;
+                            format!("Exportando {pct}%")
+                        } else {
+                            "Exportar".to_owned()
+                        };
                         let export_btn = egui::Button::new(
-                            RichText::new("Exportar")
-                                .color(if export_ready { VIEWPORT } else { MUTED })
+                            RichText::new(export_label)
+                                .color(if can_open_export { VIEWPORT } else { MUTED })
                                 .strong(),
                         )
-                        .min_size(egui::vec2(96.0, 30.0))
+                        .min_size(egui::vec2(if exporting { 126.0 } else { 96.0 }, 30.0))
                         .corner_radius(6.0)
-                        .fill(if export_ready { SIGNAL } else { SUBTLE })
+                        .fill(if can_open_export { SIGNAL } else { SUBTLE })
                         .stroke(Stroke::NONE);
                         if ui
-                            .add_enabled(export_ready, export_btn)
+                            .add_enabled(can_open_export, export_btn)
                             .on_disabled_hover_text("Importa al menos un clip para exportar.")
+                            .on_hover_text("Abrir ventana de opciones de exportación")
                             .clicked()
                         {
-                            self.export_mp4(ctx);
+                            self.open_export_modal();
                         }
                         if ui
                             .button("Guardar")
@@ -936,6 +946,543 @@ impl Viewer {
             self.import_modal_had_focus = false;
             self.import_modal_opened_this_frame = false;
             self.import_modal_selected.clear();
+        }
+    }
+
+    fn export_modal(&mut self, ctx: &egui::Context) {
+        use crate::export::{
+            AudioBitrate, AudioFormat, AudioSampleRate, ExportCodec, ExportFps, ExportMode,
+            ExportResolution, VideoQuality,
+        };
+
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 48.0).clamp(360.0, 560.0);
+        let max_body_h = (screen.height() - 180.0).max(220.0);
+        let is_exporting = self.export.is_some();
+        let mut close_modal = false;
+        let mut pick_folder = false;
+        let mut pick_save_as = false;
+        let mut trigger_export = false;
+        let mut reveal_path: Option<PathBuf> = None;
+
+        let frame = Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(72, 78, 92)))
+            .corner_radius(10.0)
+            .inner_margin(Margin::same(18));
+
+        egui::Modal::new(egui::Id::new("reversedji-export-modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(6, 8, 12, 190))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.set_max_width(modal_w);
+
+                // Header
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Exportar proyecto")
+                            .size(16.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(16.0).color(MUTED))
+                                    .min_size(egui::vec2(26.0, 24.0))
+                                    .corner_radius(5.0),
+                            )
+                            .on_hover_text("Cerrar ventana (Esc)")
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Mode toggle: Video + Audio vs Audio Only
+                ui.add_enabled_ui(!is_exporting, |ui| {
+                    Frame::new()
+                        .fill(VIEWPORT)
+                        .stroke(Stroke::new(1.0_f32, EDGE))
+                        .corner_radius(7.0)
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            let btn_w = ((ui.available_width() - 4.0) * 0.5).max(110.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (mode, label) in [
+                                    (ExportMode::VideoAndAudio, "Vídeo + Audio (MP4)"),
+                                    (ExportMode::AudioOnly, "Solo audio"),
+                                ] {
+                                    let active = self.export_dialog.mode == mode;
+                                    let btn = egui::Button::new(
+                                        RichText::new(label)
+                                            .size(12.5)
+                                            .color(if active { VIEWPORT } else { INK })
+                                            .strong(),
+                                    )
+                                    .min_size(egui::vec2(btn_w, 28.0))
+                                    .corner_radius(5.0)
+                                    .fill(if active { SIGNAL } else { Color32::TRANSPARENT })
+                                    .stroke(Stroke::NONE);
+                                    if ui.add(btn).clicked() {
+                                        self.export_dialog.mode = mode;
+                                        self.export_dialog.error = None;
+                                    }
+                                }
+                            });
+                        });
+                });
+                ui.add_space(8.0);
+
+                let target_path = self.export_target_path();
+                let target_exists = target_path.exists();
+                let ext = self.export_extension();
+                let src_fps = self.source_fps_hint();
+                let aspect = if self.export_dialog.spatial_360 {
+                    2.0
+                } else {
+                    self.ratio()
+                };
+                let dims = self
+                    .export_dialog
+                    .resolution
+                    .dimensions(aspect, self.export_dialog.spatial_360);
+
+                egui::ScrollArea::vertical()
+                    .id_salt("export-modal-body-scroll")
+                    .max_height(max_body_h)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(!is_exporting, |ui| {
+                            // 1. Destination file & folder
+                            Frame::new()
+                                .fill(SUBTLE)
+                                .stroke(Stroke::new(1.0_f32, EDGE))
+                                .corner_radius(7.0)
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Ubicación y archivo").strong().color(INK));
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Nombre").size(12.0).color(MUTED));
+                                        let edit_w = (ui.available_width() - 56.0).max(140.0);
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.export_dialog.file_stem,
+                                                )
+                                                .desired_width(edit_w)
+                                                .hint_text("nombre_del_archivo"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.export_dialog.error = None;
+                                        }
+                                        ui.label(
+                                            RichText::new(format!(".{ext}"))
+                                                .monospace()
+                                                .size(12.0)
+                                                .color(SIGNAL),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Carpeta").size(12.0).color(MUTED));
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    self.export_dialog.output_dir.display().to_string(),
+                                                )
+                                                .size(11.5)
+                                                .color(INK),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .button("Guardar como…")
+                                                .on_hover_text("Elegir carpeta y nombre directamente")
+                                                .clicked()
+                                            {
+                                                pick_save_as = true;
+                                            }
+                                            if ui
+                                                .button("Elegir carpeta…")
+                                                .on_hover_text("Cambiar la carpeta de salida")
+                                                .clicked()
+                                            {
+                                                pick_folder = true;
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("Salida: {}", target_path.display()))
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(MUTED),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if target_exists {
+                                        ui.add_space(2.0);
+                                        ui.checkbox(
+                                            &mut self.export_dialog.overwrite,
+                                            RichText::new("Sobrescribir archivo existente")
+                                                .size(11.5)
+                                                .color(SIGNAL),
+                                        );
+                                    }
+                                });
+
+                            ui.add_space(8.0);
+
+                            // 2. Video section (only in Video + Audio mode)
+                            if self.export_dialog.mode == ExportMode::VideoAndAudio {
+                                Frame::new()
+                                    .fill(SUBTLE)
+                                    .stroke(Stroke::new(1.0_f32, EDGE))
+                                    .corner_radius(7.0)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Vídeo").strong().color(INK));
+                                        ui.add_space(4.0);
+
+                                        // Projection mode
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Formato").size(12.0).color(MUTED));
+                                            ui.selectable_value(
+                                                &mut self.export_dialog.spatial_360,
+                                                false,
+                                                "Reencuadre plano",
+                                            );
+                                            ui.selectable_value(
+                                                &mut self.export_dialog.spatial_360,
+                                                true,
+                                                "Esfera 360° (st3d/sv3d)",
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+
+                                        // Resolution
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Resolución").size(12.0).color(MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("{}×{}", dims[0], dims[1]))
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(SIGNAL),
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for res in ExportResolution::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.export_dialog.resolution,
+                                                    res,
+                                                    res.label(self.export_dialog.spatial_360),
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+
+                                        // FPS
+                                        ui.label(
+                                            RichText::new("Fotogramas por segundo (FPS)")
+                                                .size(12.0)
+                                                .color(MUTED),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            for fps_opt in ExportFps::ALL {
+                                                let lbl = if fps_opt == ExportFps::Original {
+                                                    format!("Original ({src_fps:.2})")
+                                                } else {
+                                                    fps_opt.label().to_owned()
+                                                };
+                                                ui.selectable_value(
+                                                    &mut self.export_dialog.fps,
+                                                    fps_opt,
+                                                    lbl,
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+
+                                        // Video Quality
+                                        ui.label(
+                                            RichText::new("Calidad de vídeo").size(12.0).color(MUTED),
+                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            for q in VideoQuality::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.export_dialog.video_quality,
+                                                    q,
+                                                    q.label(),
+                                                );
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+
+                                        // Codec + GPU engine
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("Códec").size(12.0).color(MUTED));
+                                            egui::ComboBox::from_id_salt("export-modal-codec")
+                                                .selected_text(self.export_codec.label())
+                                                .show_ui(ui, |ui| {
+                                                    for c in ExportCodec::ALL {
+                                                        ui.selectable_value(
+                                                            &mut self.export_codec,
+                                                            c,
+                                                            c.label(),
+                                                        );
+                                                    }
+                                                });
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "· {}",
+                                                    self.engine.status_label()
+                                                ))
+                                                .size(11.0)
+                                                .color(MUTED),
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        ui.checkbox(
+                                            &mut self.export_dialog.include_audio,
+                                            "Incluir pista de audio mezclada",
+                                        );
+                                    });
+                                ui.add_space(8.0);
+                            }
+
+                            // 3. Audio section (always shown in AudioOnly, or when include_audio is on)
+                            if self.export_dialog.mode == ExportMode::AudioOnly
+                                || self.export_dialog.include_audio
+                            {
+                                Frame::new()
+                                    .fill(SUBTLE)
+                                    .stroke(Stroke::new(1.0_f32, EDGE))
+                                    .corner_radius(7.0)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new("Audio").strong().color(INK));
+                                        ui.add_space(4.0);
+
+                                        if self.export_dialog.mode == ExportMode::AudioOnly {
+                                            ui.label(
+                                                RichText::new("Formato de audio")
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                for fmt in AudioFormat::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.export_dialog.audio_format,
+                                                        fmt,
+                                                        fmt.label(),
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(4.0);
+                                        }
+
+                                        let lossless = self.export_dialog.mode
+                                            == ExportMode::AudioOnly
+                                            && self.export_dialog.audio_format.is_lossless();
+                                        if lossless {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Calidad: Sin pérdida (PCM / FLAC sin compresión con pérdida)",
+                                                )
+                                                .size(11.5)
+                                                .color(KF_ACTIVE),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                RichText::new("Calidad de audio (bitrate)")
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                for br in AudioBitrate::ALL {
+                                                    ui.selectable_value(
+                                                        &mut self.export_dialog.audio_bitrate,
+                                                        br,
+                                                        br.label(),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Frecuencia de muestreo")
+                                                    .size(12.0)
+                                                    .color(MUTED),
+                                            );
+                                            for sr in AudioSampleRate::ALL {
+                                                ui.selectable_value(
+                                                    &mut self.export_dialog.audio_sample_rate,
+                                                    sr,
+                                                    sr.label(),
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Live summary / progress / result banner
+                let total_dur = self.timeline_duration();
+                let summary = match self.export_dialog.mode {
+                    ExportMode::AudioOnly => {
+                        let q = if self.export_dialog.audio_format.is_lossless() {
+                            "Sin pérdida"
+                        } else {
+                            self.export_dialog.audio_bitrate.ffmpeg_arg()
+                        };
+                        format!(
+                            "Solo audio · {} · {} · {} · Duración {}",
+                            self.export_dialog.audio_format.label(),
+                            q,
+                            self.export_dialog.audio_sample_rate.label(),
+                            timecode(total_dur),
+                        )
+                    }
+                    ExportMode::VideoAndAudio => {
+                        let fps_txt = match self.export_dialog.fps.value() {
+                            Some((_, s)) => format!("{s} fps"),
+                            None => format!("{src_fps:.2} fps"),
+                        };
+                        let aud_txt = if self.export_dialog.include_audio {
+                            format!(
+                                "AAC {} {}",
+                                self.export_dialog.audio_bitrate.ffmpeg_arg(),
+                                self.export_dialog.audio_sample_rate.label()
+                            )
+                        } else {
+                            "Sin audio".to_owned()
+                        };
+                        format!(
+                            "{}×{} · {} · {} · {} · {}",
+                            dims[0],
+                            dims[1],
+                            fps_txt,
+                            self.export_dialog.video_quality.label(),
+                            aud_txt,
+                            timecode(total_dur),
+                        )
+                    }
+                };
+                ui.label(RichText::new(summary).size(11.5).color(MUTED));
+
+                if let Some((done, total)) = self.export_progress {
+                    ui.add_space(5.0);
+                    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                    let pct = (frac * 100.0).round() as u32;
+                    let text = if self.export_dialog.mode == ExportMode::AudioOnly {
+                        "Mezclando y codificando audio…".to_owned()
+                    } else {
+                        format!("Exportando {pct}% ({done}/{total} fotogramas)")
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(ui.available_width())
+                            .text(text),
+                    );
+                } else if let Some(err) = &self.export_dialog.error {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(err).size(12.0).color(ALERT));
+                } else if let Some(done_path) = &self.export_dialog.last_exported_path {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("✓ Exportado: {}", name(done_path)))
+                                .size(12.0)
+                                .strong()
+                                .color(KF_ACTIVE),
+                        );
+                        if ui.button("Abrir carpeta").clicked() {
+                            reveal_path = Some(done_path.clone());
+                        }
+                    });
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let primary_label = if is_exporting {
+                            "Exportando…"
+                        } else if self.export_dialog.mode == ExportMode::AudioOnly {
+                            "Exportar audio"
+                        } else {
+                            "Exportar vídeo"
+                        };
+                        let primary_btn = egui::Button::new(
+                            RichText::new(primary_label)
+                                .color(if !is_exporting { VIEWPORT } else { MUTED })
+                                .strong(),
+                        )
+                        .min_size(egui::vec2(132.0, 32.0))
+                        .corner_radius(6.0)
+                        .fill(if !is_exporting { SIGNAL } else { SUBTLE })
+                        .stroke(Stroke::NONE);
+                        if ui.add_enabled(!is_exporting, primary_btn).clicked() {
+                            trigger_export = true;
+                        }
+                        let cancel_label = if is_exporting {
+                            "Ocultar"
+                        } else if self.export_dialog.last_exported_path.is_some() {
+                            "Cerrar"
+                        } else {
+                            "Cancelar"
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(cancel_label)
+                                    .min_size(egui::vec2(88.0, 32.0))
+                                    .corner_radius(6.0),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+
+        if pick_folder {
+            self.choose_export_folder();
+        }
+        if pick_save_as {
+            self.choose_export_save_as();
+        }
+        if trigger_export {
+            self.start_export(ctx);
+        }
+        if let Some(p) = reveal_path {
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", p.display()))
+                    .spawn();
+            }
+        }
+        if close_modal {
+            self.export_dialog.open = false;
         }
     }
 
