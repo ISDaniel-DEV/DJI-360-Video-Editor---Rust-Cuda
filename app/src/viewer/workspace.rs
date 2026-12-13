@@ -3969,8 +3969,8 @@ impl Viewer {
                 }
             }
 
-            // Animated cut-off ghosts from Q / W trims (slide away, shrink & dissolve with cut seam flash)
-            const TRIM_ANIM_SECS: f32 = 0.36;
+            // Apple-style clean hairline wipe animation for Q / W trims (no shrinking box)
+            const TRIM_ANIM_SECS: f32 = 0.28;
             self.trim_ghosts
                 .retain(|g| g.started.elapsed().as_secs_f32() < TRIM_ANIM_SECS);
             if !self.trim_ghosts.is_empty() {
@@ -3986,104 +3986,115 @@ impl Viewer {
                         continue;
                     };
                     let p = (ghost.started.elapsed().as_secs_f32() / TRIM_ANIM_SECS).clamp(0.0, 1.0);
-                    let ease = 1.0 - (1.0 - p).powi(3);
-                    let alpha = (1.0 - p).powi(2);
+                    // Smooth cubic/quintic Apple-style deceleration curve
+                    let sweep = 1.0 - (1.0 - p).powi(4);
+                    let fade = (1.0 - p).powi(2);
 
                     let raw_x0 = t_to_x(ghost.start_sec);
                     let raw_x1 = t_to_x(ghost.end_sec);
-                    let base_w = (raw_x1 - raw_x0).max(2.0);
-                    let dir = if ghost.from_left { -1.0_f32 } else { 1.0_f32 };
-                    let slide = dir * 18.0 * ease;
-                    let shrink_w = base_w * (1.0 - 0.32 * ease);
-                    let (gx0, gx1) = if ghost.from_left {
-                        let right = raw_x1 + slide;
-                        (right - shrink_w, right)
-                    } else {
-                        let left = raw_x0 + slide;
-                        (left, left + shrink_w)
-                    };
                     let top0 = lane_rect.top() + 2.0;
                     let bot0 = lane_rect.bottom() - 2.0;
-                    let h = (bot0 - top0).max(4.0);
-                    let inset_y = h * 0.36 * ease;
-                    let drop_y = 5.0 * ease;
-                    let g_rect = Rect::from_min_max(
-                        egui::pos2(gx0, top0 + inset_y + drop_y),
-                        egui::pos2(gx1, (bot0 - inset_y + drop_y).max(top0 + inset_y + drop_y + 2.0)),
-                    );
 
-                    if g_rect.right() >= lane_rect.left() && g_rect.left() <= lane_rect.right() {
-                        let fill_a = (alpha * 195.0).round() as u8;
-                        let stroke_a = (alpha * 235.0).round() as u8;
-                        let r_col = (55.0 + 165.0 * ease).round() as u8;
-                        let g_col = (74.0 * (1.0 - ease) + 58.0 * ease).round() as u8;
-                        let b_col = (108.0 * (1.0 - ease) + 58.0 * ease).round() as u8;
-                        let fill = Color32::from_rgba_unmultiplied(r_col, g_col, b_col, fill_a);
-                        let border = Color32::from_rgba_unmultiplied(255, 118, 96, stroke_a);
-                        ghost_painter.rect_filled(g_rect, 5.0, fill);
+                    // Sweeping razor edge travels from the cut boundary across the removed piece
+                    let (cut_x, sweep_x, rem_x0, rem_x1) = if ghost.from_left {
+                        let sx = egui::lerp(raw_x1..=raw_x0, sweep);
+                        (raw_x1, sx, raw_x0, sx)
+                    } else {
+                        let sx = egui::lerp(raw_x0..=raw_x1, sweep);
+                        (raw_x0, sx, sx, raw_x1)
+                    };
+
+                    // Remaining unswept portion stays full clip height with ultra-clean frosted hairline
+                    if rem_x1 - rem_x0 > 1.0
+                        && rem_x1 >= lane_rect.left()
+                        && rem_x0 <= lane_rect.right()
+                    {
+                        let rem_rect = Rect::from_min_max(
+                            egui::pos2(rem_x0.max(lane_rect.left()), top0),
+                            egui::pos2(rem_x1.min(lane_rect.right()), bot0),
+                        );
+                        ghost_painter.rect_filled(
+                            rem_rect,
+                            4.0,
+                            Color32::from_rgba_unmultiplied(
+                                215,
+                                228,
+                                245,
+                                (fade * 34.0).round() as u8,
+                            ),
+                        );
                         ghost_painter.rect_stroke(
-                            g_rect,
-                            5.0,
-                            Stroke::new(1.4_f32, border),
+                            rem_rect,
+                            4.0,
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    238,
+                                    244,
+                                    252,
+                                    (fade * 115.0).round() as u8,
+                                ),
+                            ),
                             StrokeKind::Inside,
                         );
-                        // Subtle diagonal slice hatch inside the disappearing chunk
-                        let hatch_col =
-                            Color32::from_rgba_unmultiplied(255, 220, 200, (alpha * 90.0).round() as u8);
-                        let gh = g_rect.height();
-                        let mut hx = g_rect.left() - gh;
-                        while hx < g_rect.right() {
-                            let x_a = hx.clamp(g_rect.left(), g_rect.right());
-                            let x_b = (hx + gh).clamp(g_rect.left(), g_rect.right());
-                            let y_a = g_rect.bottom() - (x_a - hx);
-                            let y_b = g_rect.bottom() - (x_b - hx);
-                            if (x_b - x_a).abs() > 1.0 {
-                                ghost_painter.line_segment(
-                                    [egui::pos2(x_a, y_a), egui::pos2(x_b, y_b)],
-                                    Stroke::new(1.0_f32, hatch_col),
-                                );
-                            }
-                            hx += 14.0;
-                        }
                     }
 
-                    // Bright cut-seam flash at the exact trim boundary during the first half
-                    if p < 0.55 {
-                        let flash = 1.0 - p / 0.55;
-                        let cut_x = if ghost.from_left { raw_x1 } else { raw_x0 };
-                        if cut_x >= lane_rect.left() && cut_x <= lane_rect.right() {
-                            let glow_w = 2.0 + 4.0 * flash;
-                            ghost_painter.line_segment(
-                                [
-                                    egui::pos2(cut_x, lane_rect.top()),
-                                    egui::pos2(cut_x, lane_rect.bottom()),
-                                ],
-                                Stroke::new(
-                                    glow_w,
-                                    Color32::from_rgba_unmultiplied(
-                                        255,
-                                        194,
-                                        48,
-                                        (flash * 140.0).round() as u8,
-                                    ),
-                                ),
-                            );
-                            ghost_painter.line_segment(
-                                [
-                                    egui::pos2(cut_x, lane_rect.top()),
-                                    egui::pos2(cut_x, lane_rect.bottom()),
-                                ],
-                                Stroke::new(
-                                    1.6_f32,
-                                    Color32::from_rgba_unmultiplied(
-                                        255,
-                                        245,
-                                        220,
-                                        (flash * 240.0).round() as u8,
-                                    ),
+                    // Crisp 1px sweeping razor hairline + subtle soft tail glow
+                    if sweep_x >= lane_rect.left() && sweep_x <= lane_rect.right() {
+                        let trail_w = 18.0_f32 * (1.0 - p * 0.6);
+                        let (t0, t1) = if ghost.from_left {
+                            (sweep_x, (sweep_x + trail_w).min(raw_x1))
+                        } else {
+                            ((sweep_x - trail_w).max(raw_x0), sweep_x)
+                        };
+                        if t1 - t0 > 0.5 {
+                            ghost_painter.rect_filled(
+                                Rect::from_min_max(egui::pos2(t0, top0), egui::pos2(t1, bot0)),
+                                0.0,
+                                Color32::from_rgba_unmultiplied(
+                                    245,
+                                    248,
+                                    255,
+                                    (fade * 26.0).round() as u8,
                                 ),
                             );
                         }
+                        ghost_painter.line_segment(
+                            [egui::pos2(sweep_x, top0), egui::pos2(sweep_x, bot0)],
+                            Stroke::new(
+                                1.0_f32,
+                                Color32::from_rgba_unmultiplied(
+                                    250,
+                                    252,
+                                    255,
+                                    (fade * 235.0).round() as u8,
+                                ),
+                            ),
+                        );
+                    }
+
+                    // Minimal precision hairline & corner ticks at the exact cut seam
+                    if p < 0.65 && cut_x >= lane_rect.left() && cut_x <= lane_rect.right() {
+                        let seam = (1.0 - p / 0.65).powi(2);
+                        let seam_col = Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            (seam * 210.0).round() as u8,
+                        );
+                        ghost_painter.line_segment(
+                            [egui::pos2(cut_x, top0 - 1.0), egui::pos2(cut_x, bot0 + 1.0)],
+                            Stroke::new(1.0_f32, seam_col),
+                        );
+                        let tick = if ghost.from_left { 5.0_f32 } else { -5.0_f32 };
+                        ghost_painter.line_segment(
+                            [egui::pos2(cut_x, top0), egui::pos2(cut_x + tick, top0)],
+                            Stroke::new(1.0_f32, seam_col),
+                        );
+                        ghost_painter.line_segment(
+                            [egui::pos2(cut_x, bot0), egui::pos2(cut_x + tick, bot0)],
+                            Stroke::new(1.0_f32, seam_col),
+                        );
                     }
                 }
                 ui.ctx().request_repaint();
