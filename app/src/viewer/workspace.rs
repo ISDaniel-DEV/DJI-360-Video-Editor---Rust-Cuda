@@ -1060,15 +1060,15 @@ impl Viewer {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!is_exporting, |ui| {
-                            // 1. Destination file & folder
-                            Frame::new()
-                                .fill(SUBTLE)
-                                .stroke(Stroke::new(1.0_f32, EDGE))
-                                .corner_radius(7.0)
-                                .inner_margin(Margin::same(10))
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Ubicación y archivo").strong().color(INK));
-                                    ui.add_space(4.0);
+                            // 1. Destination file & folder (collapsible)
+                            let dest_badge = name(&target_path);
+                            collapsible_export_section(
+                                ui,
+                                "export-sec-dest",
+                                "Ubicación y archivo",
+                                &dest_badge,
+                                true,
+                                |ui| {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("Nombre").size(12.0).color(MUTED));
                                         let edit_w = (ui.available_width() - 56.0).max(140.0);
@@ -1140,21 +1140,30 @@ impl Viewer {
                                                 .color(SIGNAL),
                                         );
                                     }
-                                });
+                                },
+                            );
 
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
 
-                            // 2. Video section (only in Video + Audio mode)
+                            // 2. Video section (collapsible, only in Video + Audio mode)
                             if self.export_dialog.mode == ExportMode::VideoAndAudio {
-                                Frame::new()
-                                    .fill(SUBTLE)
-                                    .stroke(Stroke::new(1.0_f32, EDGE))
-                                    .corner_radius(7.0)
-                                    .inner_margin(Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new("Vídeo").strong().color(INK));
-                                        ui.add_space(4.0);
-
+                                let fps_short = match self.export_dialog.fps.value() {
+                                    Some((_, s)) => format!("{s} fps"),
+                                    None => format!("{src_fps:.2} fps"),
+                                };
+                                let video_badge = format!(
+                                    "{}×{} · {fps_short} · {}",
+                                    dims[0],
+                                    dims[1],
+                                    self.export_dialog.video_quality.label()
+                                );
+                                collapsible_export_section(
+                                    ui,
+                                    "export-sec-video",
+                                    "Vídeo",
+                                    &video_badge,
+                                    true,
+                                    |ui| {
                                         // Projection mode
                                         ui.horizontal(|ui| {
                                             ui.label(RichText::new("Formato").size(12.0).color(MUTED));
@@ -1259,24 +1268,51 @@ impl Viewer {
                                             &mut self.export_dialog.include_audio,
                                             "Incluir pista de audio mezclada",
                                         );
-                                    });
-                                ui.add_space(8.0);
+                                    },
+                                );
+                                ui.add_space(6.0);
                             }
 
-                            // 3. Audio section (always shown in AudioOnly, or when include_audio is on)
+                            // 3. Audio section (collapsible; open by default in AudioOnly, collapsed in Video mode)
                             if self.export_dialog.mode == ExportMode::AudioOnly
                                 || self.export_dialog.include_audio
                             {
-                                Frame::new()
-                                    .fill(SUBTLE)
-                                    .stroke(Stroke::new(1.0_f32, EDGE))
-                                    .corner_radius(7.0)
-                                    .inner_margin(Margin::same(10))
-                                    .show(ui, |ui| {
-                                        ui.label(RichText::new("Audio").strong().color(INK));
-                                        ui.add_space(4.0);
-
-                                        if self.export_dialog.mode == ExportMode::AudioOnly {
+                                let is_audio_only = self.export_dialog.mode == ExportMode::AudioOnly;
+                                let audio_badge = if is_audio_only {
+                                    if self.export_dialog.audio_format.is_lossless() {
+                                        format!(
+                                            "{} · {}",
+                                            self.export_dialog.audio_format.extension().to_ascii_uppercase(),
+                                            self.export_dialog.audio_sample_rate.label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} · {} · {}",
+                                            self.export_dialog.audio_format.extension().to_ascii_uppercase(),
+                                            self.export_dialog.audio_bitrate.ffmpeg_arg(),
+                                            self.export_dialog.audio_sample_rate.label()
+                                        )
+                                    }
+                                } else {
+                                    format!(
+                                        "AAC {} · {}",
+                                        self.export_dialog.audio_bitrate.ffmpeg_arg(),
+                                        self.export_dialog.audio_sample_rate.label()
+                                    )
+                                };
+                                let audio_sec_id = if is_audio_only {
+                                    "export-sec-audio-only"
+                                } else {
+                                    "export-sec-audio-video"
+                                };
+                                collapsible_export_section(
+                                    ui,
+                                    audio_sec_id,
+                                    "Audio",
+                                    &audio_badge,
+                                    is_audio_only,
+                                    |ui| {
+                                        if is_audio_only {
                                             ui.label(
                                                 RichText::new("Formato de audio")
                                                     .size(12.0)
@@ -1294,8 +1330,7 @@ impl Viewer {
                                             ui.add_space(4.0);
                                         }
 
-                                        let lossless = self.export_dialog.mode
-                                            == ExportMode::AudioOnly
+                                        let lossless = is_audio_only
                                             && self.export_dialog.audio_format.is_lossless();
                                         if lossless {
                                             ui.label(
@@ -1336,7 +1371,8 @@ impl Viewer {
                                                 );
                                             }
                                         });
-                                    });
+                                    },
+                                );
                             }
                         });
                     });
@@ -4018,6 +4054,69 @@ impl Viewer {
             self.selected_keyframe = None;
         }
     }
+}
+
+fn collapsible_export_section(
+    ui: &mut Ui,
+    id_salt: &str,
+    title: &str,
+    badge: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut Ui),
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    let is_open = state.is_open();
+
+    Frame::new()
+        .fill(SUBTLE)
+        .stroke(Stroke::new(1.0_f32, EDGE))
+        .corner_radius(7.0)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            let header_w = ui.available_width().max(120.0);
+            let (hdr_rect, hdr_resp) =
+                ui.allocate_exact_size(egui::vec2(header_w, 22.0), Sense::click());
+            if hdr_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().rect_filled(
+                    hdr_rect.expand2(egui::vec2(4.0, 2.0)),
+                    5.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                );
+            }
+            if hdr_resp.clicked() {
+                state.toggle(ui);
+            }
+            let arrow = if is_open { "▾" } else { "▸" };
+            let p = ui.painter();
+            p.text(
+                egui::pos2(hdr_rect.left() + 2.0, hdr_rect.center().y),
+                Align2::LEFT_CENTER,
+                format!("{arrow}  {title}"),
+                FontId::proportional(13.0),
+                INK,
+            );
+            if !badge.is_empty() {
+                p.text(
+                    egui::pos2(hdr_rect.right() - 2.0, hdr_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    badge,
+                    FontId::proportional(11.0),
+                    if is_open { MUTED } else { SIGNAL },
+                );
+            }
+            state.show_body_unindented(ui, |ui| {
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+                body(ui);
+            });
+        });
 }
 
 fn panel_frame() -> Frame {

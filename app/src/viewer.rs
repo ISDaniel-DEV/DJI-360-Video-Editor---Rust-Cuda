@@ -3379,6 +3379,8 @@ mod tests {
 
         // Free-look during playback overrides earlier keyframe without snapping back,
         // saves current look on K, and re-aligns to keyframe curve on pause -> play.
+        viewer.loading = None;
+        viewer.pending_switch = None;
         viewer.playhead_sec = 4.0;
         viewer.timeline_playing = true;
         viewer.camera_free_look = true;
