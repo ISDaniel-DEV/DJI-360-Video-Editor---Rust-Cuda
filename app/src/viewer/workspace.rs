@@ -3969,6 +3969,126 @@ impl Viewer {
                 }
             }
 
+            // Animated cut-off ghosts from Q / W trims (slide away, shrink & dissolve with cut seam flash)
+            const TRIM_ANIM_SECS: f32 = 0.36;
+            self.trim_ghosts
+                .retain(|g| g.started.elapsed().as_secs_f32() < TRIM_ANIM_SECS);
+            if !self.trim_ghosts.is_empty() {
+                let ghosts_clip_rect = Rect::from_min_max(
+                    egui::pos2(lane_left, rect.top() + ruler_height),
+                    egui::pos2(lane_left + visible_w, rect.bottom()),
+                );
+                let ghost_painter = ui.painter_at(ghosts_clip_rect);
+                for ghost in &self.trim_ghosts {
+                    let Some((_, lane_rect)) =
+                        lane_rects.iter().find(|(ti, _)| *ti == ghost.track_idx)
+                    else {
+                        continue;
+                    };
+                    let p = (ghost.started.elapsed().as_secs_f32() / TRIM_ANIM_SECS).clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - p).powi(3);
+                    let alpha = (1.0 - p).powi(2);
+
+                    let raw_x0 = t_to_x(ghost.start_sec);
+                    let raw_x1 = t_to_x(ghost.end_sec);
+                    let base_w = (raw_x1 - raw_x0).max(2.0);
+                    let dir = if ghost.from_left { -1.0_f32 } else { 1.0_f32 };
+                    let slide = dir * 18.0 * ease;
+                    let shrink_w = base_w * (1.0 - 0.32 * ease);
+                    let (gx0, gx1) = if ghost.from_left {
+                        let right = raw_x1 + slide;
+                        (right - shrink_w, right)
+                    } else {
+                        let left = raw_x0 + slide;
+                        (left, left + shrink_w)
+                    };
+                    let top0 = lane_rect.top() + 2.0;
+                    let bot0 = lane_rect.bottom() - 2.0;
+                    let h = (bot0 - top0).max(4.0);
+                    let inset_y = h * 0.36 * ease;
+                    let drop_y = 5.0 * ease;
+                    let g_rect = Rect::from_min_max(
+                        egui::pos2(gx0, top0 + inset_y + drop_y),
+                        egui::pos2(gx1, (bot0 - inset_y + drop_y).max(top0 + inset_y + drop_y + 2.0)),
+                    );
+
+                    if g_rect.right() >= lane_rect.left() && g_rect.left() <= lane_rect.right() {
+                        let fill_a = (alpha * 195.0).round() as u8;
+                        let stroke_a = (alpha * 235.0).round() as u8;
+                        let r_col = (55.0 + 165.0 * ease).round() as u8;
+                        let g_col = (74.0 * (1.0 - ease) + 58.0 * ease).round() as u8;
+                        let b_col = (108.0 * (1.0 - ease) + 58.0 * ease).round() as u8;
+                        let fill = Color32::from_rgba_unmultiplied(r_col, g_col, b_col, fill_a);
+                        let border = Color32::from_rgba_unmultiplied(255, 118, 96, stroke_a);
+                        ghost_painter.rect_filled(g_rect, 5.0, fill);
+                        ghost_painter.rect_stroke(
+                            g_rect,
+                            5.0,
+                            Stroke::new(1.4_f32, border),
+                            StrokeKind::Inside,
+                        );
+                        // Subtle diagonal slice hatch inside the disappearing chunk
+                        let hatch_col =
+                            Color32::from_rgba_unmultiplied(255, 220, 200, (alpha * 90.0).round() as u8);
+                        let gh = g_rect.height();
+                        let mut hx = g_rect.left() - gh;
+                        while hx < g_rect.right() {
+                            let x_a = hx.clamp(g_rect.left(), g_rect.right());
+                            let x_b = (hx + gh).clamp(g_rect.left(), g_rect.right());
+                            let y_a = g_rect.bottom() - (x_a - hx);
+                            let y_b = g_rect.bottom() - (x_b - hx);
+                            if (x_b - x_a).abs() > 1.0 {
+                                ghost_painter.line_segment(
+                                    [egui::pos2(x_a, y_a), egui::pos2(x_b, y_b)],
+                                    Stroke::new(1.0_f32, hatch_col),
+                                );
+                            }
+                            hx += 14.0;
+                        }
+                    }
+
+                    // Bright cut-seam flash at the exact trim boundary during the first half
+                    if p < 0.55 {
+                        let flash = 1.0 - p / 0.55;
+                        let cut_x = if ghost.from_left { raw_x1 } else { raw_x0 };
+                        if cut_x >= lane_rect.left() && cut_x <= lane_rect.right() {
+                            let glow_w = 2.0 + 4.0 * flash;
+                            ghost_painter.line_segment(
+                                [
+                                    egui::pos2(cut_x, lane_rect.top()),
+                                    egui::pos2(cut_x, lane_rect.bottom()),
+                                ],
+                                Stroke::new(
+                                    glow_w,
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        194,
+                                        48,
+                                        (flash * 140.0).round() as u8,
+                                    ),
+                                ),
+                            );
+                            ghost_painter.line_segment(
+                                [
+                                    egui::pos2(cut_x, lane_rect.top()),
+                                    egui::pos2(cut_x, lane_rect.bottom()),
+                                ],
+                                Stroke::new(
+                                    1.6_f32,
+                                    Color32::from_rgba_unmultiplied(
+                                        255,
+                                        245,
+                                        220,
+                                        (flash * 240.0).round() as u8,
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                }
+                ui.ctx().request_repaint();
+            }
+
             // Playhead line spanning ruler and all tracks
             let displayed = pending_seek.or(self.scrub_time).unwrap_or(self.playhead_sec);
             let px = t_to_x(displayed);

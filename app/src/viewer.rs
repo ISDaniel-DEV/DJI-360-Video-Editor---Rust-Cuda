@@ -303,6 +303,14 @@ fn sanitize_export_stem(raw: &str) -> String {
     cleaned.trim().trim_end_matches('.').to_owned()
 }
 
+pub(super) struct TrimCutGhost {
+    pub track_idx: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub from_left: bool,
+    pub started: Instant,
+}
+
 #[derive(Clone, Copy)]
 enum ClipDragMode {
     Move {
@@ -403,6 +411,7 @@ pub struct Viewer {
     timeline_scroll: f32,
     hscroll_drag_offset: Option<f32>,
     clip_drag: Option<ClipDragMode>,
+    trim_ghosts: Vec<TrimCutGhost>,
     dragging_media: Option<usize>,
     error: Option<String>,
     camera: Camera,
@@ -527,6 +536,7 @@ impl Viewer {
             timeline_scroll: 0.0,
             hscroll_drag_offset: None,
             clip_drag: None,
+            trim_ghosts: Vec::new(),
             dragging_media: None,
             error: None,
             camera: Camera::default(),
@@ -2034,7 +2044,7 @@ impl Viewer {
             return false;
         };
         let t = self.playhead_sec;
-        let Some((_, _, clip)) = self.timeline.find_clip_mut(id) else {
+        let Some((track_idx, _, clip)) = self.timeline.find_clip_mut(id) else {
             return false;
         };
         if t <= clip.timeline_start + 1e-4
@@ -2042,10 +2052,19 @@ impl Viewer {
         {
             return false;
         }
+        let cut_start = clip.timeline_start;
         clip.trim_left_to(t);
+        self.trim_ghosts.push(TrimCutGhost {
+            track_idx,
+            start_sec: cut_start,
+            end_sec: t,
+            from_left: true,
+            started: Instant::now(),
+        });
         self.selected_clip_id = Some(id);
         self.rendered = None;
         self.seek_timeline(self.playhead_sec, ctx);
+        ctx.request_repaint();
         true
     }
 
@@ -2054,7 +2073,7 @@ impl Viewer {
             return false;
         };
         let t = self.playhead_sec;
-        let Some((_, _, clip)) = self.timeline.find_clip_mut(id) else {
+        let Some((track_idx, _, clip)) = self.timeline.find_clip_mut(id) else {
             return false;
         };
         if t < clip.timeline_start + crate::timeline::MIN_CLIP_DURATION
@@ -2062,17 +2081,27 @@ impl Viewer {
         {
             return false;
         }
+        let cut_end = clip.timeline_end();
         clip.trim_right_to(t);
+        self.trim_ghosts.push(TrimCutGhost {
+            track_idx,
+            start_sec: t,
+            end_sec: cut_end,
+            from_left: false,
+            started: Instant::now(),
+        });
         self.selected_clip_id = Some(id);
         self.rendered = None;
         if self.timeline.active_clip_at(self.playhead_sec).is_none() {
             self.timeline_playing = false;
+            self.extra_audio.clear();
             if let Some(doc) = &mut self.document {
                 doc.pause();
             }
         } else {
             self.seek_timeline(self.playhead_sec, ctx);
         }
+        ctx.request_repaint();
         true
     }
 
@@ -3009,20 +3038,35 @@ mod tests {
         assert_eq!(viewer.timeline.tracks[0].clips.len(), 2);
         let right_id = viewer.selected_clip_id.unwrap();
 
-        // Q at 6.0s trims start of [4..10] -> [6..10]
+        // Q at 6.0s trims start of [4..10] -> [6..10] and spawns left trim animation ghost [4..6]
         viewer.playhead_sec = 6.0;
         let snap = viewer.snapshot_undo_state();
         assert!(viewer.trim_start_to_playhead(&ctx));
+        assert_eq!(viewer.trim_ghosts.len(), 1);
+        assert!(viewer.trim_ghosts[0].from_left);
+        assert!((viewer.trim_ghosts[0].start_sec - 4.0).abs() < 1e-5);
+        assert!((viewer.trim_ghosts[0].end_sec - 6.0).abs() < 1e-5);
         viewer.push_undo_state(snap);
         let c_q = viewer.timeline.find_clip(right_id).unwrap().2;
         assert!((c_q.timeline_start - 6.0).abs() < 1e-5);
         assert!((c_q.in_time - 6.0).abs() < 1e-5);
         assert!((c_q.out_time - 10.0).abs() < 1e-5);
 
-        // W at 8.5s trims end of [6..10] -> [6..8.5]
+        // W at 8.5s trims end of [6..10] -> [6..8.5] and spawns right trim animation ghost [8.5..10]
         viewer.playhead_sec = 8.5;
         let snap = viewer.snapshot_undo_state();
         assert!(viewer.trim_end_to_playhead(&ctx));
+        assert_eq!(viewer.trim_ghosts.len(), 2);
+        assert!(!viewer.trim_ghosts[1].from_left);
+        assert!((viewer.trim_ghosts[1].start_sec - 8.5).abs() < 1e-5);
+        assert!((viewer.trim_ghosts[1].end_sec - 10.0).abs() < 1e-5);
+        // Exercise rendering of active Q/W cut animations
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
         viewer.push_undo_state(snap);
         let c_w = viewer.timeline.find_clip(right_id).unwrap().2;
         assert!((c_w.in_time - 6.0).abs() < 1e-5);
