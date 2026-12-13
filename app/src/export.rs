@@ -18,7 +18,8 @@ use anyhow::{Context, Result, ensure};
 
 use crate::{
     backend::{
-        ActiveBackendKind, BackendEngine, ComputeBackend, composite_layer_over, overlay_dimensions,
+        ActiveBackendKind, BackendEngine, ComputeBackend, apply_image_adjustments,
+        composite_layer_over, overlay_dimensions,
     },
     motion::Rotation,
     osv::{Clip, Decoder, Source, VideoFrame, find_ffmpeg},
@@ -195,18 +196,24 @@ pub fn write_timeline_mp4(
     let mut base_fps = 0.0_f64;
     let mut base_fps_str = None;
     for track in &timeline.tracks {
-        if track.hidden {
+        if track.hidden && track.muted {
             continue;
         }
         for clip in &track.clips {
             if !sources.contains_key(&clip.path) {
                 let src = Source::open(&clip.path)?;
-                if base_fps_str.is_none() {
+                if base_fps_str.is_none() && !track.hidden {
                     base_fps = 1.0 / src.timing.seconds(1);
                     base_fps_str = Some(src.timing.fps());
                 }
                 sources.insert(clip.path.clone(), src);
             }
+        }
+    }
+    if base_fps_str.is_none() {
+        if let Some(src) = sources.values().next() {
+            base_fps = 1.0 / src.timing.seconds(1);
+            base_fps_str = Some(src.timing.fps());
         }
     }
     let fps_str = base_fps_str.context("No hay ningún clip de vídeo válido en la línea de tiempo")?;
@@ -216,7 +223,6 @@ pub fn write_timeline_mp4(
     struct PlannedSeg {
         seg: TimelineSegment,
         frame_count: u32,
-        dur_sec: f64,
     }
     let mut planned = Vec::with_capacity(segments.len());
     let mut total_frames = 0_u32;
@@ -224,7 +230,6 @@ pub fn write_timeline_mp4(
         let count = ((seg.end - seg.start) * fps).round().max(1.0) as u32;
         total_frames += count;
         planned.push(PlannedSeg {
-            dur_sec: f64::from(count) / fps,
             seg,
             frame_count: count,
         });
@@ -236,13 +241,18 @@ pub fn write_timeline_mp4(
     let staged = StagedFile::create(output)?;
 
     // Build FFmpeg command: input 0 = rawvideo pipe, input 1 = anullsrc, inputs 2.. = unique OSV files
+    // Mix ALL overlapping unmuted tracks simultaneously (each clip keeps its own volume/reverb/limiter).
+    let total_dur_sec = f64::from(total_frames) / fps;
     let mut unique_audio_paths: Vec<PathBuf> = Vec::new();
     let mut path_to_input_idx: HashMap<PathBuf, usize> = HashMap::new();
-    for item in &planned {
-        if let Some((track_idx, clip)) = &item.seg.clip {
-            let muted = timeline.tracks.get(*track_idx).is_some_and(|t| t.muted);
+    for track in &timeline.tracks {
+        if track.muted {
+            continue;
+        }
+        for clip in &track.clips {
+            let vol = clip.edits.volume.clamp(0.0, 2.0);
             let has_audio = sources.get(&clip.path).is_some_and(|s| s.has_audio);
-            if !muted && has_audio && !path_to_input_idx.contains_key(&clip.path) {
+            if vol > 0.001 && has_audio && !path_to_input_idx.contains_key(&clip.path) {
                 let idx = 2 + unique_audio_paths.len();
                 path_to_input_idx.insert(clip.path.clone(), idx);
                 unique_audio_paths.push(clip.path.clone());
@@ -250,57 +260,79 @@ pub fn write_timeline_mp4(
         }
     }
 
-    let mut filter_parts = Vec::with_capacity(planned.len() + 1);
-    let mut concat_inputs = String::new();
-    for (i, item) in planned.iter().enumerate() {
-        let label = format!("[a{i}]");
-        concat_inputs.push_str(&label);
-        if let Some((track_idx, clip)) = &item.seg.clip {
-            let muted = timeline.tracks.get(*track_idx).is_some_and(|t| t.muted);
-            let vol = clip.edits.volume.clamp(0.0, 2.0);
-            if !muted && vol > 0.001 {
-                if let Some(&inp) = path_to_input_idx.get(&clip.path) {
-                    let src_start = clip.source_time_at(item.seg.start);
-                    let vol_filter = if (vol - 1.0).abs() > 0.005 {
-                        format!(",volume={vol:.3}")
-                    } else {
-                        String::new()
-                    };
-                    let rev = clip.edits.reverb_mix.clamp(0.0, 1.0);
-                    let reverb_filter = if rev > 0.005 {
-                        let d0 = (0.38 * rev).clamp(0.05, 0.55);
-                        let d1 = (0.28 * rev).clamp(0.04, 0.45);
-                        let d2 = (0.20 * rev).clamp(0.03, 0.36);
-                        let d3 = (0.14 * rev).clamp(0.02, 0.28);
-                        let in_g = (1.0 - 0.22 * rev).clamp(0.7, 1.0);
-                        let out_g = (0.85 + 0.15 * rev).clamp(0.85, 1.0);
-                        format!(",aecho={in_g:.2}:{out_g:.2}:37|59|89|127:{d0:.2}|{d1:.2}|{d2:.2}|{d3:.2}")
-                    } else {
-                        String::new()
-                    };
-                    let lim_filter = if clip.edits.limit_enabled {
-                        let ceil = crate::waveform::db_to_linear(clip.edits.limit_db).clamp(0.0625, 1.0);
-                        format!(",alimiter=limit={ceil:.4}:attack=5:release=80:level=disabled")
-                    } else {
-                        String::new()
-                    };
-                    filter_parts.push(format!(
-                        "[{inp}:a:0]atrim=start={src_start:.6}:duration={:.6},asetpts=PTS-STARTPTS{vol_filter}{reverb_filter}{lim_filter},aformat=sample_rates=48000:channel_layouts=stereo{label}",
-                        item.dur_sec
-                    ));
-                    continue;
-                }
-            }
+    let mut filter_parts: Vec<String> = Vec::new();
+    let mut mix_labels: Vec<String> = Vec::new();
+    let mut clip_audio_idx = 0_usize;
+    for track in &timeline.tracks {
+        if track.muted {
+            continue;
         }
+        for clip in &track.clips {
+            let vol = clip.edits.volume.clamp(0.0, 2.0);
+            if vol <= 0.001 || clip.timeline_start >= total_dur_sec - 1e-4 {
+                continue;
+            }
+            let Some(&inp) = path_to_input_idx.get(&clip.path) else {
+                continue;
+            };
+            let dur = clip
+                .duration()
+                .min((total_dur_sec - clip.timeline_start).max(0.0));
+            if dur <= 1e-4 {
+                continue;
+            }
+            let vol_filter = if (vol - 1.0).abs() > 0.005 {
+                format!(",volume={vol:.3}")
+            } else {
+                String::new()
+            };
+            let rev = clip.edits.reverb_mix.clamp(0.0, 1.0);
+            let reverb_filter = if rev > 0.005 {
+                let d0 = (0.38 * rev).clamp(0.05, 0.55);
+                let d1 = (0.28 * rev).clamp(0.04, 0.45);
+                let d2 = (0.20 * rev).clamp(0.03, 0.36);
+                let d3 = (0.14 * rev).clamp(0.02, 0.28);
+                let in_g = (1.0 - 0.22 * rev).clamp(0.7, 1.0);
+                let out_g = (0.85 + 0.15 * rev).clamp(0.85, 1.0);
+                format!(",aecho={in_g:.2}:{out_g:.2}:37|59|89|127:{d0:.2}|{d1:.2}|{d2:.2}|{d3:.2}")
+            } else {
+                String::new()
+            };
+            let lim_filter = if clip.edits.limit_enabled {
+                let ceil = crate::waveform::db_to_linear(clip.edits.limit_db).clamp(0.0625, 1.0);
+                format!(",alimiter=limit={ceil:.4}:attack=5:release=80:level=disabled")
+            } else {
+                String::new()
+            };
+            let delay_ms = (clip.timeline_start * 1000.0).round() as u64;
+            let delay_filter = if delay_ms > 0 {
+                format!(",adelay={delay_ms}|{delay_ms}")
+            } else {
+                String::new()
+            };
+            let label = format!("[ac{clip_audio_idx}]");
+            clip_audio_idx += 1;
+            filter_parts.push(format!(
+                "[{inp}:a:0]atrim=start={:.6}:duration={dur:.6},asetpts=PTS-STARTPTS{vol_filter}{reverb_filter}{lim_filter},aformat=sample_rates=48000:channel_layouts=stereo{delay_filter}{label}",
+                clip.in_time
+            ));
+            mix_labels.push(label);
+        }
+    }
+    if mix_labels.is_empty() {
         filter_parts.push(format!(
-            "[1:a]atrim=duration={:.6},asetpts=PTS-STARTPTS{label}",
-            item.dur_sec
+            "[1:a]atrim=duration={total_dur_sec:.6},asetpts=PTS-STARTPTS[aout]"
+        ));
+    } else {
+        filter_parts.push(format!(
+            "[1:a]atrim=duration={total_dur_sec:.6},asetpts=PTS-STARTPTS[abase]"
+        ));
+        let all_inputs = format!("[abase]{}", mix_labels.join(""));
+        let n_inputs = 1 + mix_labels.len();
+        filter_parts.push(format!(
+            "{all_inputs}amix=inputs={n_inputs}:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.98:attack=5:release=50:level=disabled[aout]"
         ));
     }
-    filter_parts.push(format!(
-        "{concat_inputs}concat=n={}:v=0:a=1[aout]",
-        planned.len()
-    ));
     let filter_complex = filter_parts.join(";");
 
     let mut command = Command::new(find_ffmpeg());
@@ -435,7 +467,7 @@ pub fn write_timeline_mp4(
                     let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
                         motion.correction(target_src_frame, clip_info.edits.stabilization)
                     });
-                    let rgb = engine.render_rgb(
+                    let mut rgb = engine.render_rgb(
                         &clip,
                         frame_token,
                         camera,
@@ -444,6 +476,7 @@ pub fn write_timeline_mp4(
                         width,
                         height,
                     );
+                    apply_image_adjustments(&mut rgb, 3, clip_info.edits.image);
                     frame_token += 1;
                     rgb
                 } else {
@@ -465,7 +498,7 @@ pub fn write_timeline_mp4(
                             motion.correction(target_src_frame, clip_info.edits.stabilization)
                         });
                         let (ow, oh) = overlay_dimensions(width, height, clip_info.edits.scale);
-                        let layer_rgb = engine.render_rgb(
+                        let mut layer_rgb = engine.render_rgb(
                             &clip,
                             frame_token,
                             camera,
@@ -474,6 +507,7 @@ pub fn write_timeline_mp4(
                             ow,
                             oh,
                         );
+                        apply_image_adjustments(&mut layer_rgb, 3, clip_info.edits.image);
                         frame_token += 1;
                         composite_layer_over(
                             &mut canvas,

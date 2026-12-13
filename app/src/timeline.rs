@@ -4,6 +4,55 @@ use crate::{motion::Stabilization, projection::Camera};
 
 pub const MIN_CLIP_DURATION: f64 = 0.1;
 
+#[derive(Clone, Copy, PartialEq)]
+pub struct ImageAdjustments {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub exposure: f32,
+    pub temperature: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+}
+
+impl Default for ImageAdjustments {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 0.0,
+            saturation: 0.0,
+            exposure: 0.0,
+            temperature: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+        }
+    }
+}
+
+impl ImageAdjustments {
+    pub fn is_identity(self) -> bool {
+        self.brightness.abs() < 1e-4
+            && self.contrast.abs() < 1e-4
+            && self.saturation.abs() < 1e-4
+            && self.exposure.abs() < 1e-4
+            && self.temperature.abs() < 1e-4
+            && self.highlights.abs() < 1e-4
+            && self.shadows.abs() < 1e-4
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            brightness: self.brightness.clamp(-1.0, 1.0),
+            contrast: self.contrast.clamp(-1.0, 1.0),
+            saturation: self.saturation.clamp(-1.0, 1.0),
+            exposure: self.exposure.clamp(-2.0, 2.0),
+            temperature: self.temperature.clamp(-1.0, 1.0),
+            highlights: self.highlights.clamp(-1.0, 1.0),
+            shadows: self.shadows.clamp(-1.0, 1.0),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq)]
 pub struct ClipEdits {
     pub keyframes: BTreeMap<u32, Camera>,
@@ -18,6 +67,7 @@ pub struct ClipEdits {
     pub scale: f32,
     pub pos_x: f32,
     pub pos_y: f32,
+    pub image: ImageAdjustments,
 }
 
 impl Default for ClipEdits {
@@ -35,6 +85,7 @@ impl Default for ClipEdits {
             scale: 1.0,
             pos_x: 0.0,
             pos_y: 0.0,
+            image: ImageAdjustments::default(),
         }
     }
 }
@@ -372,6 +423,20 @@ impl TimelineProject {
         stack
     }
 
+    /// All audible clips across all unmuted tracks overlapping timestamp `t` (bottom-to-top).
+    pub fn audible_clips_at(&self, t: f64) -> Vec<(usize, &TimelineClip)> {
+        let mut audible = Vec::new();
+        for (ti, track) in self.tracks.iter().enumerate() {
+            if track.muted {
+                continue;
+            }
+            if let Some(clip) = track.clips.iter().find(|c| c.contains_time(t)) {
+                audible.push((ti, clip));
+            }
+        }
+        audible
+    }
+
     /// Topmost visible track wins at any timestamp `t`.
     pub fn active_clip_at(&self, t: f64) -> Option<(usize, &TimelineClip)> {
         for (ti, track) in self.tracks.iter().enumerate().rev() {
@@ -486,5 +551,18 @@ mod tests {
         assert_eq!(stack.len(), 2);
         assert_eq!(stack[0].1.id, c2);
         assert_eq!(stack[1].1.id, c1_right);
+
+        // Both overlapping unmuted tracks stay audible simultaneously (even if top track is opaque/hidden)
+        tl.find_clip_mut(c1_right).unwrap().2.edits.scale = 1.0;
+        let audible = tl.audible_clips_at(6.0);
+        assert_eq!(audible.len(), 2);
+        assert_eq!(audible[0].1.id, c2);
+        assert_eq!(audible[1].1.id, c1_right);
+
+        // Muting track 1 silences c1_right while keeping track 0 (c2) audible
+        tl.tracks[1].muted = true;
+        let audible_after_mute = tl.audible_clips_at(6.0);
+        assert_eq!(audible_after_mute.len(), 1);
+        assert_eq!(audible_after_mute[0].1.id, c2);
     }
 }

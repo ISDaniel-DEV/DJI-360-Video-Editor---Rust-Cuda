@@ -15,7 +15,11 @@ use eframe::egui::{
 };
 
 use crate::{
-    backend::{BackendEngine, ComputeBackend, composite_layer_over, overlay_dimensions},
+    audio::Audio,
+    backend::{
+        BackendEngine, ComputeBackend, apply_image_adjustments, composite_layer_over,
+        overlay_dimensions,
+    },
     discover::{
         DiscoveredOsv, OsvPreview, collect_osv_in_dir, extract_osv_preview, is_osv_file,
         scan_default_locations,
@@ -25,7 +29,7 @@ use crate::{
     osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame},
     playback::Document,
     projection::{Camera, StitchOptions},
-    timeline::{ClipEdits, TimelineClip, TimelineProject},
+    timeline::{ClipEdits, ImageAdjustments, TimelineClip, TimelineProject},
     tracking::Tracker,
     waveform::AudioWaveform,
 };
@@ -154,13 +158,30 @@ impl BgLayer {
     }
 }
 
+struct ExtraAudio {
+    path: PathBuf,
+    audio: Audio,
+    base_src: f64,
+    end_src: f64,
+}
+
 fn f32_bits(v: f32) -> i32 {
     (v * 1000.0).round() as i32
 }
 
+fn hash_image_adj(adj: ImageAdjustments, h: &mut impl Hasher) {
+    f32_bits(adj.brightness).hash(h);
+    f32_bits(adj.contrast).hash(h);
+    f32_bits(adj.saturation).hash(h);
+    f32_bits(adj.exposure).hash(h);
+    f32_bits(adj.temperature).hash(h);
+    f32_bits(adj.highlights).hash(h);
+    f32_bits(adj.shadows).hash(h);
+}
+
 fn hash_layer_stack(
     top: Option<&TimelineClip>,
-    bg_items: &[(u64, u64, Camera, Rotation, f32, f32, f32, f32)],
+    bg_items: &[(u64, u64, Camera, Rotation, f32, f32, f32, f32, ImageAdjustments)],
 ) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     if let Some(t) = top {
@@ -169,9 +190,10 @@ fn hash_layer_stack(
         f32_bits(t.edits.scale).hash(&mut h);
         f32_bits(t.edits.pos_x).hash(&mut h);
         f32_bits(t.edits.pos_y).hash(&mut h);
+        hash_image_adj(t.edits.image, &mut h);
     }
     bg_items.len().hash(&mut h);
-    for &(id, tok, cam, rot, op, sc, px, py) in bg_items {
+    for &(id, tok, cam, rot, op, sc, px, py, img) in bg_items {
         id.hash(&mut h);
         tok.hash(&mut h);
         cam.yaw.to_bits().hash(&mut h);
@@ -187,6 +209,7 @@ fn hash_layer_stack(
         f32_bits(sc).hash(&mut h);
         f32_bits(px).hash(&mut h);
         f32_bits(py).hash(&mut h);
+        hash_image_adj(img, &mut h);
     }
     h.finish()
 }
@@ -274,6 +297,8 @@ pub struct Viewer {
     pending_switch: Option<PendingClipSwitch>,
     active_doc_clip_id: Option<u64>,
     bg_layers: HashMap<u64, BgLayer>,
+    extra_audio: HashMap<u64, ExtraAudio>,
+    no_audio_paths: HashSet<String>,
     next_bg_token: u64,
     scrub_time: Option<f64>,
     playhead_sec: f64,
@@ -395,6 +420,8 @@ impl Viewer {
             pending_switch: None,
             active_doc_clip_id: None,
             bg_layers: HashMap::new(),
+            extra_audio: HashMap::new(),
+            no_audio_paths: HashSet::new(),
             next_bg_token: 1_u64 << 60,
             scrub_time: None,
             playhead_sec: 0.0,
@@ -677,6 +704,7 @@ impl Viewer {
         self.document = None;
         self.active_doc_clip_id = None;
         self.bg_layers.clear();
+        self.extra_audio.clear();
         self.rendered = None;
         self.texture = None;
         self.stop_tracking();
@@ -1350,6 +1378,7 @@ impl Viewer {
             return;
         }
         self.timeline_playing = false;
+        self.extra_audio.clear();
         if let Some(doc) = &mut self.document {
             doc.pause();
         }
@@ -1435,6 +1464,7 @@ impl Viewer {
         let clamped = timeline_sec.clamp(0.0, total);
         self.playhead_sec = clamped;
         self.scrub_time = None;
+        self.extra_audio.clear();
         self.stop_tracking();
         if let Some((kid, kframe)) = self.selected_keyframe {
             let keep = self.timeline.find_clip(kid).is_some_and(|(_, _, c)| {
@@ -1506,6 +1536,7 @@ impl Viewer {
         }
         if self.timeline_playing {
             self.timeline_playing = false;
+            self.extra_audio.clear();
             if let Some(doc) = &mut self.document {
                 doc.pause();
             }
@@ -1657,6 +1688,82 @@ impl Viewer {
             self.keep_playhead_in_view();
         } else {
             self.last_gap_tick = Instant::now();
+        }
+        self.sync_extra_audio();
+    }
+
+    /// Mixes audio from all additional overlapping unmuted tracks simultaneously during live playback.
+    fn sync_extra_audio(&mut self) {
+        if !self.timeline_playing || self.scrub_time.is_some() || self.loading.is_some() {
+            self.extra_audio.clear();
+            return;
+        }
+        let doc_audio_clip_id = self
+            .document
+            .as_ref()
+            .filter(|d| d.playing && d.source.has_audio)
+            .and_then(|_| self.active_doc_clip_id);
+        let audible: Vec<TimelineClip> = self
+            .timeline
+            .audible_clips_at(self.playhead_sec)
+            .into_iter()
+            .map(|(_, c)| c.clone())
+            .filter(|c| {
+                Some(c.id) != doc_audio_clip_id
+                    && !self.no_audio_paths.contains(&path_key(&c.path))
+            })
+            .collect();
+        let needed: HashSet<u64> = audible.iter().map(|c| c.id).collect();
+        self.extra_audio.retain(|id, _| needed.contains(id));
+
+        for clip in audible {
+            let src_t = clip.source_time_at(self.playhead_sec);
+            let end_src = clip.out_time.min(clip.source_duration).max(src_t + 0.05);
+            let mut respawn = false;
+            let mut failed = false;
+            if let Some(entry) = self.extra_audio.get(&clip.id) {
+                if entry.audio.take_error().is_some() {
+                    failed = true;
+                } else if entry.path != clip.path
+                    || (entry.end_src - end_src).abs() > 0.05
+                    || (entry.audio.submitted() > entry.base_src + 0.25
+                        && (entry.audio.position() - src_t).abs() > 0.30)
+                {
+                    respawn = true;
+                }
+            } else {
+                respawn = true;
+            }
+            if failed {
+                self.extra_audio.remove(&clip.id);
+                self.no_audio_paths.insert(path_key(&clip.path));
+                continue;
+            }
+            if respawn {
+                self.extra_audio.insert(
+                    clip.id,
+                    ExtraAudio {
+                        path: clip.path.clone(),
+                        audio: Audio::start(clip.path.clone(), src_t, end_src),
+                        base_src: src_t,
+                        end_src,
+                    },
+                );
+            }
+            if let Some(entry) = self.extra_audio.get(&clip.id) {
+                let vol = (self.volume * clip.edits.volume).clamp(0.0, 2.0);
+                let limit_ceiling = clip.edits.limit_enabled.then(|| {
+                    crate::waveform::db_to_linear(clip.edits.limit_db).clamp(0.0625, 1.0)
+                });
+                let reverb_mix = clip.edits.reverb_mix.clamp(0.0, 1.0);
+                entry.audio.drive(
+                    vol,
+                    limit_ceiling,
+                    reverb_mix,
+                    (src_t + 1.5).min(entry.end_src),
+                    entry.end_src,
+                );
+            }
         }
     }
 
@@ -1961,7 +2068,7 @@ impl Viewer {
         let bg_ids: HashSet<u64> = stack.iter().take(bg_count).map(|c| c.id).collect();
         self.bg_layers.retain(|id, _| bg_ids.contains(id));
 
-        let mut bg_meta: Vec<(u64, u64, Camera, Rotation, f32, f32, f32, f32)> =
+        let mut bg_meta: Vec<(u64, u64, Camera, Rotation, f32, f32, f32, f32, ImageAdjustments)> =
             Vec::with_capacity(bg_count);
         let ctx_ref = ui.ctx();
         for layer_clip in stack.iter().take(bg_count) {
@@ -1996,6 +2103,7 @@ impl Viewer {
                 layer_clip.edits.scale,
                 layer_clip.edits.pos_x,
                 layer_clip.edits.pos_y,
+                layer_clip.edits.image,
             ));
         }
 
@@ -2006,9 +2114,10 @@ impl Viewer {
         if self.rendered != Some(view) {
             let started = Instant::now();
             let top_full_opaque = top_clip.is_none_or(TimelineClip::is_opaque_fullscreen);
+            let top_img_adj = top_clip.map_or_else(ImageAdjustments::default, |c| c.edits.image);
             let pixels = if bg_meta.is_empty() && top_full_opaque {
                 let doc = self.document.as_ref().unwrap();
-                self.engine.render_rgba(
+                let mut rgba = self.engine.render_rgba(
                     &doc.clip,
                     doc.frame_token,
                     self.camera,
@@ -2016,17 +2125,19 @@ impl Viewer {
                     self.stitch,
                     size[0],
                     size[1],
-                )
+                );
+                apply_image_adjustments(&mut rgba, 4, top_img_adj);
+                rgba
             } else {
                 let mut canvas = vec![0_u8; size[0] * size[1] * 4];
                 for px in canvas.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
-                for &(id, tok, bg_cam, bg_rot, opacity, scale, pos_x, pos_y) in &bg_meta {
+                for &(id, tok, bg_cam, bg_rot, opacity, scale, pos_x, pos_y, img_adj) in &bg_meta {
                     if let Some(bg) = self.bg_layers.get(&id) {
                         if let Some(clip) = &bg.clip {
                             let (ow, oh) = overlay_dimensions(size[0], size[1], scale);
-                            let layer_rgba = self.engine.render_rgba(
+                            let mut layer_rgba = self.engine.render_rgba(
                                 clip,
                                 tok,
                                 bg_cam,
@@ -2035,6 +2146,7 @@ impl Viewer {
                                 ow,
                                 oh,
                             );
+                            apply_image_adjustments(&mut layer_rgba, 4, img_adj);
                             composite_layer_over(
                                 &mut canvas,
                                 size[0],
@@ -2055,7 +2167,7 @@ impl Viewer {
                         (c.edits.opacity, c.edits.scale, c.edits.pos_x, c.edits.pos_y)
                     });
                     let (ow, oh) = overlay_dimensions(size[0], size[1], sc);
-                    let top_rgba = self.engine.render_rgba(
+                    let mut top_rgba = self.engine.render_rgba(
                         &doc.clip,
                         doc.frame_token,
                         self.camera,
@@ -2064,6 +2176,7 @@ impl Viewer {
                         ow,
                         oh,
                     );
+                    apply_image_adjustments(&mut top_rgba, 4, top_img_adj);
                     composite_layer_over(
                         &mut canvas,
                         size[0],
@@ -2211,6 +2324,7 @@ impl Viewer {
             path.with_extension("mp4")
         };
         self.timeline_playing = false;
+        self.extra_audio.clear();
         if let Some(doc) = &mut self.document {
             doc.pause();
         }
@@ -2832,7 +2946,7 @@ mod tests {
                     .unwrap();
                 viewer.selected_clip_id = Some(cid);
 
-                for tab in 0..4 {
+                for tab in 0..5 {
                     viewer.inspector_tab = tab;
                     let mut base: Option<(f32, f32, f32)> = None;
                     for step in 0..8 {

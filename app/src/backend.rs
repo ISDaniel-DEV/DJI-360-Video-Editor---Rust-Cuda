@@ -2,11 +2,13 @@ pub mod cuda;
 pub mod wgpu_gpu;
 
 use image::RgbImage;
+use rayon::prelude::*;
 
 use crate::{
     motion::Rotation,
     osv::Clip,
     projection::{Camera, GpuParams, StitchOptions, ViewMap, compute_seam_gain},
+    timeline::ImageAdjustments,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -316,6 +318,69 @@ pub fn overlay_dimensions(dst_w: usize, dst_h: usize, scale: f32) -> (usize, usi
     (w.max(2), h.max(2))
 }
 
+/// Applies per-clip color & light adjustments in place on RGB (`3`) or RGBA (`4`) buffers.
+pub fn apply_image_adjustments(buf: &mut [u8], channels: usize, adj: ImageAdjustments) {
+    if (channels != 3 && channels != 4) || adj.is_identity() || buf.len() < channels {
+        return;
+    }
+    let adj = adj.clamped();
+    let exp_mul = 2.0_f32.powf(adj.exposure);
+    let bright = adj.brightness * 0.45;
+    let contrast = if adj.contrast >= 0.0 {
+        1.0 + adj.contrast * 1.25
+    } else {
+        (1.0 + adj.contrast * 0.85).max(0.15)
+    };
+    let sat = 1.0 + adj.saturation;
+    let temp_r = adj.temperature * 0.14;
+    let temp_g = adj.temperature * 0.02;
+    let temp_b = -adj.temperature * 0.14;
+    let hi = adj.highlights * 0.35;
+    let sh = adj.shadows * 0.35;
+    let do_tone = hi.abs() > 1e-4 || sh.abs() > 1e-4;
+    let do_sat = (sat - 1.0).abs() > 1e-4;
+
+    let grade_pixel = |px: &mut [u8]| {
+        let mut r = f32::from(px[0]) * (1.0 / 255.0);
+        let mut g = f32::from(px[1]) * (1.0 / 255.0);
+        let mut b = f32::from(px[2]) * (1.0 / 255.0);
+
+        r = (r * exp_mul + bright - 0.5) * contrast + 0.5;
+        g = (g * exp_mul + bright - 0.5) * contrast + 0.5;
+        b = (b * exp_mul + bright - 0.5) * contrast + 0.5;
+
+        if do_tone {
+            let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+            let inv = 1.0 - luma;
+            let delta = sh * inv * inv + hi * luma * luma;
+            r += delta;
+            g += delta;
+            b += delta;
+        }
+
+        r += temp_r;
+        g += temp_g;
+        b += temp_b;
+
+        if do_sat {
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            r = luma + (r - luma) * sat;
+            g = luma + (g - luma) * sat;
+            b = luma + (b - luma) * sat;
+        }
+
+        px[0] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        px[1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        px[2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    };
+
+    if buf.len() >= 128 * 1024 {
+        buf.par_chunks_exact_mut(channels).for_each(grade_pixel);
+    } else {
+        buf.chunks_exact_mut(channels).for_each(grade_pixel);
+    }
+}
+
 /// Alpha-composites `src` (`src_w x src_h`) onto `dst` (`dst_w x dst_h`) for RGB (`3`) or RGBA (`4`) buffers.
 #[allow(clippy::too_many_arguments)]
 pub fn composite_layer_over(
@@ -522,5 +587,53 @@ mod tests {
         let ov_rgb = vec![200_u8; 4 * 4 * 3];
         composite_layer_over(&mut base_rgb, 4, 4, &ov_rgb, 4, 4, 0.0, 0.0, 0.5, 3);
         assert!((i16::from(base_rgb[0]) - 150).abs() <= 1);
+    }
+
+    #[test]
+    fn image_adjustments_grade_brightness_contrast_saturation_and_temperature() {
+        let orig = [180_u8, 100, 60, 255];
+
+        // Identity is exact no-op
+        let mut id_px = orig;
+        apply_image_adjustments(&mut id_px, 4, ImageAdjustments::default());
+        assert_eq!(id_px, orig);
+
+        // Saturation -1.0 converts to grayscale while preserving alpha
+        let mut bw = orig;
+        apply_image_adjustments(
+            &mut bw,
+            4,
+            ImageAdjustments {
+                saturation: -1.0,
+                ..ImageAdjustments::default()
+            },
+        );
+        assert_eq!(bw[0], bw[1]);
+        assert_eq!(bw[1], bw[2]);
+        assert_eq!(bw[3], 255);
+
+        // Brightness raises RGB values
+        let mut bright = orig;
+        apply_image_adjustments(
+            &mut bright,
+            4,
+            ImageAdjustments {
+                brightness: 0.5,
+                ..ImageAdjustments::default()
+            },
+        );
+        assert!(bright[0] > orig[0] && bright[1] > orig[1] && bright[2] > orig[2]);
+
+        // Warm temperature boosts red and reduces blue on RGB24
+        let mut warm = [120_u8, 120, 120];
+        apply_image_adjustments(
+            &mut warm,
+            3,
+            ImageAdjustments {
+                temperature: 0.8,
+                ..ImageAdjustments::default()
+            },
+        );
+        assert!(warm[0] > 120 && warm[2] < 120);
     }
 }

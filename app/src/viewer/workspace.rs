@@ -967,15 +967,19 @@ impl Viewer {
                     .inner_margin(Margin::same(3))
                     .show(ui, |ui| {
                         let inner_w = ui.available_width();
-                        let tab_w = ((inner_w - 11.0) / 4.0).floor().max(28.0);
+                        let tab_w = ((inner_w - 14.0) / 5.0).floor().max(24.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            let motion = if avail_w < 200.0 { "IMU" } else { "Movim." };
-                            for (index, label) in ["Vista", motion, "Clip", "Audio"].into_iter().enumerate() {
+                            let tabs = if avail_w < 245.0 {
+                                ["Vista", "Img", "IMU", "Clip", "Aud"]
+                            } else {
+                                ["Vista", "Imagen", "Movim.", "Clip", "Audio"]
+                            };
+                            for (index, label) in tabs.into_iter().enumerate() {
                                 let active = self.inspector_tab == index;
                                 let btn = egui::Button::new(
                                     RichText::new(label)
-                                        .size(11.0)
+                                        .size(10.5)
                                         .color(if active { VIEWPORT } else { MUTED })
                                         .strong(),
                                 )
@@ -994,9 +998,10 @@ impl Viewer {
                     .id_salt(self.inspector_tab)
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.inspector_tab {
-                        1 => self.motion_controls(ui),
-                        2 => self.clip_controls(ui),
-                        3 => self.audio_controls(ui),
+                        1 => self.image_controls(ui),
+                        2 => self.motion_controls(ui),
+                        3 => self.clip_controls(ui),
+                        4 => self.audio_controls(ui),
                         _ => self.framing_controls(ui),
                     });
             }));
@@ -1228,6 +1233,131 @@ impl Viewer {
             .changed()
         {
             self.stitch.feather_tenths_deg = (feather_deg * 10.0).round().clamp(5.0, 160.0) as u16;
+        }
+    }
+
+    fn image_controls(&mut self, ui: &mut Ui) {
+        let Some(cid) = self.current_clip().or_else(|| self.playhead_clip()).map(|c| c.id) else {
+            ui.label(
+                RichText::new("Selecciona un clip para ajustar opacidad, brillo, contraste y color.")
+                    .size(12.0)
+                    .color(MUTED),
+            );
+            return;
+        };
+        let Some((_, _, clip)) = self.timeline.find_clip(cid) else {
+            return;
+        };
+        let mut opacity = clip.edits.opacity;
+        let mut img = clip.edits.image;
+        let orig_opacity = opacity;
+        let orig_img = img;
+
+        ui.label(RichText::new("Opacidad del vídeo").size(14.0).strong());
+        let mut op_pct = (opacity * 100.0).round() as i32;
+        ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
+        if ui
+            .add(egui::Slider::new(&mut op_pct, 0..=100).suffix("%"))
+            .on_hover_text("Transparencia del vídeo (permite mezclar pistas superpuestas)")
+            .changed()
+        {
+            opacity = (op_pct as f32 / 100.0).clamp(0.0, 1.0);
+        }
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            for pct in [100_i32, 75, 50, 25, 0] {
+                let target = pct as f32 / 100.0;
+                let active = (opacity - target).abs() < 0.015;
+                if ui.selectable_label(active, format!("{pct}%")).clicked() {
+                    opacity = target;
+                }
+            }
+        });
+        ui.separator();
+
+        ui.label(RichText::new("Ajustes de imagen").size(14.0).strong());
+        ui.add_space(2.0);
+        let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
+            ui.label(RichText::new(label).size(12.0).color(MUTED));
+            let mut pct = (*val / scale * 100.0).round() as i32;
+            ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
+            if ui
+                .add(egui::Slider::new(&mut pct, -100..=100))
+                .on_hover_text(tip)
+                .changed()
+            {
+                *val = (pct as f32 / 100.0 * scale).clamp(-scale, scale);
+            }
+            ui.add_space(4.0);
+        };
+
+        pct_slider(
+            ui,
+            "Exposición",
+            &mut img.exposure,
+            2.0,
+            "Compensación de exposición en pasos de luz (-2 EV a +2 EV)",
+        );
+        pct_slider(
+            ui,
+            "Brillo",
+            &mut img.brightness,
+            1.0,
+            "Luminosidad general de la imagen",
+        );
+        pct_slider(
+            ui,
+            "Contraste",
+            &mut img.contrast,
+            1.0,
+            "Diferencia entre tonos claros y oscuros",
+        );
+        pct_slider(
+            ui,
+            "Saturación",
+            &mut img.saturation,
+            1.0,
+            "Intensidad de color (-100 = blanco y negro)",
+        );
+        pct_slider(
+            ui,
+            "Temperatura",
+            &mut img.temperature,
+            1.0,
+            "Balance frío (negativo) o cálido (positivo)",
+        );
+        pct_slider(
+            ui,
+            "Luces",
+            &mut img.highlights,
+            1.0,
+            "Recupera o realza las zonas más brillantes",
+        );
+        pct_slider(
+            ui,
+            "Sombras",
+            &mut img.shadows,
+            1.0,
+            "Levanta o profundiza las zonas oscuras",
+        );
+
+        ui.add_space(4.0);
+        let is_modified = !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
+        if ui
+            .add_enabled(is_modified, egui::Button::new("Restablecer imagen"))
+            .on_hover_text("Devuelve opacidad (100%) y todos los ajustes de color a 0")
+            .clicked()
+        {
+            opacity = 1.0;
+            img = crate::timeline::ImageAdjustments::default();
+        }
+
+        if (opacity - orig_opacity).abs() > 1e-5 || img != orig_img {
+            if let Some((_, _, c)) = self.timeline.find_clip_mut(cid) {
+                c.edits.opacity = opacity.clamp(0.0, 1.0);
+                c.edits.image = img.clamped();
+            }
+            self.rendered = None;
         }
     }
 

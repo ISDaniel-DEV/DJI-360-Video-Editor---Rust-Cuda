@@ -180,7 +180,7 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
     for (track_idx, track) in project.timeline.tracks.iter().enumerate() {
         for clip in &track.clips {
             buf.push_str(&format!(
-                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
+                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
                 clip.timeline_start,
                 clip.in_time,
                 clip.out_time,
@@ -199,6 +199,13 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
                 clip.edits.scale,
                 clip.edits.pos_x,
                 clip.edits.pos_y,
+                clip.edits.image.brightness,
+                clip.edits.image.contrast,
+                clip.edits.image.saturation,
+                clip.edits.image.exposure,
+                clip.edits.image.temperature,
+                clip.edits.image.highlights,
+                clip.edits.image.shadows,
             ));
             for (&frame, cam) in &clip.edits.keyframes {
                 buf.push_str(&format!(
@@ -341,6 +348,37 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(0.0)
                             .clamp(-1.0, 1.0),
+                        image: crate::timeline::ImageAdjustments {
+                            brightness: parts
+                                .get(20)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            contrast: parts
+                                .get(21)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            saturation: parts
+                                .get(22)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            exposure: parts
+                                .get(23)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            temperature: parts
+                                .get(24)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            highlights: parts
+                                .get(25)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            shadows: parts
+                                .get(26)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                        }
+                        .clamped(),
                     },
                 };
                 next_id += 1;
@@ -617,6 +655,15 @@ mod tests {
             clip.edits.scale = 0.4;
             clip.edits.pos_x = 0.8;
             clip.edits.pos_y = -0.65;
+            clip.edits.image = crate::timeline::ImageAdjustments {
+                brightness: 0.25,
+                contrast: 0.4,
+                saturation: -0.3,
+                exposure: 0.5,
+                temperature: 0.2,
+                highlights: -0.15,
+                shadows: 0.35,
+            };
             clip.edits.keyframes.insert(
                 90,
                 Camera {
@@ -674,6 +721,13 @@ mod tests {
         assert!((clip.edits.scale - 0.4).abs() < 1e-3);
         assert!((clip.edits.pos_x - 0.8).abs() < 1e-3);
         assert!((clip.edits.pos_y + 0.65).abs() < 1e-3);
+        assert!((clip.edits.image.brightness - 0.25).abs() < 1e-3);
+        assert!((clip.edits.image.contrast - 0.4).abs() < 1e-3);
+        assert!((clip.edits.image.saturation + 0.3).abs() < 1e-3);
+        assert!((clip.edits.image.exposure - 0.5).abs() < 1e-3);
+        assert!((clip.edits.image.temperature - 0.2).abs() < 1e-3);
+        assert!((clip.edits.image.highlights + 0.15).abs() < 1e-3);
+        assert!((clip.edits.image.shadows - 0.35).abs() < 1e-3);
         let kf = clip.edits.keyframes.get(&90).unwrap();
         assert!((kf.yaw - 45.0).abs() < 1e-3);
         assert!(kf.panorama);
