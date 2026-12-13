@@ -323,8 +323,13 @@ pub struct WgpuRenderer {
 
 impl WgpuRenderer {
     pub fn new() -> Result<Self> {
+        // On Windows, prefer DirectX 12 over Vulkan so wgpu does not load Vulkan ICDs
+        // (amdvlk64 / Steam layers) into a process that already holds an active OpenGL
+        // (glow / atio6axx.dll) context on hybrid AMD+NVIDIA laptops.
         let backends = if cfg!(target_os = "macos") {
             wgpu::Backends::METAL
+        } else if cfg!(target_os = "windows") {
+            wgpu::Backends::DX12
         } else {
             wgpu::Backends::VULKAN
         };
@@ -342,11 +347,18 @@ impl WgpuRenderer {
         let info = adapter.get_info();
         let adapter_name = format!("{} ({:?})", info.name, info.backend);
 
+        let adapter_limits = adapter.limits();
+        let mut limits = wgpu::Limits::default();
+        limits.max_storage_buffer_binding_size = adapter_limits
+            .max_storage_buffer_binding_size
+            .min(512 * 1024 * 1024);
+        limits.max_buffer_size = adapter_limits.max_buffer_size.min(512 * 1024 * 1024);
+
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("ReverseDJI-wgpu"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                required_limits: limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -517,7 +529,16 @@ impl WgpuRenderer {
                     self.queue.write_buffer(src, 0, bytemuck::cast_slice(&packed));
                 }
                 VideoFrame::Nv12(nv12) => {
-                    self.queue.write_buffer(src, 0, nv12.as_bytes());
+                    let bytes = nv12.as_bytes();
+                    if bytes.len() % 4 == 0 {
+                        self.queue.write_buffer(src, 0, bytes);
+                    } else {
+                        let padded_len = (bytes.len() + 3) & !3;
+                        let mut padded = Vec::with_capacity(padded_len);
+                        padded.extend_from_slice(bytes);
+                        padded.resize(padded_len, 0);
+                        self.queue.write_buffer(src, 0, &padded);
+                    }
                 }
             }
             self.uploaded_token = Some((frame_token, frame.is_nv12()));
@@ -560,5 +581,21 @@ impl WgpuRenderer {
         drop(mapped);
         readback.unmap();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wgpu_renderer_uses_dx12_on_windows() {
+        let renderer = WgpuRenderer::new().expect("WgpuRenderer::new() debe inicializar en Windows DX12");
+        let name = renderer.adapter_name();
+        #[cfg(target_os = "windows")]
+        assert!(
+            name.contains("Dx12"),
+            "En Windows wgpu debe usar DX12 para no colisionar con OpenGL (atio6axx.dll), obtenido: {name}"
+        );
     }
 }
