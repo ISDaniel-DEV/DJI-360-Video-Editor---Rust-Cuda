@@ -1947,25 +1947,25 @@ impl Viewer {
                     .size(12.0)
                     .color(MUTED),
             );
-            ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
             let mut corr = self.camera.correction;
-            let corr_resp = ui.add(
-                egui::Slider::new(&mut corr, 0.0..=1.0)
-                    .clamping(egui::SliderClamping::Edits)
-                    .fixed_decimals(2),
-            );
-            if corr_resp.changed()
-                && (corr_resp.dragged()
-                    || corr_resp.clicked()
-                    || corr_resp.is_pointer_button_down_on()
-                    || corr_resp.has_focus()
-                    || corr_resp.lost_focus())
-            {
+            if thin_glow_slider(
+                ui,
+                "framing-correction",
+                &mut corr,
+                0.0..=1.0,
+                2,
+                None,
+                "",
+                None,
+                true,
+                "Corrección de perspectiva (0.00 rectilínea a 1.00 esférica)",
+            ) {
                 self.camera.correction = corr.clamp(0.0, 1.0);
                 self.camera.fov = self.camera.fov.min(self.camera.max_fov());
                 self.camera_user_edited = true;
                 self.stop_tracking();
             }
+            ui.add_space(4.0);
         }
         if angle(ui, "Giro", &mut self.camera.yaw, -180.0..=180.0) {
             self.camera_user_edited = true;
@@ -2103,15 +2103,18 @@ impl Viewer {
                 .size(12.0)
                 .color(MUTED),
         );
-        ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-        if ui
-            .add(
-                egui::Slider::new(&mut feather_deg, 0.5..=16.0)
-                    .fixed_decimals(1)
-                    .suffix("°"),
-            )
-            .changed()
-        {
+        if thin_glow_slider(
+            ui,
+            "stitch-feather",
+            &mut feather_deg,
+            0.5..=16.0,
+            1,
+            Some(0.1),
+            "°",
+            None,
+            true,
+            "Anchura angular de mezcla en la costura entre lentes",
+        ) {
             self.stitch.feather_tenths_deg = (feather_deg * 10.0).round().clamp(5.0, 160.0) as u16;
         }
     }
@@ -2135,12 +2138,16 @@ impl Viewer {
 
         ui.label(RichText::new("Opacidad del vídeo").size(14.0).strong());
         let mut op_pct = (opacity * 100.0).round() as i32;
-        ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-        if ui
-            .add(egui::Slider::new(&mut op_pct, 0..=100).suffix("%"))
-            .on_hover_text("Transparencia del vídeo (permite mezclar pistas superpuestas)")
-            .changed()
-        {
+        if thin_glow_slider_i32(
+            ui,
+            "img-opacity",
+            &mut op_pct,
+            0..=100,
+            "%",
+            None,
+            true,
+            "Transparencia del vídeo (permite mezclar pistas superpuestas)",
+        ) {
             opacity = (op_pct as f32 / 100.0).clamp(0.0, 1.0);
         }
         ui.add_space(3.0);
@@ -2160,12 +2167,7 @@ impl Viewer {
         let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
             ui.label(RichText::new(label).size(12.0).color(MUTED));
             let mut pct = (*val / scale * 100.0).round() as i32;
-            ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-            if ui
-                .add(egui::Slider::new(&mut pct, -100..=100))
-                .on_hover_text(tip)
-                .changed()
-            {
+            if thin_glow_slider_i32(ui, ("img-adj", label), &mut pct, -100..=100, "", Some(0), true, tip) {
                 *val = (pct as f32 / 100.0 * scale).clamp(-scale, scale);
             }
             ui.add_space(4.0);
@@ -2323,45 +2325,66 @@ impl Viewer {
                         .color(MUTED),
                 );
                 let mut op_pct = (opacity * 100.0).round() as i32;
-                ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-                if ui
-                    .add(egui::Slider::new(&mut op_pct, 0..=100).suffix("%"))
-                    .on_hover_text("Transparencia del clip sobre las pistas inferiores (V1 detrás)")
-                    .changed()
-                {
+                if thin_glow_slider_i32(
+                    ui,
+                    "clip-opacity",
+                    &mut op_pct,
+                    0..=100,
+                    "%",
+                    None,
+                    true,
+                    "Transparencia del clip sobre las pistas inferiores (V1 detrás)",
+                ) {
                     opacity = op_pct as f32 / 100.0;
                 }
+                ui.add_space(3.0);
                 ui.label(
                     RichText::new("Escala (PiP)")
                         .size(12.0)
                         .color(MUTED),
                 );
                 let mut sc_pct = (scale * 100.0).round() as i32;
-                ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-                if ui
-                    .add(egui::Slider::new(&mut sc_pct, 15..=100).suffix("%"))
-                    .on_hover_text("Tamaño sobre el vídeo de fondo (imagen dentro de imagen)")
-                    .changed()
-                {
+                if thin_glow_slider_i32(
+                    ui,
+                    "clip-scale",
+                    &mut sc_pct,
+                    15..=100,
+                    "%",
+                    None,
+                    true,
+                    "Tamaño sobre el vídeo de fondo (imagen dentro de imagen)",
+                ) {
                     scale = sc_pct as f32 / 100.0;
                 }
                 if scale < 0.995 {
+                    ui.add_space(3.0);
                     ui.label(RichText::new("Posición horizontal").size(12.0).color(MUTED));
                     let mut px_pct = (pos_x * 100.0).round() as i32;
-                    ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-                    if ui
-                        .add(egui::Slider::new(&mut px_pct, -100..=100).suffix("%"))
-                        .changed()
-                    {
+                    if thin_glow_slider_i32(
+                        ui,
+                        "clip-pos-x",
+                        &mut px_pct,
+                        -100..=100,
+                        "%",
+                        Some(0),
+                        true,
+                        "Posición horizontal en pantalla",
+                    ) {
                         pos_x = px_pct as f32 / 100.0;
                     }
+                    ui.add_space(3.0);
                     ui.label(RichText::new("Posición vertical").size(12.0).color(MUTED));
                     let mut py_pct = (pos_y * 100.0).round() as i32;
-                    ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-                    if ui
-                        .add(egui::Slider::new(&mut py_pct, -100..=100).suffix("%"))
-                        .changed()
-                    {
+                    if thin_glow_slider_i32(
+                        ui,
+                        "clip-pos-y",
+                        &mut py_pct,
+                        -100..=100,
+                        "%",
+                        Some(0),
+                        true,
+                        "Posición vertical en pantalla",
+                    ) {
                         pos_y = py_pct as f32 / 100.0;
                     }
                 }
@@ -2560,22 +2583,23 @@ impl Viewer {
                     );
                 });
             });
-            ui.spacing_mut().slider_width = (ui.available_width() - 78.0).max(24.0);
             let mut db = if clip.edits.volume <= 0.001 {
                 -36.0
             } else {
                 crate::waveform::linear_to_db(clip.edits.volume).clamp(-36.0, 6.0)
             };
-            if ui
-                .add(
-                    egui::Slider::new(&mut db, -36.0..=6.0)
-                        .step_by(0.2)
-                        .fixed_decimals(1)
-                        .suffix(" dB"),
-                )
-                .on_hover_text("Ganancia del clip en decibelios (-36 a +6 dB)")
-                .changed()
-            {
+            if thin_glow_slider(
+                ui,
+                "audio-clip-db",
+                &mut db,
+                -36.0..=6.0,
+                1,
+                Some(0.2),
+                " dB",
+                Some(0.0),
+                true,
+                "Ganancia del clip en decibelios (-36 a +6 dB)",
+            ) {
                 let next_vol = if db <= -35.8 {
                     0.0
                 } else {
@@ -2624,17 +2648,18 @@ impl Viewer {
             }
             let mut lim_db = clip.edits.limit_db.clamp(-24.0, 0.0);
             ui.label(RichText::new("Techo máximo").size(12.0).color(MUTED));
-            ui.spacing_mut().slider_width = (ui.available_width() - 78.0).max(48.0);
-            if ui
-                .add_enabled(
-                    lim_enabled,
-                    egui::Slider::new(&mut lim_db, -24.0..=0.0)
-                        .step_by(0.5)
-                        .fixed_decimals(1)
-                        .suffix(" dB"),
-                )
-                .changed()
-            {
+            if thin_glow_slider(
+                ui,
+                "audio-limit-db",
+                &mut lim_db,
+                -24.0..=0.0,
+                1,
+                Some(0.5),
+                " dB",
+                None,
+                lim_enabled,
+                "Techo máximo de decibelios del limitador",
+            ) {
                 if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
                     c.edits.limit_db = lim_db;
                 }
@@ -2703,13 +2728,17 @@ impl Viewer {
                     );
                 });
             });
-            let mut rev_slider = rev_pct;
-            ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(24.0);
-            if ui
-                .add(egui::Slider::new(&mut rev_slider, 0..=100).suffix("%"))
-                .on_hover_text("Añade reverberación estéreo al audio del clip (en vivo y al exportar)")
-                .changed()
-            {
+            let mut rev_slider = rev_pct as i32;
+            if thin_glow_slider_i32(
+                ui,
+                "audio-reverb",
+                &mut rev_slider,
+                0..=100,
+                "%",
+                None,
+                true,
+                "Añade reverberación estéreo al audio del clip (en vivo y al exportar)",
+            ) {
                 if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
                     c.edits.reverb_mix = rev_slider as f32 / 100.0;
                 }
@@ -2746,13 +2775,17 @@ impl Viewer {
                 );
             });
         });
-        ui.spacing_mut().slider_width = (ui.available_width() - 66.0).max(24.0);
-        let mut percent = (self.volume * 100.0).round() as u32;
-        if ui
-            .add(egui::Slider::new(&mut percent, 0..=100).suffix("%"))
-            .on_hover_text("Volumen general de previsualización")
-            .changed()
-        {
+        let mut percent = (self.volume * 100.0).round() as i32;
+        if thin_glow_slider_i32(
+            ui,
+            "audio-master-vol",
+            &mut percent,
+            0..=100,
+            "%",
+            None,
+            true,
+            "Volumen general de previsualización",
+        ) {
             self.volume = percent as f32 / 100.0;
         }
         if let Some(doc) = &self.document {
@@ -4717,31 +4750,222 @@ fn locked_panel_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     add_contents(&mut child);
 }
 
+#[allow(clippy::too_many_arguments)]
+fn thin_glow_slider(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    decimals: usize,
+    step: Option<f32>,
+    suffix: &str,
+    center_anchor: Option<f32>,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1e-6);
+    let mut v = (*value).clamp(min, max);
+    let mut changed = false;
+
+    let avail_w = ui.available_width().max(110.0);
+    let value_w = if suffix.len() > 2 { 64.0_f32 } else { 54.0_f32 };
+    let gap = 8.0_f32;
+    let track_box_w = (avail_w - value_w - gap).max(48.0);
+    let row_h = 22.0_f32;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let (track_rect, track_resp) = ui.allocate_exact_size(
+            egui::vec2(track_box_w, row_h),
+            if enabled {
+                Sense::click_and_drag()
+            } else {
+                Sense::hover()
+            },
+        );
+        let track_resp = track_resp.on_hover_text(tooltip);
+        if enabled && (track_resp.hovered() || track_resp.dragged()) {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+
+        let pad = 6.0_f32;
+        let x0 = track_rect.left() + pad;
+        let x1 = (track_rect.right() - pad).max(x0 + 1.0);
+        let cy = track_rect.center().y;
+
+        if enabled && (track_resp.dragged() || track_resp.clicked()) {
+            if let Some(pos) = track_resp.interact_pointer_pos() {
+                let frac = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                let mut next = min + frac * span;
+                if let Some(s) = step.filter(|s| *s > 0.0) {
+                    next = (next / s).round() * s;
+                }
+                v = next.clamp(min, max);
+                changed = true;
+            }
+        }
+
+        let to_x = |val: f32| -> f32 {
+            let f = ((val - min) / span).clamp(0.0, 1.0);
+            egui::lerp(x0..=x1, f)
+        };
+        let hx = to_x(v);
+        let active = enabled && (track_resp.hovered() || track_resp.dragged());
+        let p = ui.painter();
+
+        // Thin base hairline track
+        let base_rect = Rect::from_min_max(
+            egui::pos2(x0, cy - 0.9),
+            egui::pos2(x1, cy + 0.9),
+        );
+        p.rect_filled(
+            base_rect,
+            1.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 34 } else { 18 }),
+        );
+
+        // Optional subtle zero/center reference tick
+        if let Some(anchor_v) = center_anchor {
+            if anchor_v > min && anchor_v < max {
+                let ax = to_x(anchor_v);
+                p.line_segment(
+                    [egui::pos2(ax, cy - 4.0), egui::pos2(ax, cy + 4.0)],
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 65 } else { 30 }),
+                    ),
+                );
+            }
+        }
+
+        // Luminous active hairline with soft multi-layer glow
+        let anchor_x = center_anchor.map_or(x0, to_x);
+        let fx0 = anchor_x.min(hx);
+        let fx1 = anchor_x.max(hx);
+        if fx1 > fx0 + 0.5 {
+            if enabled {
+                p.rect_filled(
+                    Rect::from_min_max(egui::pos2(fx0, cy - 3.2), egui::pos2(fx1, cy + 3.2)),
+                    3.2,
+                    Color32::from_rgba_unmultiplied(88, 190, 255, if active { 72 } else { 42 }),
+                );
+                p.rect_filled(
+                    Rect::from_min_max(egui::pos2(fx0, cy - 1.6), egui::pos2(fx1, cy + 1.6)),
+                    1.6,
+                    Color32::from_rgba_unmultiplied(150, 224, 255, if active { 160 } else { 115 }),
+                );
+                p.rect_filled(
+                    Rect::from_min_max(egui::pos2(fx0, cy - 0.8), egui::pos2(fx1, cy + 0.8)),
+                    0.8,
+                    Color32::from_rgb(234, 247, 255),
+                );
+            } else {
+                p.rect_filled(
+                    Rect::from_min_max(egui::pos2(fx0, cy - 0.8), egui::pos2(fx1, cy + 0.8)),
+                    0.8,
+                    Color32::from_rgba_unmultiplied(140, 148, 162, 65),
+                );
+            }
+        }
+
+        // Glowing minimal pearl thumb
+        let center = egui::pos2(hx, cy);
+        if enabled {
+            let r = if active { 5.2_f32 } else { 4.2_f32 };
+            p.circle_filled(
+                center,
+                r + 3.4,
+                Color32::from_rgba_unmultiplied(112, 206, 255, if active { 78 } else { 44 }),
+            );
+            p.circle_filled(center, r, Color32::from_rgb(245, 250, 255));
+            p.circle_stroke(
+                center,
+                r,
+                Stroke::new(0.8_f32, Color32::from_rgb(156, 224, 255)),
+            );
+        } else {
+            p.circle_filled(center, 3.6, Color32::from_rgb(94, 100, 112));
+        }
+
+        // Compact editable numeric readout on the right (safe against idle rounding)
+        let mut dv_val = v;
+        let dv_speed = step.map_or_else(|| (span / 200.0).max(0.01), |s| s * 0.5);
+        let dv_resp = ui
+            .push_id(id_salt, |ui| {
+                ui.add_enabled(
+                    enabled,
+                    egui::DragValue::new(&mut dv_val)
+                        .range(range.clone())
+                        .speed(dv_speed)
+                        .fixed_decimals(decimals)
+                        .suffix(suffix),
+                )
+            })
+            .inner;
+        if enabled
+            && dv_resp.changed()
+            && (dv_resp.dragged() || dv_resp.has_focus() || dv_resp.lost_focus())
+        {
+            v = dv_val.clamp(min, max);
+            changed = true;
+        }
+    });
+
+    if changed {
+        *value = v;
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thin_glow_slider_i32(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    value: &mut i32,
+    range: std::ops::RangeInclusive<i32>,
+    suffix: &str,
+    center_anchor: Option<i32>,
+    enabled: bool,
+    tooltip: &str,
+) -> bool {
+    let mut fv = *value as f32;
+    let changed = thin_glow_slider(
+        ui,
+        id_salt,
+        &mut fv,
+        (*range.start() as f32)..=(*range.end() as f32),
+        0,
+        Some(1.0),
+        suffix,
+        center_anchor.map(|c| c as f32),
+        enabled,
+        tooltip,
+    );
+    if changed {
+        *value = (fv.round() as i32).clamp(*range.start(), *range.end());
+    }
+    changed
+}
+
 fn angle(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) -> bool {
     ui.label(RichText::new(label).size(12.0).color(MUTED));
-    ui.spacing_mut().slider_width = (ui.available_width() - 67.0).max(24.0);
-    let mut v = *value;
-    let resp = ui
-        .add(
-            egui::Slider::new(&mut v, range.clone())
-                .clamping(egui::SliderClamping::Edits)
-                .fixed_decimals(0)
-                .suffix("°"),
-        )
-        .on_hover_text(label);
-    ui.add_space(5.0);
-    if resp.changed()
-        && (resp.dragged()
-            || resp.clicked()
-            || resp.is_pointer_button_down_on()
-            || resp.has_focus()
-            || resp.lost_focus())
-    {
-        *value = v.clamp(*range.start(), *range.end());
-        true
-    } else {
-        false
-    }
+    let anchor = (*range.start() < 0.0 && *range.end() > 0.0).then_some(0.0);
+    let changed = thin_glow_slider(
+        ui,
+        ("angle", label),
+        value,
+        range,
+        0,
+        None,
+        "°",
+        anchor,
+        true,
+        label,
+    );
+    ui.add_space(4.0);
+    changed
 }
 
 fn property(ui: &mut Ui, label: &str, value: &str) {
