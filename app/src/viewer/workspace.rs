@@ -3318,7 +3318,7 @@ impl Viewer {
             let max_scroll = self.timeline_max_scroll() as f32;
             self.timeline_scroll = self.timeline_scroll.clamp(0.0, max_scroll);
 
-            // Auto-pan smoothly when dragging a clip, keyframe, or media near the left/right edges
+            // Auto-pan smoothly when dragging a clip, keyframe, media, or playhead near the left/right edges
             if matches!(
                 self.clip_drag,
                 Some(
@@ -3328,6 +3328,7 @@ impl Viewer {
                         | ClipDragMode::Keyframe { moved: true, .. }
                 )
             ) || self.dragging_media.is_some()
+                || self.scrub_time.is_some()
             {
                 if let Some(pointer) = ui.ctx().pointer_interact_pos().or(hover_pos) {
                     let edge = 36.0_f32;
@@ -3373,9 +3374,8 @@ impl Viewer {
             if let Some(pointer) = ruler_resp.interact_pointer_pos() {
                 let t = x_to_t(pointer.x).min(self.timeline_duration());
                 if ruler_resp.dragged() {
-                    self.scrub_time = Some(t);
-                    self.camera_free_look = false;
-                    self.sync_camera_at(t);
+                    let ctx_clone = ui.ctx().clone();
+                    self.request_live_scrub(t, &ctx_clone);
                 }
                 if ruler_resp.clicked() || ruler_resp.drag_stopped() {
                     pending_seek = Some(t);

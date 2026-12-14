@@ -34,7 +34,7 @@ pub struct Document {
     decoder: Option<Decoder>,
     decoder_lenses: [crate::projection::Lens; 2],
     decoder_next_frame: u32,
-    history: VecDeque<(u32, VideoFrame)>,
+    history: VecDeque<(u32, VideoFrame, u64)>,
     history_bytes: usize,
     deadline: Instant,
     audio: Option<Audio>,
@@ -199,9 +199,10 @@ impl Document {
         let wake = ctx.clone();
         let decoder = source.decoder(&path, clamped, move || wake.request_repaint())?;
         let first_frame = decoder.first()?;
+        let first_token = next_frame_token();
         let mut history = VecDeque::new();
         let bytes = first_frame.byte_size();
-        history.push_back((clamped, first_frame.clone()));
+        history.push_back((clamped, first_frame.clone(), first_token));
         let decoder_lenses = source.lenses;
         let clip = Clip {
             lenses: source.lenses,
@@ -224,7 +225,7 @@ impl Document {
             clip,
             source,
             frame: clamped,
-            frame_token: next_frame_token(),
+            frame_token: first_token,
             playing: false,
             seek_to: None,
             audio_error: None,
@@ -252,19 +253,30 @@ impl Document {
         self.frame.saturating_add(1) >= self.source.timing.frames || self.decoder.is_none()
     }
 
-    fn record_history(&mut self, frame_idx: u32, frame: &VideoFrame) {
-        if let Some(pos) = self.history.iter().position(|(f, _)| *f == frame_idx) {
-            if let Some((_, old)) = self.history.remove(pos) {
+    pub fn cached_frame(&self, frame: u32) -> Option<(&VideoFrame, u64)> {
+        if self.frame == frame {
+            return Some((&self.clip.frame, self.frame_token));
+        }
+        self.history
+            .iter()
+            .rev()
+            .find(|(f, _, _)| *f == frame)
+            .map(|(_, v, tok)| (v, *tok))
+    }
+
+    fn record_history(&mut self, frame_idx: u32, frame: &VideoFrame, token: u64) {
+        if let Some(pos) = self.history.iter().position(|(f, _, _)| *f == frame_idx) {
+            if let Some((_, old, _)) = self.history.remove(pos) {
                 self.history_bytes = self.history_bytes.saturating_sub(old.byte_size());
             }
         }
         let sz = frame.byte_size();
         while !self.history.is_empty() && self.history_bytes + sz > HISTORY_BUDGET_BYTES {
-            if let Some((_, evicted)) = self.history.pop_front() {
+            if let Some((_, evicted, _)) = self.history.pop_front() {
                 self.history_bytes = self.history_bytes.saturating_sub(evicted.byte_size());
             }
         }
-        self.history.push_back((frame_idx, frame.clone()));
+        self.history.push_back((frame_idx, frame.clone(), token));
         self.history_bytes += sz;
     }
 
@@ -291,7 +303,7 @@ impl Document {
 
     pub fn would_respawn_decoder(&self, frame: u32) -> bool {
         let frame = frame.min(self.source.timing.frames.saturating_sub(1));
-        if self.history.iter().any(|(f, _)| *f == frame) {
+        if self.history.iter().any(|(f, _, _)| *f == frame) {
             return false;
         }
         if !self.playing
@@ -319,17 +331,17 @@ impl Document {
         self.audio_error = None;
         self.drain_until = None;
 
-        if let Some(cached) = self
+        if let Some((cached, tok)) = self
             .history
             .iter()
             .rev()
-            .find(|(f, _)| *f == frame)
-            .map(|(_, v)| v.clone())
+            .find(|(f, _, _)| *f == frame)
+            .map(|(_, v, tok)| (v.clone(), *tok))
         {
             self.clip.lenses = self.source.lenses;
             self.clip.frame = cached;
             self.frame = frame;
-            self.frame_token = next_frame_token();
+            self.frame_token = tok;
             self.seek_to = None;
             if self.playing && self.decoder_next_frame != frame.saturating_add(1) {
                 let next = frame.saturating_add(1).min(self.source.timing.frames);
@@ -499,11 +511,12 @@ impl Document {
                 Ok(PollFrame::Ready(frame)) => {
                     let f_idx = self.decoder_next_frame;
                     self.decoder_next_frame += 1;
-                    self.record_history(f_idx, &frame);
+                    let tok = next_frame_token();
+                    self.record_history(f_idx, &frame, tok);
                     self.clip.lenses = self.decoder_lenses;
                     self.clip.frame = frame;
                     self.frame = f_idx;
-                    self.frame_token = next_frame_token();
+                    self.frame_token = tok;
                     changed = true;
                     if let Some(goal) = self.seek_to {
                         if f_idx >= goal {

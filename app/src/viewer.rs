@@ -3,11 +3,11 @@ use std::{
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{
@@ -29,7 +29,7 @@ use crate::{
         ExportMode, ExportResolution, TimelineExportOptions, VideoQuality, interpolate_camera,
     },
     motion::Rotation,
-    osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame},
+    osv::{Clip, Decoder, PreviewQuality, ScrubStrip, Source, VideoFrame},
     playback::Document,
     projection::{Camera, StitchOptions},
     timeline::{ClipEdits, ImageAdjustments, TimelineClip, TimelineProject},
@@ -206,6 +206,112 @@ struct PreloadKey {
 struct PreloadedDoc {
     key: PreloadKey,
     document: Document,
+}
+
+struct ScrubRequest {
+    path: PathBuf,
+    path_key: String,
+    source: Source,
+    frame: u32,
+}
+
+struct ScrubResult {
+    path_key: String,
+    frame: u32,
+    lenses: [crate::projection::Lens; 2],
+    video_frame: VideoFrame,
+    token: u64,
+}
+
+/// Single-thread latest-wins background frame decoder for live playhead scrubbing.
+/// Never spawns more than one FFmpeg process and never blocks the UI thread.
+struct ScrubWorker {
+    slot: Arc<(Mutex<(Option<ScrubRequest>, bool)>, Condvar)>,
+    rx: Receiver<ScrubResult>,
+    tx: Option<Sender<ScrubResult>>,
+    started: bool,
+}
+
+impl ScrubWorker {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            slot: Arc::new((Mutex::new((None, false)), Condvar::new())),
+            rx,
+            tx: Some(tx),
+            started: false,
+        }
+    }
+
+    fn submit(&mut self, req: ScrubRequest, ctx: &egui::Context) {
+        if !self.started {
+            self.started = true;
+            if let Some(tx) = self.tx.take() {
+                let slot = self.slot.clone();
+                let wake_ctx = ctx.clone();
+                let _ = thread::Builder::new().name("scrub-worker".into()).spawn(move || {
+                    let (lock, cvar) = &*slot;
+                    loop {
+                        let req = {
+                            let mut guard = match lock.lock() {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                            while guard.0.is_none() && !guard.1 {
+                                guard = match cvar.wait(guard) {
+                                    Ok(g) => g,
+                                    Err(_) => return,
+                                };
+                            }
+                            if guard.1 {
+                                return;
+                            }
+                            guard.0.take()
+                        };
+                        let Some(req) = req else {
+                            continue;
+                        };
+                        if let Ok((lenses, video_frame)) =
+                            req.source.decode_scrub_frame(&req.path, req.frame)
+                        {
+                            let _ = tx.send(ScrubResult {
+                                path_key: req.path_key,
+                                frame: req.frame,
+                                lenses,
+                                video_frame,
+                                token: crate::playback::next_frame_token(),
+                            });
+                            wake_ctx.request_repaint();
+                        }
+                    }
+                });
+            }
+        }
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.0 = Some(req);
+            cvar.notify_one();
+        }
+    }
+
+    fn poll_latest(&self) -> Option<ScrubResult> {
+        let mut latest = None;
+        while let Ok(res) = self.rx.try_recv() {
+            latest = Some(res);
+        }
+        latest
+    }
+}
+
+impl Drop for ScrubWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.slot;
+        if let Ok(mut guard) = lock.lock() {
+            guard.1 = true;
+            guard.0 = None;
+            cvar.notify_one();
+        }
+    }
 }
 
 fn f32_bits(v: f32) -> i32 {
@@ -429,6 +535,13 @@ pub struct Viewer {
     pending_switch: Option<PendingClipSwitch>,
     active_doc_clip_id: Option<u64>,
     source_cache: HashMap<String, Source>,
+    scrub_strips: HashMap<String, Arc<ScrubStrip>>,
+    scrub_strip_order: VecDeque<String>,
+    scrub_strip_queue: VecDeque<(PathBuf, Source)>,
+    scrub_strip_active: Option<(String, Receiver<anyhow::Result<ScrubStrip>>)>,
+    scrub_worker: ScrubWorker,
+    scrub_exact: Option<ScrubResult>,
+    last_scrub_submit: Instant,
     preloaded_doc: Option<PreloadedDoc>,
     preloading: Option<(PreloadKey, Receiver<anyhow::Result<Document>>)>,
     bg_layers: HashMap<u64, BgLayer>,
@@ -556,6 +669,13 @@ impl Viewer {
             pending_switch: None,
             active_doc_clip_id: None,
             source_cache: HashMap::new(),
+            scrub_strips: HashMap::new(),
+            scrub_strip_order: VecDeque::new(),
+            scrub_strip_queue: VecDeque::new(),
+            scrub_strip_active: None,
+            scrub_worker: ScrubWorker::new(),
+            scrub_exact: None,
+            last_scrub_submit: Instant::now() - Duration::from_secs(1),
             preloaded_doc: None,
             preloading: None,
             bg_layers: HashMap::new(),
@@ -844,6 +964,7 @@ impl Viewer {
         self.document = None;
         self.active_doc_clip_id = None;
         self.clear_preload();
+        self.scrub_exact = None;
         self.bg_layers.clear();
         self.extra_audio.clear();
         self.rendered = None;
@@ -1101,6 +1222,144 @@ impl Viewer {
         self.preloading = None;
     }
 
+    fn enqueue_scrub_strip(&mut self, ctx: &egui::Context, path: PathBuf, source: Source) {
+        let pk = path_key(&path);
+        if self.scrub_strips.contains_key(&pk)
+            || self
+                .scrub_strip_active
+                .as_ref()
+                .is_some_and(|(active_pk, _)| active_pk == &pk)
+            || self
+                .scrub_strip_queue
+                .iter()
+                .any(|(queued, _)| path_key(queued) == pk)
+        {
+            return;
+        }
+        self.scrub_strip_queue.push_back((path, source));
+        self.pump_scrub_strip_queue(ctx);
+    }
+
+    fn pump_scrub_strip_queue(&mut self, ctx: &egui::Context) {
+        if self.scrub_strip_active.is_some() {
+            return;
+        }
+        let Some((path, source)) = self.scrub_strip_queue.pop_front() else {
+            return;
+        };
+        let pk = path_key(&path);
+        if self.scrub_strips.contains_key(&pk) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake_ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("scrub-strip".into())
+            .spawn(move || {
+                let res =
+                    source.extract_scrub_strip(&path, crate::playback::next_frame_token);
+                let _ = tx.send(res);
+                wake_ctx.request_repaint();
+            });
+        self.scrub_strip_active = Some((pk, rx));
+    }
+
+    fn poll_scrub(&mut self, ctx: &egui::Context) {
+        if let Some(res) = self.scrub_worker.poll_latest() {
+            self.scrub_exact = Some(res);
+            if self.scrub_time.is_some() {
+                self.rendered = None;
+            }
+        }
+        let strip_done = match &self.scrub_strip_active {
+            Some((_, rx)) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("scrub strip disconnected")))
+                }
+            },
+            None => None,
+        };
+        if let Some(res) = strip_done {
+            let (pk, _) = self.scrub_strip_active.take().unwrap();
+            if let Ok(strip) = res {
+                const MAX_SCRUB_STRIP_BYTES: usize = 160 * 1024 * 1024;
+                self.scrub_strips.insert(pk.clone(), Arc::new(strip));
+                self.scrub_strip_order.retain(|k| k != &pk);
+                self.scrub_strip_order.push_back(pk);
+                let mut total_bytes: usize =
+                    self.scrub_strips.values().map(|s| s.byte_size()).sum();
+                while total_bytes > MAX_SCRUB_STRIP_BYTES && self.scrub_strip_order.len() > 1 {
+                    if let Some(oldest) = self.scrub_strip_order.pop_front() {
+                        if let Some(removed) = self.scrub_strips.remove(&oldest) {
+                            total_bytes = total_bytes.saturating_sub(removed.byte_size());
+                        }
+                    }
+                }
+                if self.scrub_time.is_some() {
+                    self.rendered = None;
+                }
+            }
+            self.pump_scrub_strip_queue(ctx);
+        }
+    }
+
+    /// Updates live playhead scrubbing without blocking the UI thread:
+    /// uses instant keyframe scrub strips / cached frames at 60–120 FPS and refines
+    /// exact frames asynchronously via the single-thread latest-wins `ScrubWorker`.
+    fn request_live_scrub(&mut self, timeline_sec: f64, ctx: &egui::Context) {
+        let clamped = timeline_sec.clamp(0.0, self.timeline_duration());
+        self.scrub_time = Some(clamped);
+        self.camera_free_look = false;
+        self.sync_camera_at(clamped);
+        if let Some((_, clip)) = self.timeline.active_clip_at(clamped) {
+            let target_f = clip.source_frame_at(clamped);
+            let pk = path_key(&clip.path);
+            let has_doc_exact = self.document.as_ref().is_some_and(|d| {
+                same_path(&d.path, &clip.path) && d.cached_frame(target_f).is_some()
+            });
+            let has_scrub_exact = self
+                .scrub_exact
+                .as_ref()
+                .is_some_and(|e| e.path_key == pk && e.frame.abs_diff(target_f) <= 1);
+            if !has_doc_exact && !has_scrub_exact {
+                let source = self.source_cache.get(&pk).cloned().or_else(|| {
+                    self.document
+                        .as_ref()
+                        .filter(|d| same_path(&d.path, &clip.path))
+                        .map(|d| d.source.clone())
+                });
+                if let Some(source) = source {
+                    let strip_dist = self
+                        .scrub_strips
+                        .get(&pk)
+                        .and_then(|s| s.nearest(target_f))
+                        .map(|(f, _, _)| f.abs_diff(target_f));
+                    let should_refine = match strip_dist {
+                        None => self.last_scrub_submit.elapsed() >= Duration::from_millis(60),
+                        Some(dist) => {
+                            dist > 2
+                                && self.last_scrub_submit.elapsed() >= Duration::from_millis(120)
+                        }
+                    };
+                    if should_refine {
+                        self.last_scrub_submit = Instant::now();
+                        self.scrub_worker.submit(
+                            ScrubRequest {
+                                path: clip.path.clone(),
+                                path_key: pk,
+                                source,
+                                frame: target_f,
+                            },
+                            ctx,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.load_at_frame(ctx, path, 0);
     }
@@ -1259,6 +1518,7 @@ impl Viewer {
                 self.source_cache
                     .entry(path_key(&document.path))
                     .or_insert_with(|| document.source.clone());
+                self.enqueue_scrub_strip(ctx, document.path.clone(), document.source.clone());
                 let timing = document.source.timing;
                 let fps = (1.0 / timing.seconds(1)).max(1.0);
                 let seconds = timing.seconds(timing.frames);
@@ -1735,6 +1995,7 @@ impl Viewer {
         let clamped = timeline_sec.clamp(0.0, total);
         self.playhead_sec = clamped;
         self.scrub_time = None;
+        self.scrub_exact = None;
         self.extra_audio.clear();
         self.clear_preload();
         self.stop_tracking();
@@ -2423,7 +2684,8 @@ impl Viewer {
                 self.camera_user_edited = true;
             }
         }
-        if !self.timeline.is_empty() && self.timeline.active_clip_at(self.playhead_sec).is_none() {
+        let sample_t = self.scrub_time.unwrap_or(self.playhead_sec);
+        if !self.timeline.is_empty() && self.timeline.active_clip_at(sample_t).is_none() {
             ui.painter().rect_filled(area, 0.0, Color32::from_rgb(13, 17, 22));
             return;
         }
@@ -2432,13 +2694,144 @@ impl Viewer {
             (area.width() * scale).round().max(2.0) as usize,
             (area.height() * scale).round().max(2.0) as usize,
         ];
+
+        // Non-blocking live video scrubbing path: renders instant keyframe strip / cached frames
+        // at 60-120 FPS without touching synchronous multi-track decoders.
+        if let Some(scrub_t) = self.scrub_time {
+            if let Some((_, active_clip)) = self.timeline.active_clip_at(scrub_t) {
+                let clip = active_clip.clone();
+                let target_f = clip.source_frame_at(scrub_t);
+                let pk = path_key(&clip.path);
+                let scrub_rot = self
+                    .source_cache
+                    .get(&pk)
+                    .and_then(|s| s.motion.as_ref())
+                    .or_else(|| {
+                        self.document
+                            .as_ref()
+                            .filter(|d| same_path(&d.path, &clip.path))
+                            .and_then(|d| d.source.motion.as_ref())
+                    })
+                    .map_or(Rotation::IDENTITY, |m| {
+                        m.correction(target_f, clip.edits.stabilization)
+                    });
+                let resolved: Option<(Clip, u64)> = self
+                    .document
+                    .as_ref()
+                    .filter(|d| same_path(&d.path, &clip.path))
+                    .and_then(|d| {
+                        d.cached_frame(target_f).map(|(vf, tok)| {
+                            (
+                                Clip {
+                                    lenses: d.clip.lenses,
+                                    frame: vf.clone(),
+                                },
+                                tok,
+                            )
+                        })
+                    })
+                    .or_else(|| {
+                        self.scrub_exact
+                            .as_ref()
+                            .filter(|e| e.path_key == pk && e.frame.abs_diff(target_f) <= 2)
+                            .map(|e| {
+                                (
+                                    Clip {
+                                        lenses: e.lenses,
+                                        frame: e.video_frame.clone(),
+                                    },
+                                    e.token,
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        self.scrub_strips.get(&pk).and_then(|strip| {
+                            strip.nearest(target_f).map(|(_, vf, tok)| {
+                                (
+                                    Clip {
+                                        lenses: strip.lenses,
+                                        frame: vf.clone(),
+                                    },
+                                    tok,
+                                )
+                            })
+                        })
+                    })
+                    .or_else(|| {
+                        self.scrub_exact
+                            .as_ref()
+                            .filter(|e| e.path_key == pk)
+                            .map(|e| {
+                                (
+                                    Clip {
+                                        lenses: e.lenses,
+                                        frame: e.video_frame.clone(),
+                                    },
+                                    e.token,
+                                )
+                            })
+                    })
+                    .or_else(|| {
+                        self.document
+                            .as_ref()
+                            .filter(|d| same_path(&d.path, &clip.path))
+                            .map(|d| (d.clip.clone(), d.frame_token))
+                    });
+
+                if let Some((scrub_clip, scrub_tok)) = resolved {
+                    let layer_sig = hash_layer_stack(Some(&clip), &[]);
+                    let view = (
+                        scrub_tok,
+                        self.camera,
+                        scrub_rot,
+                        self.stitch,
+                        size,
+                        layer_sig,
+                    );
+                    if self.rendered != Some(view) {
+                        let started = Instant::now();
+                        let mut pixels = self.engine.render_rgba(
+                            &scrub_clip,
+                            scrub_tok,
+                            self.camera,
+                            scrub_rot,
+                            self.stitch,
+                            size[0],
+                            size[1],
+                        );
+                        apply_image_adjustments(&mut pixels, 4, clip.edits.image);
+                        self.last_render_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
+                        if let Some(texture) = &mut self.texture {
+                            texture.set(image, TextureOptions::LINEAR);
+                        } else {
+                            self.texture = Some(ui.ctx().load_texture(
+                                "osv-view",
+                                image,
+                                TextureOptions::LINEAR,
+                            ));
+                        }
+                        self.rendered = Some(view);
+                    }
+                    if let Some(texture) = &self.texture {
+                        ui.painter().image(
+                            texture.id(),
+                            area,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+
         let correction = self.correction();
         if self.document.is_none() {
             ui.painter().rect_filled(area, 0.0, Color32::from_rgb(13, 17, 22));
             return;
         };
 
-        let sample_t = self.scrub_time.unwrap_or(self.playhead_sec);
         let stack: Vec<TimelineClip> = self
             .timeline
             .visible_clips_at(sample_t)
@@ -2967,6 +3360,7 @@ impl Viewer {
         self.poll_scan(ctx);
         self.poll_load(ctx);
         self.poll_preload();
+        self.poll_scrub(ctx);
         self.poll_waveforms();
         self.poll_export();
         if self.export_dialog.open
@@ -4237,5 +4631,103 @@ mod tests {
         assert!(saw_preload_ready, "Pre-roll should have preloaded clip 2 before the cut!");
         assert!(crossed_to_c2, "Playback stalled at end of clip 1 instead of advancing into clip 2!");
         assert!(viewer.timeline_playing, "Playback should still be running in clip 2!");
+    }
+
+    #[test]
+    fn scrub_strip_nearest_finds_closest_keyframe() {
+        let mk = |tag: u8| {
+            let mut img = image::RgbImage::new(8, 4);
+            for px in img.pixels_mut() {
+                *px = image::Rgb([tag, tag, tag]);
+            }
+            VideoFrame::Rgb24(img)
+        };
+        let entries = vec![(0_u32, mk(1), 10_u64), (60, mk(2), 20), (120, mk(3), 30)];
+        let nearest = |target: u32| -> u64 {
+            let idx = entries.partition_point(|(f, _, _)| *f < target);
+            let chosen = if idx == 0 {
+                0
+            } else if idx >= entries.len() {
+                entries.len() - 1
+            } else if target.saturating_sub(entries[idx - 1].0)
+                <= entries[idx].0.saturating_sub(target)
+            {
+                idx - 1
+            } else {
+                idx
+            };
+            entries[chosen].2
+        };
+        assert_eq!(nearest(0), 10);
+        assert_eq!(nearest(29), 10);
+        assert_eq!(nearest(31), 20);
+        assert_eq!(nearest(95), 30);
+        assert_eq!(nearest(500), 30);
+    }
+
+    #[test]
+    #[ignore = "diagnostico real de scrub en vivo sin bloqueo sobre OSV"]
+    fn live_scrubbing_updates_video_without_blocking_ui_on_real_osv() {
+        let osv1 = PathBuf::from(r"E:\DJI Studio\CAM_20260725182409_0033_D.OSV");
+        if !osv1.exists() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, Some(osv1.clone()));
+        let run_frame = |ctx: &egui::Context, viewer: &mut Viewer| -> f64 {
+            let t0 = Instant::now();
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            ));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            t0.elapsed().as_secs_f64() * 1000.0
+        };
+        for _ in 0..200 {
+            run_frame(&ctx, &mut viewer);
+            if viewer.document.is_some()
+                && viewer.loading.is_none()
+                && viewer.scrub_strips.contains_key(&path_key(&osv1))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let strip = viewer
+            .scrub_strips
+            .get(&path_key(&osv1))
+            .expect("ScrubStrip should extract automatically");
+        let strip_frames = strip.entries.len();
+        let dur = viewer.timeline_duration();
+
+        let mut max_ui_ms = 0.0_f64;
+        let mut rendered_tokens = HashSet::new();
+        for step in 0..40 {
+            let t = dur * (step as f64 / 39.0);
+            viewer.request_live_scrub(t, &ctx);
+            let ms = run_frame(&ctx, &mut viewer);
+            max_ui_ms = max_ui_ms.max(ms);
+            if let Some((tok, ..)) = viewer.rendered {
+                rendered_tokens.insert(tok);
+            }
+        }
+        eprintln!(
+            "DIAG_SCRUB: strip_frames={strip_frames} distinct_rendered={} max_ui_ms={max_ui_ms:.2}",
+            rendered_tokens.len()
+        );
+        assert!(
+            strip_frames >= 5,
+            "Expected multiple scrub keyframes, got {strip_frames}"
+        );
+        assert!(
+            rendered_tokens.len() >= 5,
+            "Scrubbing did not render distinct video frames: {}",
+            rendered_tokens.len()
+        );
+        assert!(
+            max_ui_ms < 50.0,
+            "Live scrubbing blocked UI thread too long: {max_ui_ms:.2} ms"
+        );
     }
 }

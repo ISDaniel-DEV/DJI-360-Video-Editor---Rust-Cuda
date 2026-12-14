@@ -204,6 +204,7 @@ impl VideoFrame {
     }
 }
 
+#[derive(Clone)]
 pub struct Clip {
     pub lenses: [Lens; 2],
     pub frame: VideoFrame,
@@ -335,7 +336,42 @@ pub struct Source {
     pub timing: Timing,
     pub has_audio: bool,
     pub motion: Option<Arc<Motion>>,
+    pub keyframes: Arc<Vec<u32>>,
     preview: (u32, u32),
+}
+
+pub struct ScrubStrip {
+    pub lenses: [Lens; 2],
+    /// Sorted list of `(source_frame, frame_pixels, frame_token)` sampled at keyframes.
+    pub entries: Vec<(u32, VideoFrame, u64)>,
+}
+
+impl ScrubStrip {
+    pub fn nearest(&self, target_frame: u32) -> Option<(u32, &VideoFrame, u64)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let idx = self.entries.partition_point(|(f, _, _)| *f < target_frame);
+        let chosen = if idx == 0 {
+            0
+        } else if idx >= self.entries.len() {
+            self.entries.len() - 1
+        } else {
+            let prev = self.entries[idx - 1].0;
+            let next = self.entries[idx].0;
+            if target_frame.saturating_sub(prev) <= next.saturating_sub(target_frame) {
+                idx - 1
+            } else {
+                idx
+            }
+        };
+        let (f, ref img, tok) = self.entries[chosen];
+        Some((f, img, tok))
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.entries.iter().map(|(_, f, _)| f.byte_size()).sum()
+    }
 }
 
 impl Source {
@@ -385,6 +421,7 @@ impl Source {
             timing: master.timing,
             has_audio,
             motion: motion.map(Arc::new),
+            keyframes: Arc::new(master.keyframes),
             preview: master.dimensions,
         };
         source.set_preview_quality(quality);
@@ -413,6 +450,242 @@ impl Source {
         wake: impl Fn() + Send + 'static,
     ) -> Result<Decoder> {
         Decoder::start(path, self.preview, self.timing, first, wake)
+    }
+
+    fn scaled_lenses_for(&self, max_dim: u32) -> ((u32, u32), [Lens; 2]) {
+        let (width, height) = self.raw_dimensions;
+        let scale = (f64::from(max_dim) / f64::from(width.max(height))).min(1.0);
+        let dims = (
+            ((f64::from(width) * scale / 2.0).round() as u32 * 2).max(2),
+            ((f64::from(height) * scale / 2.0).round() as u32 * 2).max(2),
+        );
+        let mut lenses = self.raw_lenses.clone();
+        for lens in &mut lenses {
+            lens.resize(dims);
+        }
+        (dims, lenses)
+    }
+
+    /// Extracts a compact keyframe scrub strip (`<= 96` frames, `384x384` per lens NV12) in a single
+    /// `-skip_frame nokey` FFmpeg pass so dragging the playhead renders live 360° video at 60–120 FPS.
+    pub fn extract_scrub_strip(
+        &self,
+        path: &Path,
+        alloc_token: impl Fn() -> u64,
+    ) -> Result<ScrubStrip> {
+        const MAX_SCRUB_FRAMES: usize = 96;
+        let ((width, height), lenses) = self.scaled_lenses_for(384);
+        let kf_count = self.keyframes.len();
+        let stride = if kf_count > MAX_SCRUB_FRAMES {
+            kf_count.div_ceil(MAX_SCRUB_FRAMES)
+        } else {
+            1
+        };
+        let use_cuda = cuda_decode_supported();
+        let select_prefix = if stride > 1 {
+            format!("select='not(mod(n\\,{stride}))',")
+        } else {
+            String::new()
+        };
+        let filters = if use_cuda {
+            format!(
+                "[0:v:1]{select_prefix}scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[m];\
+                 [0:v:0]{select_prefix}scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[s];\
+                 [m][s]hstack=shortest=1[out]"
+            )
+        } else {
+            format!(
+                "[0:v:1]{select_prefix}scale={width}:{height}:flags=fast_bilinear,format=nv12[m];\
+                 [0:v:0]{select_prefix}scale={width}:{height}:flags=fast_bilinear,format=nv12[s];\
+                 [m][s]hstack=shortest=1[out]"
+            )
+        };
+        let mut command = Command::new(find_ffmpeg());
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-noautorotate",
+            "-threads",
+            if use_cuda { "2" } else { "1" },
+            "-filter_complex_threads",
+            "1",
+        ]);
+        if use_cuda {
+            command.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        } else {
+            command.args(["-hwaccel", "auto"]);
+        }
+        command
+            .args(["-skip_frame", "nokey", "-i"])
+            .arg(path)
+            .args([
+                "-filter_complex",
+                &filters,
+                "-map",
+                "[out]",
+                "-fps_mode",
+                "passthrough",
+                "-an",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().context("No se pudo iniciar FFmpeg para scrub")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("FFmpeg no expuso salida para scrub")?;
+        let frame_w = width * 2;
+        let byte_len = frame_w as usize * height as usize * 3 / 2;
+        let mut raw_frames: Vec<VideoFrame> = Vec::with_capacity(MAX_SCRUB_FRAMES.min(kf_count.max(16)));
+        loop {
+            if raw_frames.len() >= MAX_SCRUB_FRAMES + 4 {
+                break;
+            }
+            let mut pixels = vec![0_u8; byte_len];
+            match stdout.read_exact(&mut pixels) {
+                Ok(()) => {
+                    raw_frames.push(VideoFrame::Nv12(Nv12Frame {
+                        width: frame_w,
+                        height,
+                        buf: Arc::new(Nv12Buffer {
+                            data: pixels,
+                            pool: None,
+                        }),
+                    }));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        ensure!(!raw_frames.is_empty(), "No se extrajeron fotogramas clave de scrub");
+
+        let total_frames = self.timing.frames.max(1);
+        let n = raw_frames.len();
+        let sampled_kfs: Vec<u32> = if !self.keyframes.is_empty() {
+            self.keyframes.iter().step_by(stride).copied().collect()
+        } else {
+            Vec::new()
+        };
+        let mut entries = Vec::with_capacity(n);
+        for (i, frame) in raw_frames.into_iter().enumerate() {
+            let f_idx = if sampled_kfs.len() == n {
+                sampled_kfs[i]
+            } else if i < sampled_kfs.len() && sampled_kfs.len().abs_diff(n) <= 2 {
+                sampled_kfs[i]
+            } else if n <= 1 {
+                0
+            } else {
+                ((i as u64 * u64::from(total_frames - 1)) / (n as u64 - 1)) as u32
+            };
+            entries.push((f_idx.min(total_frames - 1), frame, alloc_token()));
+        }
+        entries.sort_by_key(|(f, _, _)| *f);
+        Ok(ScrubStrip { lenses, entries })
+    }
+
+    /// Decodes a single low-res proxy frame (`480x480` per lens NV12) for exact-frame scrub refinement.
+    pub fn decode_scrub_frame(&self, path: &Path, frame: u32) -> Result<([Lens; 2], VideoFrame)> {
+        let clamped = frame.min(self.timing.frames.saturating_sub(1));
+        let ((width, height), lenses) = self.scaled_lenses_for(480);
+        let use_cuda = cuda_decode_supported();
+        let filters = if use_cuda {
+            format!(
+                "[0:v:1]scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[m];\
+                 [0:v:0]scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[s];\
+                 [m][s]hstack=shortest=1[out]"
+            )
+        } else {
+            format!(
+                "[0:v:1]scale={width}:{height}:flags=fast_bilinear,format=nv12[m];\
+                 [0:v:0]scale={width}:{height}:flags=fast_bilinear,format=nv12[s];\
+                 [m][s]hstack=shortest=1[out]"
+            )
+        };
+        let seek = if clamped == 0 {
+            0.0
+        } else {
+            self.timing.seconds(clamped) - self.timing.seconds(1) * 0.5
+        };
+        let mut command = Command::new(find_ffmpeg());
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-noautorotate",
+            "-threads",
+            if use_cuda { "2" } else { "1" },
+            "-filter_complex_threads",
+            "1",
+        ]);
+        if use_cuda {
+            command.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        } else {
+            command.args(["-hwaccel", "auto"]);
+        }
+        if seek > 0.0 {
+            command.args(["-ss", &format!("{seek:.6}")]);
+        }
+        command
+            .arg("-i")
+            .arg(path)
+            .args([
+                "-filter_complex",
+                &filters,
+                "-map",
+                "[out]",
+                "-frames:v",
+                "1",
+                "-an",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().context("No se pudo iniciar FFmpeg para scrub puntual")?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("FFmpeg no expuso salida para scrub puntual")?;
+        let frame_w = width * 2;
+        let byte_len = frame_w as usize * height as usize * 3 / 2;
+        let mut pixels = vec![0_u8; byte_len];
+        let res = stdout.read_exact(&mut pixels);
+        let _ = child.kill();
+        let _ = child.wait();
+        res.context("No se pudo decodificar el fotograma de scrub")?;
+        Ok((
+            lenses,
+            VideoFrame::Nv12(Nv12Frame {
+                width: frame_w,
+                height,
+                buf: Arc::new(Nv12Buffer {
+                    data: pixels,
+                    pool: None,
+                }),
+            }),
+        ))
     }
 }
 
@@ -937,6 +1210,7 @@ struct VideoTrack {
     dimensions: (u32, u32),
     timing: Timing,
     edit: Vec<u8>,
+    keyframes: Vec<u32>,
 }
 
 fn video_track(file: &mut File, track: Atom, mdia: Atom, tables: Atom) -> Result<VideoTrack> {
@@ -1020,6 +1294,23 @@ fn video_track(file: &mut File, track: Atom, mdia: Atom, tables: Atom) -> Result
         edit.resize(len as usize, 0);
         file.read_exact(&mut edit)?;
     }
+    let mut keyframes = Vec::new();
+    if let Some(stss) = tables
+        .children(file)?
+        .into_iter()
+        .find(|atom| &atom.kind == b"stss")
+    {
+        stss.seek(file, 4, 4)?;
+        let count = read_u32(file)? as usize;
+        keyframes.reserve(count.min(4096));
+        for _ in 0..count {
+            let sample_1based = read_u32(file)?;
+            if sample_1based > 0 {
+                keyframes.push(sample_1based - 1);
+            }
+        }
+    }
+
     Ok(VideoTrack {
         dimensions,
         timing: Timing {
@@ -1028,6 +1319,7 @@ fn video_track(file: &mut File, track: Atom, mdia: Atom, tables: Atom) -> Result
             ticks,
         },
         edit,
+        keyframes,
     })
 }
 
