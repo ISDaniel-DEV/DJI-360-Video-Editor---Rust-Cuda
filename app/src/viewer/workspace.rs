@@ -3774,6 +3774,34 @@ impl Viewer {
             if icon_button(ui, enabled, "Fin de línea", Control::End).clicked() {
                 target = Some((duration - 0.01).max(0.0));
             }
+            if playing && self.playback_speed > 1.05 {
+                let speed_lbl = format!("{}x", self.playback_speed.round() as u32);
+                let speed_btn = egui::Button::new(
+                    RichText::new(speed_lbl)
+                        .size(11.0)
+                        .strong()
+                        .color(VIEWPORT),
+                )
+                .min_size(egui::vec2(30.0, 22.0))
+                .corner_radius(11.0)
+                .fill(SIGNAL)
+                .stroke(Stroke::NONE);
+                let speed_resp = ui
+                    .add(speed_btn)
+                    .on_hover_text("Velocidad de reproducción · Pulsa L para cambiar (1x→2x→4x→8x→1x) · Clic para volver a 1x");
+                amber_glow_rect(
+                    ui.painter(),
+                    speed_resp.rect,
+                    11.0,
+                    if speed_resp.hovered() { 1.4 } else { 0.95 },
+                );
+                if speed_resp.clicked() {
+                    self.playback_speed = 1.0;
+                    if let Some(doc) = &mut self.document {
+                        doc.reset_playback_clock();
+                    }
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let active_kf = self
                     .playhead_clip()
@@ -3926,6 +3954,21 @@ impl Viewer {
             .clicked()
             {
                 self.timeline.add_track();
+            }
+            let snap_tip = if self.timeline_snap_enabled {
+                "Imán de ajuste activado (N) · Mantén Alt al arrastrar para desactivar temporalmente"
+            } else {
+                "Imán de ajuste desactivado (N) · Actívalo para alinear bordes y cabezal entre pistas"
+            };
+            if timeline_tool_button(
+                ui,
+                true,
+                snap_tip,
+                TimelineToolIcon::Snap(self.timeline_snap_enabled),
+            )
+            .clicked()
+            {
+                self.timeline_snap_enabled = !self.timeline_snap_enabled;
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4156,6 +4199,10 @@ impl Viewer {
         let t_to_x = |t: f64| -> f32 {
             lane_left + ((t - view_start) * px_per_sec) as f32
         };
+        let alt_down = ui.ctx().input(|i| i.modifiers.alt);
+        let snap_active = self.timeline_snap_enabled && !alt_down;
+        let snap_thresh_sec = if snap_active { 9.0 / px_per_sec } else { 0.0 };
+        let mut active_snap_line: Option<f64> = None;
 
         // Sticky ruler background, live timecode header, ruler ticks & scrubbing interaction
         let ruler_rect = Rect::from_min_max(
@@ -4171,8 +4218,19 @@ impl Viewer {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if let Some(pointer) = ruler_resp.interact_pointer_pos() {
-            let t = x_to_t(pointer.x).min(self.timeline_duration());
+            let raw_t = x_to_t(pointer.x).min(self.timeline_duration());
+            let (t, snapped) = if snap_active {
+                let targets = self.timeline.snap_targets(None, None);
+                let (st, guide) =
+                    crate::timeline::snap_single_time(raw_t, &targets, snap_thresh_sec);
+                (st.min(self.timeline_duration()), guide)
+            } else {
+                (raw_t, None)
+            };
             if ruler_resp.dragged() {
+                if snapped.is_some() {
+                    active_snap_line = snapped;
+                }
                 let ctx_clone = ui.ctx().clone();
                 self.request_live_scrub(t, &ctx_clone);
             }
@@ -4381,6 +4439,18 @@ impl Viewer {
                                 let raw_t = x_to_t(hover.x);
                                 let preview_t = if is_main {
                                     self.timeline.main_track_slot_time(raw_t, None)
+                                } else if snap_active {
+                                    let targets = self.timeline.snap_targets(None, Some(self.playhead_sec));
+                                    let (st, guide) = crate::timeline::snap_clip_range(
+                                        raw_t,
+                                        item.seconds,
+                                        &targets,
+                                        snap_thresh_sec,
+                                    );
+                                    if guide.is_some() {
+                                        active_snap_line = guide;
+                                    }
+                                    st
                                 } else {
                                     raw_t
                                 };
@@ -4405,7 +4475,8 @@ impl Viewer {
                                     );
                                 }
                                 if ui.ctx().input(|i| i.pointer.any_released()) {
-                                    drop_media_request = Some((media_idx, track_idx, raw_t));
+                                    let drop_t = if is_main { raw_t } else { preview_t };
+                                    drop_media_request = Some((media_idx, track_idx, drop_t));
                                 }
                             }
                         }
@@ -4438,7 +4509,22 @@ impl Viewer {
                             SIGNAL,
                         );
                         if let Some(item) = self.media.get(media_idx) {
-                            let drop_t = x_to_t(hover.x);
+                            let raw_t = x_to_t(hover.x);
+                            let drop_t = if snap_active {
+                                let targets = self.timeline.snap_targets(None, Some(self.playhead_sec));
+                                let (st, guide) = crate::timeline::snap_clip_range(
+                                    raw_t,
+                                    item.seconds,
+                                    &targets,
+                                    snap_thresh_sec,
+                                );
+                                if guide.is_some() {
+                                    active_snap_line = guide;
+                                }
+                                st
+                            } else {
+                                raw_t
+                            };
                             let gx0 = t_to_x(drop_t).max(highlight.left());
                             let gx1 = t_to_x(drop_t + item.seconds).min(highlight.right());
                             if gx1 > gx0 + 2.0 {
@@ -5008,13 +5094,39 @@ impl Viewer {
                     let t = x_to_t(pointer.x);
                     match drag {
                         ClipDragMode::TrimLeft { clip_id } => {
+                            let trim_t = if snap_active {
+                                let targets = self
+                                    .timeline
+                                    .snap_targets(Some(clip_id), Some(self.playhead_sec));
+                                let (st, guide) =
+                                    crate::timeline::snap_single_time(t, &targets, snap_thresh_sec);
+                                if guide.is_some() {
+                                    active_snap_line = guide;
+                                }
+                                st
+                            } else {
+                                t
+                            };
                             if let Some((_, _, c)) = self.timeline.find_clip_mut(clip_id) {
-                                c.trim_left_to(t);
+                                c.trim_left_to(trim_t);
                             }
                             self.rendered = None;
                         }
                         ClipDragMode::TrimRight { clip_id } => {
-                            self.timeline.trim_clip_right(clip_id, t);
+                            let trim_t = if snap_active {
+                                let targets = self
+                                    .timeline
+                                    .snap_targets(Some(clip_id), Some(self.playhead_sec));
+                                let (st, guide) =
+                                    crate::timeline::snap_single_time(t, &targets, snap_thresh_sec);
+                                if guide.is_some() {
+                                    active_snap_line = guide;
+                                }
+                                st
+                            } else {
+                                t
+                            };
+                            self.timeline.trim_clip_right(clip_id, trim_t);
                             self.rendered = None;
                         }
                         ClipDragMode::Volume { clip_id, top, bot } => {
@@ -5062,9 +5174,42 @@ impl Viewer {
                             clip_id,
                             grab_offset_sec,
                         } => {
-                            let new_start = (t - grab_offset_sec).max(0.0);
+                            let raw_start = (t - grab_offset_sec).max(0.0);
+                            let clip_dur = self
+                                .timeline
+                                .find_clip(clip_id)
+                                .map_or(0.0, |(_, _, c)| c.duration());
                             let in_x = pointer.x >= lane_left - 24.0 && pointer.x <= lane_left + visible_w + 24.0;
                             let top_hit = in_x && pointer.y < first_lane_top && pointer.y >= rect.top() - 28.0;
+                            let target_track = if top_hit {
+                                usize::MAX
+                            } else {
+                                lane_rects
+                                    .iter()
+                                    .find(|(_, lr)| pointer.y >= lr.top() && pointer.y <= lr.bottom())
+                                    .map(|(ti, _)| *ti)
+                                    .or_else(|| self.timeline.find_clip(clip_id).map(|(ti, _, _)| ti))
+                                    .unwrap_or(0)
+                            };
+                            let allow_snap = snap_active
+                                && (top_hit || !crate::timeline::TimelineProject::is_main_track(target_track));
+                            let new_start = if allow_snap {
+                                let targets = self
+                                    .timeline
+                                    .snap_targets(Some(clip_id), Some(self.playhead_sec));
+                                let (st, guide) = crate::timeline::snap_clip_range(
+                                    raw_start,
+                                    clip_dur,
+                                    &targets,
+                                    snap_thresh_sec,
+                                );
+                                if guide.is_some() {
+                                    active_snap_line = guide;
+                                }
+                                st
+                            } else {
+                                raw_start
+                            };
                             if top_hit {
                                 let highlight = Rect::from_min_max(
                                     egui::pos2(lane_left, first_lane_top - 22.0),
@@ -5080,9 +5225,9 @@ impl Viewer {
                                     FontId::proportional(11.5),
                                     SIGNAL,
                                 );
-                                if let Some((_, _, clip)) = self.timeline.find_clip(clip_id) {
+                                if clip_dur > 0.0 {
                                     let gx0 = t_to_x(new_start).max(highlight.left());
-                                    let gx1 = t_to_x(new_start + clip.duration()).min(highlight.right());
+                                    let gx1 = t_to_x(new_start + clip_dur).min(highlight.right());
                                     if gx1 > gx0 + 2.0 {
                                         let ghost = Rect::from_min_max(
                                             egui::pos2(gx0, highlight.top() + 2.0),
@@ -5104,12 +5249,6 @@ impl Viewer {
                                     self.rendered = None;
                                 }
                             } else {
-                                let target_track = lane_rects
-                                    .iter()
-                                    .find(|(_, lr)| pointer.y >= lr.top() && pointer.y <= lr.bottom())
-                                    .map(|(ti, _)| *ti)
-                                    .or_else(|| self.timeline.find_clip(clip_id).map(|(ti, _, _)| ti))
-                                    .unwrap_or(0);
                                 let slot_t = if crate::timeline::TimelineProject::is_main_track(target_track) {
                                     t.max(0.0)
                                 } else {
@@ -5265,6 +5404,30 @@ impl Viewer {
                     }
                 }
                 ui.ctx().request_repaint();
+            }
+
+            // Magnetic snap guide line spanning all tracks when aligned to an edge or playhead
+            if let Some(snap_t) = active_snap_line {
+                let sx = t_to_x(snap_t);
+                if sx >= lane_left && sx <= lane_left + visible_w {
+                    let guide_col = Color32::from_rgb(122, 214, 255);
+                    painter.line_segment(
+                        [egui::pos2(sx, rect.top()), egui::pos2(sx, rect.bottom())],
+                        Stroke::new(4.5_f32, Color32::from_rgba_unmultiplied(122, 214, 255, 28)),
+                    );
+                    painter.line_segment(
+                        [egui::pos2(sx, rect.top()), egui::pos2(sx, rect.bottom())],
+                        Stroke::new(1.25_f32, guide_col),
+                    );
+                    let rp_snap = ui.painter_at(ruler_row_rect);
+                    rp_snap.line_segment(
+                        [
+                            egui::pos2(sx, ruler_rect.top() + 4.0),
+                            egui::pos2(sx, ruler_rect.bottom()),
+                        ],
+                        Stroke::new(1.25_f32, guide_col),
+                    );
+                }
             }
 
             // Playhead vertical line spanning all scrolled tracks seamlessly below the pinned ruler
@@ -6765,6 +6928,7 @@ enum TimelineToolIcon {
     TrimRight,
     Delete,
     AddTrack,
+    Snap(bool),
     ZoomOut,
     ZoomIn,
 }
@@ -6792,7 +6956,24 @@ fn timeline_tool_button(
     let painter = ui.painter();
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
-    if pressed {
+    let snap_on = matches!(icon, TimelineToolIcon::Snap(true));
+    if snap_on {
+        amber_glow_rect(painter, rect, 6.0, if hovered { 1.2 } else { 0.8 });
+        painter.rect_filled(
+            rect,
+            6.0,
+            Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 26),
+        );
+        painter.rect_stroke(
+            rect,
+            6.0,
+            Stroke::new(
+                0.8_f32,
+                Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 95),
+            ),
+            StrokeKind::Inside,
+        );
+    } else if pressed {
         painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
     } else if hovered {
         painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
@@ -6802,6 +6983,8 @@ fn timeline_tool_button(
 
     let fg = if !enabled {
         Color32::from_rgb(84, 89, 100)
+    } else if snap_on {
+        SIGNAL
     } else if hovered || pressed {
         Color32::from_rgb(245, 247, 252)
     } else {
@@ -6945,6 +7128,29 @@ fn timeline_tool_button(
             painter.line_segment(
                 [plus - egui::vec2(0.0, 2.2), plus + egui::vec2(0.0, 2.2)],
                 thin,
+            );
+        }
+        TimelineToolIcon::Snap(_) => {
+            // Crisp U-shaped magnet icon with pole tips
+            let r = 4.2_f32;
+            let cy = 0.8_f32;
+            let mut u_pts = Vec::with_capacity(18);
+            u_pts.push(p + egui::vec2(-r, -5.0));
+            u_pts.push(p + egui::vec2(-r, cy));
+            for i in 1..=12 {
+                let a = std::f32::consts::PI - std::f32::consts::PI * (i as f32 / 12.0);
+                u_pts.push(p + egui::vec2(r * a.cos(), cy + r * a.sin()));
+            }
+            u_pts.push(p + egui::vec2(r, -5.0));
+            painter.add(Shape::line(u_pts, stroke));
+            let tip_st = Stroke::new(1.4_f32, fg);
+            painter.line_segment(
+                [p + egui::vec2(-r - 1.2, -2.5), p + egui::vec2(-r + 1.2, -2.5)],
+                tip_st,
+            );
+            painter.line_segment(
+                [p + egui::vec2(r - 1.2, -2.5), p + egui::vec2(r + 1.2, -2.5)],
+                tip_st,
             );
         }
         TimelineToolIcon::ZoomOut => {

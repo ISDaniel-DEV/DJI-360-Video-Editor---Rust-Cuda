@@ -582,6 +582,8 @@ pub struct Viewer {
     scrub_time: Option<f64>,
     playhead_sec: f64,
     timeline_playing: bool,
+    playback_speed: f64,
+    timeline_snap_enabled: bool,
     last_gap_tick: Instant,
     timeline: TimelineProject,
     selected_clip_id: Option<u64>,
@@ -724,6 +726,8 @@ impl Viewer {
             scrub_time: None,
             playhead_sec: 0.0,
             timeline_playing: false,
+            playback_speed: 1.0,
+            timeline_snap_enabled: true,
             last_gap_tick: Instant::now(),
             timeline: TimelineProject::new(),
             selected_clip_id: None,
@@ -2166,6 +2170,7 @@ impl Viewer {
         }
         if self.timeline_playing {
             self.timeline_playing = false;
+            self.playback_speed = 1.0;
             self.extra_audio.clear();
             self.clear_preload();
             if let Some(doc) = &mut self.document {
@@ -2181,6 +2186,7 @@ impl Viewer {
         if self.playhead_sec >= total - 0.02 {
             self.playhead_sec = 0.0;
         }
+        self.playback_speed = 1.0;
         self.camera_free_look = false;
         self.sync_camera_to_playhead();
         self.rendered = None;
@@ -2192,6 +2198,37 @@ impl Viewer {
             self.ensure_clip_loaded(&clip, frame, true, ctx);
         } else if let Some(doc) = &mut self.document {
             doc.pause();
+        }
+        ctx.request_repaint();
+    }
+
+    /// Shuttle fast-forward (`L` key):
+    /// - When paused: starts playback at 1x.
+    /// - When playing: cycles playback speed `1x -> 2x -> 4x -> 8x -> 1x`.
+    fn press_shuttle_fast_forward(&mut self, ctx: &egui::Context) {
+        if !self.timeline_playing {
+            if self.loading.is_some() {
+                return;
+            }
+            self.playback_speed = 1.0;
+            self.toggle_playback(ctx);
+            return;
+        }
+        self.playback_speed = if self.playback_speed < 1.5 {
+            2.0
+        } else if self.playback_speed < 3.0 {
+            4.0
+        } else if self.playback_speed < 6.0 {
+            8.0
+        } else {
+            1.0
+        };
+        if self.playback_speed > 1.05 {
+            self.extra_audio.clear();
+        }
+        self.last_gap_tick = Instant::now();
+        if let Some(doc) = &mut self.document {
+            doc.reset_playback_clock();
         }
         ctx.request_repaint();
     }
@@ -2225,10 +2262,21 @@ impl Viewer {
             .map_or(0.0, |c| c.edits.reverb_mix)
             .clamp(0.0, 1.0);
 
-        let tick_res = self
-            .document
-            .as_mut()
-            .map(|doc| doc.tick(ctx, self.scrub_time.is_some(), volume, limit_ceiling, reverb_mix));
+        let speed = if self.timeline_playing {
+            self.playback_speed.clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        let tick_res = self.document.as_mut().map(|doc| {
+            doc.tick(
+                ctx,
+                self.scrub_time.is_some(),
+                volume,
+                limit_ceiling,
+                reverb_mix,
+                speed,
+            )
+        });
         if let Some(res) = tick_res {
             match res {
                 Ok(true) => {
@@ -2248,6 +2296,7 @@ impl Viewer {
                             if tl_t >= clip.timeline_end() - 1e-4 && tl_t >= total - 1e-4 {
                                 self.playhead_sec = total;
                                 self.timeline_playing = false;
+                                self.playback_speed = 1.0;
                                 if let Some(doc) = &mut self.document {
                                     doc.pause();
                                 }
@@ -2279,6 +2328,7 @@ impl Viewer {
                 Ok(false) => {}
                 Err(error) => {
                     self.timeline_playing = false;
+                    self.playback_speed = 1.0;
                     self.clear_preload();
                     self.error = Some(format!("{error:#}"));
                 }
@@ -2304,6 +2354,7 @@ impl Viewer {
                     if end_t >= total - 1e-4 {
                         self.playhead_sec = total;
                         self.timeline_playing = false;
+                        self.playback_speed = 1.0;
                         self.clear_preload();
                     } else {
                         self.playhead_sec = end_t;
@@ -2351,11 +2402,12 @@ impl Viewer {
             let now = Instant::now();
             let dt = (now - self.last_gap_tick).as_secs_f64().min(0.1);
             self.last_gap_tick = now;
-            self.playhead_sec += dt;
+            self.playhead_sec += dt * self.playback_speed.clamp(1.0, 8.0);
             let total = self.timeline_duration();
             if self.playhead_sec >= total {
                 self.playhead_sec = total;
                 self.timeline_playing = false;
+                self.playback_speed = 1.0;
                 self.clear_preload();
             } else if let Some((_, next_clip)) = self.timeline.active_clip_at(self.playhead_sec) {
                 let nc = next_clip.clone();
@@ -2374,7 +2426,11 @@ impl Viewer {
 
     /// Mixes audio from all additional overlapping unmuted tracks simultaneously during live playback.
     fn sync_extra_audio(&mut self) {
-        if !self.timeline_playing || self.scrub_time.is_some() || self.loading.is_some() {
+        if !self.timeline_playing
+            || self.playback_speed > 1.05
+            || self.scrub_time.is_some()
+            || self.loading.is_some()
+        {
             self.extra_audio.clear();
             return;
         }
@@ -3562,6 +3618,8 @@ impl Viewer {
             let mut do_trim_end = false;
             let mut do_delete = false;
             let mut do_keyframe = false;
+            let mut do_shuttle_l = false;
+            let mut do_toggle_snap = false;
             let mut time_step = 0.0_f64;
             let mut step_wait: Option<std::time::Duration> = None;
             ctx.input(|input| {
@@ -3570,6 +3628,12 @@ impl Viewer {
                 if plain && input.key_pressed(Key::R) {
                     self.camera = Camera::default();
                     self.camera_user_edited = true;
+                }
+                if plain && input.key_pressed(Key::L) {
+                    do_shuttle_l = true;
+                }
+                if plain && input.key_pressed(Key::N) {
+                    do_toggle_snap = true;
                 }
                 if plain && input.key_pressed(Key::K) {
                     do_keyframe = true;
@@ -3632,6 +3696,12 @@ impl Viewer {
             }
             if time_step != 0.0 {
                 self.step_time(time_step, ctx);
+            }
+            if do_shuttle_l {
+                self.press_shuttle_fast_forward(ctx);
+            }
+            if do_toggle_snap {
+                self.timeline_snap_enabled = !self.timeline_snap_enabled;
             }
             if do_keyframe {
                 self.add_or_update_keyframe_at_playhead();
@@ -5155,5 +5225,69 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn shuttle_l_cycles_playback_speed_and_resets_on_pause() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        // Place clip on overlay track V2 at 5..25s so playhead at 0s plays cleanly without hitting disk
+        let _ = viewer
+            .timeline
+            .add_clip(1, PathBuf::from("clip.osv"), 20.0, 600, 30.0, Some(5.0))
+            .unwrap();
+        assert!(!viewer.timeline_playing);
+        assert!((viewer.playback_speed - 1.0).abs() < 1e-6);
+        assert!(viewer.timeline_snap_enabled);
+
+        let press_key = |ctx: &egui::Context, viewer: &mut Viewer, key: egui::Key| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            ));
+            raw.events.push(egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        };
+
+        // Paused + L -> starts playing at 1x
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        assert!(viewer.timeline_playing);
+        assert!((viewer.playback_speed - 1.0).abs() < 1e-6);
+
+        // Playing + L -> 2x -> 4x -> 8x -> 1x
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        assert!((viewer.playback_speed - 2.0).abs() < 1e-6);
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        assert!((viewer.playback_speed - 4.0).abs() < 1e-6);
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        assert!((viewer.playback_speed - 8.0).abs() < 1e-6);
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        assert!((viewer.playback_speed - 1.0).abs() < 1e-6);
+
+        // Accelerate to 4x, then Space pauses & resets speed to 1x
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        press_key(&ctx, &mut viewer, egui::Key::L);
+        assert!((viewer.playback_speed - 4.0).abs() < 1e-6);
+        press_key(&ctx, &mut viewer, egui::Key::Space);
+        assert!(!viewer.timeline_playing);
+        assert!((viewer.playback_speed - 1.0).abs() < 1e-6);
+
+        // Play again stays at 1x
+        press_key(&ctx, &mut viewer, egui::Key::Space);
+        assert!(viewer.timeline_playing);
+        assert!((viewer.playback_speed - 1.0).abs() < 1e-6);
+
+        // N toggles magnetic snap
+        press_key(&ctx, &mut viewer, egui::Key::N);
+        assert!(!viewer.timeline_snap_enabled);
+        press_key(&ctx, &mut viewer, egui::Key::N);
+        assert!(viewer.timeline_snap_enabled);
     }
 }

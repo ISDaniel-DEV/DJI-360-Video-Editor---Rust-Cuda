@@ -1047,6 +1047,84 @@ impl TimelineProject {
         }
         out
     }
+
+    /// Collects all magnetic snap target timestamps (start & end edges of every clip across ALL
+    /// tracks, plus `0.0` and an optional playhead position), excluding `exclude_clip_id`.
+    pub fn snap_targets(
+        &self,
+        exclude_clip_id: Option<u64>,
+        include_playhead: Option<f64>,
+    ) -> Vec<f64> {
+        let total_clips: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
+        let mut pts = Vec::with_capacity(total_clips * 2 + 2);
+        pts.push(0.0);
+        if let Some(ph) = include_playhead {
+            if ph.is_finite() && ph >= 0.0 {
+                pts.push(ph);
+            }
+        }
+        for track in &self.tracks {
+            for clip in &track.clips {
+                if Some(clip.id) == exclude_clip_id {
+                    continue;
+                }
+                pts.push(clip.timeline_start);
+                pts.push(clip.timeline_end());
+            }
+        }
+        pts
+    }
+}
+
+/// Snaps a single timestamp (e.g. playhead or trim edge) to the nearest target within `threshold_sec`.
+pub fn snap_single_time(raw_t: f64, targets: &[f64], threshold_sec: f64) -> (f64, Option<f64>) {
+    if threshold_sec <= 0.0 || targets.is_empty() {
+        return (raw_t, None);
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for &target in targets {
+        let d = (raw_t - target).abs();
+        if d <= threshold_sec && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, target));
+        }
+    }
+    match best {
+        Some((_, target)) => (target, Some(target)),
+        None => (raw_t, None),
+    }
+}
+
+/// Snaps a clip interval `[raw_start, raw_start + duration]` by testing BOTH its left edge and
+/// right edge against `targets`, returning `(snapped_start, Some(matched_guide_time))`.
+pub fn snap_clip_range(
+    raw_start: f64,
+    duration: f64,
+    targets: &[f64],
+    threshold_sec: f64,
+) -> (f64, Option<f64>) {
+    if threshold_sec <= 0.0 || targets.is_empty() {
+        return (raw_start.max(0.0), None);
+    }
+    let raw_start = raw_start.max(0.0);
+    let raw_end = raw_start + duration;
+    let mut best: Option<(f64, f64, f64)> = None; // (dist, new_start, guide_t)
+    for &target in targets {
+        let d_left = (raw_start - target).abs();
+        if d_left <= threshold_sec && best.is_none_or(|(bd, _, _)| d_left < bd) {
+            best = Some((d_left, target.max(0.0), target));
+        }
+        let candidate_start = target - duration;
+        if candidate_start >= -1e-4 {
+            let d_right = (raw_end - target).abs();
+            if d_right <= threshold_sec && best.is_none_or(|(bd, _, _)| d_right < bd) {
+                best = Some((d_right, candidate_start.max(0.0), target));
+            }
+        }
+    }
+    match best {
+        Some((_, snapped_start, guide_t)) => (snapped_start, Some(guide_t)),
+        None => (raw_start, None),
+    }
 }
 
 #[cfg(test)]
@@ -1115,6 +1193,51 @@ mod tests {
         let audible_after_mute = tl.audible_clips_at(4.0);
         assert_eq!(audible_after_mute.len(), 1);
         assert_eq!(audible_after_mute[0].1.id, c2);
+    }
+
+    #[test]
+    fn magnetic_snap_aligns_playhead_and_clip_edges_across_tracks() {
+        let mut tl = TimelineProject::new();
+        // V1: clip1 [0..5], clip2 [5..12]
+        let _c1 = tl
+            .add_clip(0, PathBuf::from("a.osv"), 5.0, 150, 30.0, Some(0.0))
+            .unwrap();
+        let _c2 = tl
+            .add_clip(0, PathBuf::from("b.osv"), 7.0, 210, 30.0, Some(5.0))
+            .unwrap();
+        // V2: clip3 [3..6]
+        let c3 = tl
+            .add_clip(1, PathBuf::from("c.osv"), 3.0, 90, 30.0, Some(3.0))
+            .unwrap();
+
+        // Playhead snaps to edges across V1 and V2
+        let ph_targets = tl.snap_targets(None, None);
+        let (snapped_ph, guide) = snap_single_time(5.12, &ph_targets, 0.25);
+        assert!((snapped_ph - 5.0).abs() < 1e-6);
+        assert_eq!(guide, Some(5.0));
+        let (snapped_v2, guide_v2) = snap_single_time(5.88, &ph_targets, 0.25);
+        assert!((snapped_v2 - 6.0).abs() < 1e-6);
+        assert_eq!(guide_v2, Some(6.0));
+        let (unsnapped, guide_none) = snap_single_time(8.5, &ph_targets, 0.25);
+        assert!((unsnapped - 8.5).abs() < 1e-6);
+        assert_eq!(guide_none, None);
+
+        // Moving c3 (dur=3s, excluded from targets) on V2:
+        // Left edge near 5.0 -> snaps start to 5.0 (aligned with V1 clip1/clip2 boundary)
+        let move_targets = tl.snap_targets(Some(c3), Some(9.5));
+        let (start_l, guide_l) = snap_clip_range(4.85, 3.0, &move_targets, 0.25);
+        assert!((start_l - 5.0).abs() < 1e-6);
+        assert_eq!(guide_l, Some(5.0));
+
+        // Right edge near 12.0 (raw_start = 9.10 -> end = 12.10) -> snaps end flush to V1 clip2 end (12.0), so start = 9.0!
+        let (start_r, guide_r) = snap_clip_range(9.10, 3.0, &move_targets, 0.25);
+        assert!((start_r - 9.0).abs() < 1e-6);
+        assert_eq!(guide_r, Some(12.0));
+
+        // Left edge near playhead 9.5 -> snaps to playhead
+        let (start_ph, guide_ph) = snap_clip_range(9.62, 3.0, &move_targets, 0.25);
+        assert!((start_ph - 9.5).abs() < 1e-6);
+        assert_eq!(guide_ph, Some(9.5));
     }
 
     #[test]

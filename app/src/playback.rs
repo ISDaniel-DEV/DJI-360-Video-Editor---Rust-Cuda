@@ -53,7 +53,7 @@ mod tests {
     ) -> Result<()> {
         let timeout = Instant::now() + Duration::from_secs(15);
         while !ready(doc) {
-            doc.tick(ctx, false, 0.0, None, 0.0)?;
+            doc.tick(ctx, false, 0.0, None, 0.0, 1.0)?;
             anyhow::ensure!(
                 doc.audio_error.is_none(),
                 "{}",
@@ -139,7 +139,7 @@ mod tests {
         let play_start = Instant::now();
         let mut rendered_frames = 0_u32;
         while play_start.elapsed() < Duration::from_secs(6) {
-            if doc.tick(&ctx, false, 1.0, None, 0.0)? {
+            if doc.tick(&ctx, false, 1.0, None, 0.0, 1.0)? {
                 let _ = engine.render_rgba(
                     &doc.clip,
                     doc.frame_token,
@@ -419,6 +419,10 @@ impl Document {
         }
     }
 
+    pub fn reset_playback_clock(&mut self) {
+        self.deadline = Instant::now();
+    }
+
     pub fn tick(
         &mut self,
         ctx: &egui::Context,
@@ -426,17 +430,26 @@ impl Document {
         volume: f32,
         limit_ceiling: Option<f32>,
         reverb_mix: f32,
+        speed: f64,
     ) -> Result<bool> {
         let now = Instant::now();
         let seeking = self.seek_to.is_some();
         let timing = self.source.timing;
-        let period = timing.period();
+        let speed = speed.clamp(1.0, 8.0);
+        let fast_shuttle = speed > 1.05;
+        let base_period = timing.period();
+        let period = Duration::from_secs_f64((timing.seconds(1) / speed).max(0.001));
         let end = timing.seconds(timing.frames);
         let last = timing.frames - 1;
         if let Some(error) = self.audio.as_ref().and_then(Audio::take_error) {
             self.audio_error = Some(error);
             self.audio = None;
             self.deadline = now + period;
+        }
+        if fast_shuttle && self.audio.is_some() {
+            // During 2x/4x/8x shuttle playback, mute/drop 1x WASAPI audio so the video clock drives speed cleanly.
+            self.audio = None;
+            self.deadline = now;
         }
         if !self.playing || seeking || scrubbing {
             if let Some(audio) = &self.audio {
@@ -445,7 +458,11 @@ impl Document {
             if !seeking {
                 return Ok(false);
             }
-        } else if self.source.has_audio && self.audio_error.is_none() && self.audio.is_none() {
+        } else if !fast_shuttle
+            && self.source.has_audio
+            && self.audio_error.is_none()
+            && self.audio.is_none()
+        {
             self.audio = Some(Audio::start(
                 self.path.clone(),
                 timing.seconds(self.frame),
@@ -484,8 +501,8 @@ impl Document {
                 }
                 // Release audio clock so any final 1-2 video frames finish smoothly instead of stalling.
                 self.audio = None;
-                self.deadline = now + period;
-                ctx.request_repaint_after(period);
+                self.deadline = now + base_period;
+                ctx.request_repaint_after(base_period);
                 return Ok(false);
             }
             ((position / timing.seconds(1)).floor() as u32).min(last)
@@ -499,7 +516,10 @@ impl Document {
                 ctx.request_repaint_after(self.deadline - now);
                 return Ok(false);
             }
-            self.frame + 1
+            let step_secs = (timing.seconds(1) / speed).max(0.001);
+            let elapsed = now.saturating_duration_since(self.deadline).as_secs_f64();
+            let steps = (1 + (elapsed / step_secs).floor() as u32).clamp(1, 8);
+            self.frame.saturating_add(steps).min(last)
         };
 
         let mut changed = false;
@@ -544,6 +564,8 @@ impl Document {
         if changed {
             self.deadline = if seeking {
                 now + period
+            } else if fast_shuttle {
+                now + period
             } else {
                 (self.deadline + period).max(now)
             };
@@ -551,6 +573,8 @@ impl Document {
         if self.playing || self.seek_to.is_some() {
             ctx.request_repaint_after(if self.audio.is_none() && changed && !seeking {
                 self.deadline.saturating_duration_since(now)
+            } else if fast_shuttle {
+                Duration::from_millis(4)
             } else {
                 Duration::from_millis(12)
             });
