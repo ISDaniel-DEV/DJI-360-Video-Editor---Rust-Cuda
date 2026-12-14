@@ -3213,28 +3213,28 @@ impl Viewer {
         ui.separator();
 
         let hbar_h = 15.0_f32;
+        let ruler_height = 28.0_f32;
         let avail_rect = ui.available_rect_before_wrap();
         let avail = avail_rect.size();
-        let scroll_avail_h = (avail.y - hbar_h).max(80.0);
+        let scroll_avail_h = (avail.y - ruler_height - hbar_h - 4.0).max(52.0);
         let head_width = 96.0;
         let lane_height = 64.0;
         let lane_gap = 6.0;
-        let ruler_height = 28.0;
         let top_drop_gap = 12.0;
         let bottom_drop_gap = lane_height + 14.0;
         let n_tracks = self.timeline.tracks.len().max(1);
         let needed_h =
-            ruler_height + top_drop_gap + n_tracks as f32 * (lane_height + lane_gap) + bottom_drop_gap;
+            top_drop_gap + n_tracks as f32 * (lane_height + lane_gap) + bottom_drop_gap;
         let canvas_h = scroll_avail_h.max(needed_h);
 
         // Intercept Ctrl+Wheel/pinch zoom and horizontal swipe / Shift+Wheel / middle-drag
         // BEFORE ScrollArea::vertical() so vertical ScrollArea never consumes or fights horizontal sliding.
         let lanes_viewport_rect = Rect::from_min_size(
             avail_rect.min,
-            egui::vec2(avail.x.max(1.0), scroll_avail_h),
+            egui::vec2(avail.x.max(1.0), ruler_height + scroll_avail_h),
         );
         let pre_lane_left = lanes_viewport_rect.left() + head_width;
-        let pre_visible_w = (lanes_viewport_rect.right() - 12.0 - pre_lane_left).max(60.0);
+        let pre_visible_w = (lanes_viewport_rect.right() - 14.0 - pre_lane_left).max(60.0);
         let hover_pos = ui.input(|i| i.pointer.hover_pos());
         if let Some(hp) = hover_pos.filter(|p| lanes_viewport_rect.contains(*p)) {
             let (zoom_delta, smooth_delta, shift_down, mid_down, mid_dx) = ui.input(|i| {
@@ -3294,6 +3294,135 @@ impl Viewer {
         let mut select_keyframe: Option<(u64, u32)> = None;
         let mut deselect_clip = false;
 
+        // Pinned sticky time ruler row (ALWAYS visible above the scrollable tracks)
+        let saved_spacing_y = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        let (ruler_row_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width().max(1.0), ruler_height),
+            Sense::hover(),
+        );
+        let lane_left = ruler_row_rect.left() + head_width;
+        let visible_w = (ruler_row_rect.right() - 14.0 - lane_left).max(60.0);
+        let view_span = self.timeline_view_span();
+        let max_scroll = self.timeline_max_scroll() as f32;
+        self.timeline_scroll = self.timeline_scroll.clamp(0.0, max_scroll);
+
+        // Auto-pan smoothly when dragging a clip, keyframe, media, or playhead near the left/right edges
+        if matches!(
+            self.clip_drag,
+            Some(
+                ClipDragMode::Move { .. }
+                    | ClipDragMode::TrimLeft { .. }
+                    | ClipDragMode::TrimRight { .. }
+                    | ClipDragMode::Keyframe { moved: true, .. }
+            )
+        ) || self.dragging_media.is_some()
+            || self.scrub_time.is_some()
+        {
+            if let Some(pointer) = ui.ctx().pointer_interact_pos().or(hover_pos) {
+                let edge = 36.0_f32;
+                let lane_right = lane_left + visible_w;
+                let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.05);
+                if pointer.x > lane_right - edge {
+                    let strength = ((pointer.x - (lane_right - edge)) / edge).clamp(0.0, 2.0);
+                    let step = (view_span as f32 * 0.45 * strength * dt).max(0.0);
+                    self.timeline_scroll = (self.timeline_scroll + step).max(0.0);
+                    ui.ctx().request_repaint();
+                } else if pointer.x < lane_left + edge && self.timeline_scroll > 0.0 {
+                    let strength = (((lane_left + edge) - pointer.x) / edge).clamp(0.0, 2.0);
+                    let step = (view_span as f32 * 0.45 * strength * dt).max(0.0);
+                    self.timeline_scroll = (self.timeline_scroll - step).max(0.0);
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+
+        let view_start = f64::from(self.timeline_scroll);
+        let view_end = view_start + view_span;
+        let px_per_sec = visible_w as f64 / view_span;
+        let x_to_t = |x: f32| -> f64 {
+            (view_start + f64::from(x - lane_left) / px_per_sec).max(0.0)
+        };
+        let t_to_x = |t: f64| -> f32 {
+            lane_left + ((t - view_start) * px_per_sec) as f32
+        };
+
+        // Sticky ruler background, live timecode header, ruler ticks & scrubbing interaction
+        let ruler_rect = Rect::from_min_max(
+            egui::pos2(lane_left, ruler_row_rect.top()),
+            egui::pos2(lane_left + visible_w, ruler_row_rect.bottom()),
+        );
+        let ruler_resp = ui.interact(
+            ruler_rect,
+            egui::Id::new("timeline-ruler"),
+            Sense::click_and_drag(),
+        );
+        if ruler_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if let Some(pointer) = ruler_resp.interact_pointer_pos() {
+            let t = x_to_t(pointer.x).min(self.timeline_duration());
+            if ruler_resp.dragged() {
+                let ctx_clone = ui.ctx().clone();
+                self.request_live_scrub(t, &ctx_clone);
+            }
+            if ruler_resp.clicked() || ruler_resp.drag_stopped() {
+                pending_seek = Some(t);
+            }
+        }
+        {
+            let rp = ui.painter_at(ruler_row_rect);
+            rp.rect_filled(
+                ruler_row_rect,
+                egui::CornerRadius {
+                    nw: 4,
+                    ne: 4,
+                    sw: 0,
+                    se: 0,
+                },
+                SUBTLE,
+            );
+            let corner_rect = Rect::from_min_max(
+                ruler_row_rect.min,
+                egui::pos2(ruler_row_rect.left() + head_width - 4.0, ruler_row_rect.bottom()),
+            );
+            rp.rect_filled(
+                corner_rect,
+                egui::CornerRadius {
+                    nw: 4,
+                    ne: 0,
+                    sw: 0,
+                    se: 0,
+                },
+                SHELL,
+            );
+            let displayed_hdr = pending_seek.or(self.scrub_time).unwrap_or(self.playhead_sec);
+            rp.text(
+                corner_rect.center(),
+                Align2::CENTER_CENTER,
+                timecode_hundredths(displayed_hdr),
+                FontId::monospace(11.0),
+                if self.scrub_time.is_some() { SIGNAL } else { INK },
+            );
+            ruler_range(&rp, ruler_rect, view_start, view_end);
+            let px = t_to_x(displayed_hdr);
+            if px >= lane_left && px <= lane_left + visible_w {
+                rp.line_segment(
+                    [egui::pos2(px, ruler_rect.top() + 17.0), egui::pos2(px, ruler_rect.bottom())],
+                    Stroke::new(1.6_f32, SIGNAL),
+                );
+                rp.add(Shape::convex_polygon(
+                    vec![
+                        egui::pos2(px - 5.5, ruler_rect.top() + 15.0),
+                        egui::pos2(px + 5.5, ruler_rect.top() + 15.0),
+                        egui::pos2(px, ruler_rect.top() + 23.0),
+                    ],
+                    SIGNAL,
+                    Stroke::NONE,
+                ));
+            }
+        }
+
         egui::ScrollArea::vertical()
             .id_salt("timeline-lanes-scroll")
             .auto_shrink([false, false])
@@ -3305,86 +3434,29 @@ impl Viewer {
                     Sense::click(),
                 );
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 4.0, SUBTLE);
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 4,
+                    se: 4,
+                },
+                SUBTLE,
+            );
             painter.rect_filled(
                 Rect::from_min_max(rect.min, egui::pos2(rect.left() + head_width - 4.0, rect.bottom())),
-                4.0,
+                egui::CornerRadius {
+                    nw: 0,
+                    ne: 0,
+                    sw: 4,
+                    se: 0,
+                },
                 SHELL,
             );
 
-            let lane_left = rect.left() + head_width;
-            let visible_w = (rect.right() - 12.0 - lane_left).max(60.0);
-            let view_span = self.timeline_view_span();
-            let max_scroll = self.timeline_max_scroll() as f32;
-            self.timeline_scroll = self.timeline_scroll.clamp(0.0, max_scroll);
-
-            // Auto-pan smoothly when dragging a clip, keyframe, media, or playhead near the left/right edges
-            if matches!(
-                self.clip_drag,
-                Some(
-                    ClipDragMode::Move { .. }
-                        | ClipDragMode::TrimLeft { .. }
-                        | ClipDragMode::TrimRight { .. }
-                        | ClipDragMode::Keyframe { moved: true, .. }
-                )
-            ) || self.dragging_media.is_some()
-                || self.scrub_time.is_some()
-            {
-                if let Some(pointer) = ui.ctx().pointer_interact_pos().or(hover_pos) {
-                    let edge = 36.0_f32;
-                    let lane_right = lane_left + visible_w;
-                    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.004, 0.05);
-                    if pointer.x > lane_right - edge {
-                        let strength = ((pointer.x - (lane_right - edge)) / edge).clamp(0.0, 2.0);
-                        let step = (view_span as f32 * 0.45 * strength * dt).max(0.0);
-                        self.timeline_scroll = (self.timeline_scroll + step).max(0.0);
-                        ui.ctx().request_repaint();
-                    } else if pointer.x < lane_left + edge && self.timeline_scroll > 0.0 {
-                        let strength = (((lane_left + edge) - pointer.x) / edge).clamp(0.0, 2.0);
-                        let step = (view_span as f32 * 0.45 * strength * dt).max(0.0);
-                        self.timeline_scroll = (self.timeline_scroll - step).max(0.0);
-                        ui.ctx().request_repaint();
-                    }
-                }
-            }
-
-            let view_start = f64::from(self.timeline_scroll);
-            let view_end = view_start + view_span;
-            let px_per_sec = visible_w as f64 / view_span;
-            let x_to_t = |x: f32| -> f64 {
-                (view_start + f64::from(x - lane_left) / px_per_sec).max(0.0)
-            };
-            let t_to_x = |t: f64| -> f32 {
-                lane_left + ((t - view_start) * px_per_sec) as f32
-            };
-
-            // Ruler interaction
-            let ruler_rect = Rect::from_min_max(
-                egui::pos2(lane_left, rect.top()),
-                egui::pos2(lane_left + visible_w, rect.top() + ruler_height),
-            );
-            let ruler_resp = ui.interact(
-                ruler_rect,
-                egui::Id::new("timeline-ruler"),
-                Sense::click_and_drag(),
-            );
-            if ruler_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if let Some(pointer) = ruler_resp.interact_pointer_pos() {
-                let t = x_to_t(pointer.x).min(self.timeline_duration());
-                if ruler_resp.dragged() {
-                    let ctx_clone = ui.ctx().clone();
-                    self.request_live_scrub(t, &ctx_clone);
-                }
-                if ruler_resp.clicked() || ruler_resp.drag_stopped() {
-                    pending_seek = Some(t);
-                }
-            }
-            ruler_range(&painter, ruler_rect, view_start, view_end);
-
             // Render tracks top-to-bottom (higher track index on top)
-            let first_lane_top = rect.top() + ruler_height + top_drop_gap;
+            let first_lane_top = rect.top() + top_drop_gap;
             let last_lane_bottom =
                 first_lane_top + n_tracks as f32 * (lane_height + lane_gap) - lane_gap;
             let mut lane_rects: Vec<(usize, Rect)> = Vec::with_capacity(n_tracks);
@@ -4237,7 +4309,7 @@ impl Viewer {
                 .retain(|g| g.started.elapsed().as_secs_f32() < TRIM_ANIM_SECS);
             if !self.trim_ghosts.is_empty() {
                 let ghosts_clip_rect = Rect::from_min_max(
-                    egui::pos2(lane_left, rect.top() + ruler_height),
+                    egui::pos2(lane_left, rect.top()),
                     egui::pos2(lane_left + visible_w, rect.bottom()),
                 );
                 let ghost_painter = ui.painter_at(ghosts_clip_rect);
@@ -4362,28 +4434,21 @@ impl Viewer {
                 ui.ctx().request_repaint();
             }
 
-            // Playhead line spanning ruler and all tracks
+            // Playhead vertical line spanning all scrolled tracks seamlessly below the pinned ruler
             let displayed = pending_seek.or(self.scrub_time).unwrap_or(self.playhead_sec);
             let px = t_to_x(displayed);
             if px >= lane_left && px <= lane_left + visible_w {
                 painter.line_segment(
-                    [egui::pos2(px, rect.top() + 17.0), egui::pos2(px, rect.bottom())],
+                    [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
                     Stroke::new(1.6_f32, SIGNAL),
                 );
-                painter.add(Shape::convex_polygon(
-                    vec![
-                        egui::pos2(px - 5.0, rect.top() + 16.0),
-                        egui::pos2(px + 5.0, rect.top() + 16.0),
-                        egui::pos2(px, rect.top() + 23.0),
-                    ],
-                    SIGNAL,
-                    Stroke::NONE,
-                ));
             }
             if bg_resp.clicked() {
                 deselect_clip = true;
             }
         });
+        ui.spacing_mut().item_spacing.y = saved_spacing_y;
+        ui.add_space(3.0);
 
         {
             let canvas_dur = self.timeline_canvas_duration();
@@ -4391,8 +4456,8 @@ impl Viewer {
             let max_scroll = (canvas_dur - view_span).max(0.0) as f32;
             let (row_rect, _) =
                 ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), Sense::hover());
-            let bar_left = row_rect.left() + head_width;
-            let bar_w = (row_rect.right() - 12.0 - bar_left).max(60.0);
+            let bar_left = lane_left;
+            let bar_w = visible_w;
             let bar_rect = Rect::from_min_size(
                 egui::pos2(bar_left, row_rect.top() + 2.0),
                 egui::vec2(bar_w, 8.0),
