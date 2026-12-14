@@ -4840,37 +4840,31 @@ fn thin_glow_slider(
             }
         }
 
-        // Crisp clean active hairline (no glow around the line)
+        // Crisp clean active hairline (quiet Apple-style silver-gray, no glow)
         let anchor_x = center_anchor.map_or(x0, to_x);
         let fx0 = anchor_x.min(hx);
         let fx1 = anchor_x.max(hx);
         if fx1 > fx0 + 0.5 {
             let line_col = if !enabled {
-                Color32::from_rgba_unmultiplied(140, 148, 162, 60)
+                Color32::from_rgba_unmultiplied(140, 148, 162, 55)
             } else if active {
-                Color32::from_rgb(245, 247, 252)
+                Color32::from_rgb(206, 212, 222)
             } else {
-                Color32::from_rgb(220, 225, 235)
+                Color32::from_rgb(154, 162, 176)
             };
             p.rect_filled(
-                Rect::from_min_max(egui::pos2(fx0, cy - 0.9), egui::pos2(fx1, cy + 0.9)),
-                0.9,
+                Rect::from_min_max(egui::pos2(fx0, cy - 0.8), egui::pos2(fx1, cy + 0.8)),
+                0.8,
                 line_col,
             );
         }
 
-        // Apple-clean SIGNAL amber-orange knob with subtle diffused background glow
+        // Restrained warm amber-orange knob with whisper-subtle diffused ambient glow
         let center = egui::pos2(hx, cy);
         if enabled {
-            let r = if active { 4.8_f32 } else { 4.2_f32 };
-            let glow_scale = if active { 1.35_f32 } else { 1.0_f32 };
-            for (extra_r, base_a) in [
-                (7.5_f32, 2.0_f32),
-                (5.8, 4.0),
-                (4.2, 6.0),
-                (2.8, 9.0),
-                (1.5, 13.0),
-            ] {
+            let r = if active { 4.4_f32 } else { 3.8_f32 };
+            let glow_scale = if active { 1.6_f32 } else { 1.0_f32 };
+            for (extra_r, base_a) in [(5.5_f32, 1.5_f32), (3.6, 3.0), (1.8, 5.0)] {
                 let a = (base_a * glow_scale).round().clamp(0.0, 255.0) as u8;
                 p.circle_filled(
                     center,
@@ -4878,14 +4872,14 @@ fn thin_glow_slider(
                     Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), a),
                 );
             }
-            p.circle_filled(center, r, SIGNAL);
-            p.circle_stroke(
-                center,
-                r,
-                Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(255, 232, 168, 160)),
-            );
+            let knob_col = if active {
+                SIGNAL
+            } else {
+                Color32::from_rgb(232, 174, 58)
+            };
+            p.circle_filled(center, r, knob_col);
         } else {
-            p.circle_filled(center, 3.6, Color32::from_rgb(94, 100, 112));
+            p.circle_filled(center, 3.4, Color32::from_rgb(94, 100, 112));
         }
 
         // Compact editable numeric readout on the right (safe against idle rounding)
