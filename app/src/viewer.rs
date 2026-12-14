@@ -2044,16 +2044,18 @@ impl Viewer {
             return false;
         };
         let t = self.playhead_sec;
-        let Some((track_idx, _, clip)) = self.timeline.find_clip_mut(id) else {
-            return false;
+        let (track_idx, cut_start) = {
+            let Some((track_idx, _, clip)) = self.timeline.find_clip(id) else {
+                return false;
+            };
+            if t <= clip.timeline_start + 1e-4
+                || t >= clip.timeline_end() - crate::timeline::MIN_CLIP_DURATION
+            {
+                return false;
+            }
+            (track_idx, clip.timeline_start)
         };
-        if t <= clip.timeline_start + 1e-4
-            || t >= clip.timeline_end() - crate::timeline::MIN_CLIP_DURATION
-        {
-            return false;
-        }
-        let cut_start = clip.timeline_start;
-        clip.trim_left_to(t);
+        self.timeline.trim_clip_left(id, t);
         self.trim_ghosts.push(TrimCutGhost {
             track_idx,
             start_sec: cut_start,
@@ -2061,6 +2063,11 @@ impl Viewer {
             from_left: true,
             started: Instant::now(),
         });
+        if crate::timeline::TimelineProject::is_main_track(track_idx) {
+            if let Some((_, _, clip)) = self.timeline.find_clip(id) {
+                self.playhead_sec = clip.timeline_start;
+            }
+        }
         self.selected_clip_id = Some(id);
         self.rendered = None;
         self.seek_timeline(self.playhead_sec, ctx);
@@ -2073,16 +2080,18 @@ impl Viewer {
             return false;
         };
         let t = self.playhead_sec;
-        let Some((track_idx, _, clip)) = self.timeline.find_clip_mut(id) else {
-            return false;
+        let (track_idx, cut_end) = {
+            let Some((track_idx, _, clip)) = self.timeline.find_clip(id) else {
+                return false;
+            };
+            if t < clip.timeline_start + crate::timeline::MIN_CLIP_DURATION
+                || t >= clip.timeline_end() - 1e-4
+            {
+                return false;
+            }
+            (track_idx, clip.timeline_end())
         };
-        if t < clip.timeline_start + crate::timeline::MIN_CLIP_DURATION
-            || t >= clip.timeline_end() - 1e-4
-        {
-            return false;
-        }
-        let cut_end = clip.timeline_end();
-        clip.trim_right_to(t);
+        self.timeline.trim_clip_right(id, t);
         self.trim_ghosts.push(TrimCutGhost {
             track_idx,
             start_sec: t,
@@ -2109,6 +2118,10 @@ impl Viewer {
         if let Some(id) = self.selected_clip_id.take() {
             if self.timeline.remove_clip(id) {
                 self.stop_tracking();
+                let total = self.timeline.total_duration();
+                if self.playhead_sec > total {
+                    self.playhead_sec = total;
+                }
                 let active = self
                     .timeline
                     .active_clip_at(self.playhead_sec)
@@ -2119,6 +2132,7 @@ impl Viewer {
                     self.ensure_clip_loaded(&clip, f, false, ctx);
                 } else {
                     self.timeline_playing = false;
+                    self.extra_audio.clear();
                     if let Some(doc) = &mut self.document {
                         doc.pause();
                     }
@@ -3038,7 +3052,8 @@ mod tests {
         assert_eq!(viewer.timeline.tracks[0].clips.len(), 2);
         let right_id = viewer.selected_clip_id.unwrap();
 
-        // Q at 6.0s trims start of [4..10] -> [6..10] and spawns left trim animation ghost [4..6]
+        // Q at 6.0s trims start of [4..10] -> in_time=6.0, snaps flush against clip 1 at 4.0s on magnetic main track V1,
+        // moves playhead to 4.0s, and spawns left trim animation ghost [4..6]
         viewer.playhead_sec = 6.0;
         let snap = viewer.snapshot_undo_state();
         assert!(viewer.trim_start_to_playhead(&ctx));
@@ -3048,18 +3063,19 @@ mod tests {
         assert!((viewer.trim_ghosts[0].end_sec - 6.0).abs() < 1e-5);
         viewer.push_undo_state(snap);
         let c_q = viewer.timeline.find_clip(right_id).unwrap().2;
-        assert!((c_q.timeline_start - 6.0).abs() < 1e-5);
+        assert!((c_q.timeline_start - 4.0).abs() < 1e-5);
         assert!((c_q.in_time - 6.0).abs() < 1e-5);
         assert!((c_q.out_time - 10.0).abs() < 1e-5);
+        assert!((viewer.playhead_sec - 4.0).abs() < 1e-5);
 
-        // W at 8.5s trims end of [6..10] -> [6..8.5] and spawns right trim animation ghost [8.5..10]
-        viewer.playhead_sec = 8.5;
+        // W at 6.5s trims end of [4..8] -> [4..6.5] (out_time = 8.5s) and spawns right trim animation ghost [6.5..8]
+        viewer.playhead_sec = 6.5;
         let snap = viewer.snapshot_undo_state();
         assert!(viewer.trim_end_to_playhead(&ctx));
         assert_eq!(viewer.trim_ghosts.len(), 2);
         assert!(!viewer.trim_ghosts[1].from_left);
-        assert!((viewer.trim_ghosts[1].start_sec - 8.5).abs() < 1e-5);
-        assert!((viewer.trim_ghosts[1].end_sec - 10.0).abs() < 1e-5);
+        assert!((viewer.trim_ghosts[1].start_sec - 6.5).abs() < 1e-5);
+        assert!((viewer.trim_ghosts[1].end_sec - 8.0).abs() < 1e-5);
         // Exercise rendering of active Q/W cut animations
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(egui::Rect::from_min_size(
@@ -3072,17 +3088,30 @@ mod tests {
         assert!((c_w.in_time - 6.0).abs() < 1e-5);
         assert!((c_w.out_time - 8.5).abs() < 1e-5);
 
-        // Undo W -> back to [6..10]
+        // Undo W -> back to [4..8] (in=6, out=10)
         assert!(viewer.undo(&ctx));
         assert!((viewer.timeline.find_clip(right_id).unwrap().2.out_time - 10.0).abs() < 1e-5);
 
-        // Undo Q -> back to [4..10]
+        // Undo Q -> back to [4..10] (in=4, out=10)
         assert!(viewer.undo(&ctx));
         assert!((viewer.timeline.find_clip(right_id).unwrap().2.timeline_start - 4.0).abs() < 1e-5);
+        assert!((viewer.timeline.find_clip(right_id).unwrap().2.in_time - 4.0).abs() < 1e-5);
 
         // Undo Split -> back to single clip [0..10]
         assert!(viewer.undo(&ctx));
         assert_eq!(viewer.timeline.tracks[0].clips.len(), 1);
+
+        // On overlay track V2, Q leaves the gap intact (non-magnetic)
+        let ov_id = viewer
+            .timeline
+            .add_clip(1, PathBuf::from("ov.osv"), 10.0, 300, 30.0, Some(2.0))
+            .unwrap();
+        viewer.selected_clip_id = Some(ov_id);
+        viewer.playhead_sec = 5.0;
+        assert!(viewer.trim_start_to_playhead(&ctx));
+        let ov_after = viewer.timeline.find_clip(ov_id).unwrap().2;
+        assert!((ov_after.timeline_start - 5.0).abs() < 1e-5);
+        assert!((viewer.playhead_sec - 5.0).abs() < 1e-5);
         assert!((viewer.timeline.tracks[0].clips[0].duration() - 10.0).abs() < 1e-5);
 
         // Redo all 3 steps back to [6..8.5]
@@ -3304,28 +3333,32 @@ mod tests {
     fn timeline_zoom_scales_deeply_and_anchors_cursor_or_playhead() {
         let ctx = egui::Context::default();
         let mut viewer = Viewer::new(&ctx, None);
-        let cid = viewer
+        let _cid = viewer
             .timeline
             .add_clip(0, PathBuf::from("long.osv"), 20.0, 600, 30.0, Some(0.0))
             .unwrap();
         viewer.timeline_height = Some(250.0);
 
-        // Moving a clip far right or back left must NOT rescale the timeline (constant px/sec)
+        // Moving a clip far right or back left on an overlay track must NOT rescale the timeline (constant px/sec)
+        let ov_id = viewer
+            .timeline
+            .add_clip(1, PathBuf::from("overlay.osv"), 20.0, 600, 30.0, Some(0.0))
+            .unwrap();
         let span_before = viewer.timeline_view_span();
         assert!((span_before - TIMELINE_BASE_SPAN_SEC).abs() < 1e-4);
-        viewer.timeline.move_clip(cid, 0, 120.0);
+        viewer.timeline.move_clip(ov_id, 1, 120.0);
         assert!(
             (viewer.timeline_view_span() - span_before).abs() < 1e-6,
             "Dragging clip right changed timeline scale!"
         );
-        viewer.timeline.move_clip(cid, 0, 0.0);
+        viewer.timeline.move_clip(ov_id, 1, 0.0);
         assert!(
             (viewer.timeline_view_span() - span_before).abs() < 1e-6,
             "Dragging clip left changed timeline scale!"
         );
 
         // Deep zoom reaches 0.25s visible span and anchors accurately on cursor or playhead
-        viewer.timeline.move_clip(cid, 0, 240.0);
+        viewer.timeline.move_clip(ov_id, 1, 240.0);
         viewer.playhead_sec = 250.0;
         viewer.set_timeline_zoom(MAX_TIMELINE_ZOOM, 250.0, 0.25);
         let deep_span = viewer.timeline_view_span();

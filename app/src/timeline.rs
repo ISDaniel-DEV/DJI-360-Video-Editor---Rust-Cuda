@@ -199,11 +199,77 @@ impl Default for TimelineProject {
 }
 
 impl TimelineProject {
+    /// Bottom base track (`V1`) is always the magnetic main storyline track:
+    /// clips stay tightly packed starting at `0.0` with no gaps.
+    pub const MAIN_TRACK: usize = 0;
+
+    pub fn is_main_track(track_idx: usize) -> bool {
+        track_idx == Self::MAIN_TRACK
+    }
+
     pub fn from_parts(tracks: Vec<TimelineTrack>, next_id: u64) -> Self {
-        Self {
+        let mut proj = Self {
             tracks,
             next_id: next_id.max(1),
+        };
+        if let Some(main) = proj.tracks.get_mut(Self::MAIN_TRACK) {
+            main.clips
+                .sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
         }
+        proj.compact_main_track();
+        proj
+    }
+
+    /// Packs every clip on the main track (`V1`) contiguously from `0.0` with zero gaps.
+    /// Does not modify overlay tracks (`V2+`).
+    pub fn compact_main_track(&mut self) {
+        let Some(track) = self.tracks.get_mut(Self::MAIN_TRACK) else {
+            return;
+        };
+        let mut cursor = 0.0_f64;
+        for clip in &mut track.clips {
+            clip.timeline_start = cursor;
+            cursor = clip.timeline_end();
+        }
+    }
+
+    /// Computes the sequential insertion slot on the magnetic main track for `target_time`,
+    /// optionally ignoring `exclude_clip_id` (the clip currently being moved).
+    pub fn main_track_insert_index(&self, target_time: f64, exclude_clip_id: Option<u64>) -> usize {
+        let Some(track) = self.tracks.get(Self::MAIN_TRACK) else {
+            return 0;
+        };
+        let mut idx = 0;
+        for clip in &track.clips {
+            if Some(clip.id) == exclude_clip_id {
+                continue;
+            }
+            let mid = clip.timeline_start + clip.duration() * 0.5;
+            if target_time < mid {
+                break;
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Returns the snapped timeline timestamp where a clip dropped at `target_time` will land on the main track.
+    pub fn main_track_slot_time(&self, target_time: f64, exclude_clip_id: Option<u64>) -> f64 {
+        let Some(track) = self.tracks.get(Self::MAIN_TRACK) else {
+            return 0.0;
+        };
+        let mut cursor = 0.0_f64;
+        for clip in &track.clips {
+            if Some(clip.id) == exclude_clip_id {
+                continue;
+            }
+            let mid = clip.timeline_start + clip.duration() * 0.5;
+            if target_time < mid {
+                break;
+            }
+            cursor += clip.duration();
+        }
+        cursor
     }
 
     pub fn new() -> Self {
@@ -260,7 +326,10 @@ impl TimelineProject {
     }
 
     pub fn remove_empty_track(&mut self, track_idx: usize) -> bool {
-        if self.tracks.len() <= 1 || track_idx >= self.tracks.len() {
+        if Self::is_main_track(track_idx)
+            || self.tracks.len() <= 1
+            || track_idx >= self.tracks.len()
+        {
             return false;
         }
         if !self.tracks[track_idx].clips.is_empty() {
@@ -307,8 +376,17 @@ impl TimelineProject {
             out_time: safe_dur,
             edits: ClipEdits::default(),
         };
-        self.tracks[track_idx].clips.push(clip);
-        self.resolve_track_overlaps(track_idx, id);
+        if Self::is_main_track(track_idx) {
+            let insert_at = match desired_start {
+                Some(t) => self.main_track_insert_index(t.max(0.0), None),
+                None => self.tracks[track_idx].clips.len(),
+            };
+            self.tracks[track_idx].clips.insert(insert_at, clip);
+            self.compact_main_track();
+        } else {
+            self.tracks[track_idx].clips.push(clip);
+            self.resolve_track_overlaps(track_idx, id);
+        }
         Some(id)
     }
 
@@ -337,10 +415,25 @@ impl TimelineProject {
         if target_track >= self.tracks.len() {
             return false;
         }
+        let target_t = new_start.max(0.0);
+        let main_insert_at = if Self::is_main_track(target_track) {
+            Some(self.main_track_insert_index(target_t, Some(clip_id)))
+        } else {
+            None
+        };
         let mut clip = self.tracks[src_track].clips.remove(src_idx);
-        clip.timeline_start = new_start.max(0.0);
-        self.tracks[target_track].clips.push(clip);
-        self.resolve_track_overlaps(target_track, clip_id);
+        clip.timeline_start = target_t;
+        if let Some(pos) = main_insert_at {
+            let pos = pos.min(self.tracks[target_track].clips.len());
+            self.tracks[target_track].clips.insert(pos, clip);
+            self.compact_main_track();
+        } else {
+            if Self::is_main_track(src_track) {
+                self.compact_main_track();
+            }
+            self.tracks[target_track].clips.push(clip);
+            self.resolve_track_overlaps(target_track, clip_id);
+        }
         true
     }
 
@@ -381,13 +474,53 @@ impl TimelineProject {
         let (left, right) = clip.split_at(timeline_time, new_id)?;
         self.tracks[ti].clips[ci] = left;
         self.tracks[ti].clips.insert(ci + 1, right);
+        if Self::is_main_track(ti) {
+            self.compact_main_track();
+        }
         Some(new_id)
     }
 
+    pub fn trim_clip_left(&mut self, clip_id: u64, new_timeline_start: f64) -> Option<usize> {
+        let (ti, _, clip) = self.find_clip_mut(clip_id)?;
+        clip.trim_left_to(new_timeline_start);
+        if Self::is_main_track(ti) {
+            self.compact_main_track();
+        }
+        Some(ti)
+    }
+
+    pub fn trim_clip_right(&mut self, clip_id: u64, new_timeline_end: f64) -> Option<usize> {
+        let (ti, _, clip) = self.find_clip_mut(clip_id)?;
+        clip.trim_right_to(new_timeline_end);
+        if Self::is_main_track(ti) {
+            self.compact_main_track();
+        } else {
+            self.resolve_track_overlaps(ti, clip_id);
+        }
+        Some(ti)
+    }
+
+    pub fn reset_clip_trim(&mut self, clip_id: u64) -> bool {
+        let Some((ti, _, clip)) = self.find_clip_mut(clip_id) else {
+            return false;
+        };
+        clip.in_time = 0.0;
+        clip.out_time = clip.source_duration;
+        if Self::is_main_track(ti) {
+            self.compact_main_track();
+        } else {
+            self.resolve_track_overlaps(ti, clip_id);
+        }
+        true
+    }
+
     pub fn remove_clip(&mut self, clip_id: u64) -> bool {
-        for track in &mut self.tracks {
+        for (ti, track) in self.tracks.iter_mut().enumerate() {
             if let Some(pos) = track.clips.iter().position(|c| c.id == clip_id) {
                 track.clips.remove(pos);
+                if Self::is_main_track(ti) {
+                    self.compact_main_track();
+                }
                 return true;
             }
         }
@@ -532,37 +665,101 @@ mod tests {
         assert_eq!(segs[2].clip.as_ref().unwrap().1.id, c2);
         assert!((segs[2].end - 10.0).abs() < 1e-5);
 
-        // Insert track at bottom & move c2 there -> shifts V1/V2 up
+        // Insert track at bottom & move c2 there -> shifts V1/V2 up; track 0 is magnetic so c2 snaps to 0..5s
         let bottom_idx = tl.insert_bottom_track();
         assert_eq!(bottom_idx, 0);
         assert_eq!(tl.tracks.len(), 3);
         assert_eq!(tl.tracks[0].name, "V1");
         assert_eq!(tl.tracks[2].name, "V3");
         assert!(tl.move_clip(c2, bottom_idx, 5.0));
-        // Now c1_right (track 1 = V2) overrides c2 (track 0 = V1) during 5..8s
+        assert!((tl.find_clip(c2).unwrap().2.timeline_start - 0.0).abs() < 1e-5);
+        // Now c1_right (track 1 = V2, 3..8s) overrides c2 (track 0 = V1, 0..5s) during 3..5s
         let segs_after = tl.segments();
         assert_eq!(segs_after[1].clip.as_ref().unwrap().1.id, c1_right);
         assert!((segs_after[1].end - 8.0).abs() < 1e-5);
 
         // When top layer has scale < 1.0 or opacity < 1.0, both V1 and V2 stay in the visible stack
-        assert_eq!(tl.visible_clips_at(6.0).len(), 1);
+        assert_eq!(tl.visible_clips_at(4.0).len(), 1);
         tl.find_clip_mut(c1_right).unwrap().2.edits.scale = 0.35;
-        let stack = tl.visible_clips_at(6.0);
+        let stack = tl.visible_clips_at(4.0);
         assert_eq!(stack.len(), 2);
         assert_eq!(stack[0].1.id, c2);
         assert_eq!(stack[1].1.id, c1_right);
 
         // Both overlapping unmuted tracks stay audible simultaneously (even if top track is opaque/hidden)
         tl.find_clip_mut(c1_right).unwrap().2.edits.scale = 1.0;
-        let audible = tl.audible_clips_at(6.0);
+        let audible = tl.audible_clips_at(4.0);
         assert_eq!(audible.len(), 2);
         assert_eq!(audible[0].1.id, c2);
         assert_eq!(audible[1].1.id, c1_right);
 
         // Muting track 1 silences c1_right while keeping track 0 (c2) audible
         tl.tracks[1].muted = true;
-        let audible_after_mute = tl.audible_clips_at(6.0);
+        let audible_after_mute = tl.audible_clips_at(4.0);
         assert_eq!(audible_after_mute.len(), 1);
         assert_eq!(audible_after_mute[0].1.id, c2);
+    }
+
+    #[test]
+    fn magnetic_main_track_keeps_clips_glued_while_overlay_tracks_allow_gaps() {
+        let mut tl = TimelineProject::new();
+        // Dropping on V1 (main track) with a large gap still snaps tightly to 0.0 and end-to-end
+        let a = tl
+            .add_clip(0, PathBuf::from("a.osv"), 4.0, 120, 30.0, Some(12.0))
+            .unwrap();
+        let b = tl
+            .add_clip(0, PathBuf::from("b.osv"), 6.0, 180, 30.0, Some(20.0))
+            .unwrap();
+        let c = tl
+            .add_clip(0, PathBuf::from("c.osv"), 5.0, 150, 30.0, Some(40.0))
+            .unwrap();
+        assert!((tl.find_clip(a).unwrap().2.timeline_start - 0.0).abs() < 1e-5);
+        assert!((tl.find_clip(b).unwrap().2.timeline_start - 4.0).abs() < 1e-5);
+        assert!((tl.find_clip(c).unwrap().2.timeline_start - 10.0).abs() < 1e-5);
+
+        // Trimming start of B (like Q at 6.0s) snaps B flush against A (4.0s) and pulls C left (8.0s)
+        tl.trim_clip_left(b, 6.0);
+        assert!((tl.find_clip(b).unwrap().2.timeline_start - 4.0).abs() < 1e-5);
+        assert!((tl.find_clip(b).unwrap().2.duration() - 4.0).abs() < 1e-5);
+        assert!((tl.find_clip(c).unwrap().2.timeline_start - 8.0).abs() < 1e-5);
+
+        // Trimming end of B (like W at 6.5s) pulls C left immediately to 6.5s
+        tl.trim_clip_right(b, 6.5);
+        assert!((tl.find_clip(b).unwrap().2.duration() - 2.5).abs() < 1e-5);
+        assert!((tl.find_clip(c).unwrap().2.timeline_start - 6.5).abs() < 1e-5);
+
+        // Reordering A past C keeps all clips contiguous from 0.0
+        assert!(tl.move_clip(a, 0, 15.0));
+        assert!((tl.find_clip(b).unwrap().2.timeline_start - 0.0).abs() < 1e-5);
+        assert!((tl.find_clip(c).unwrap().2.timeline_start - 2.5).abs() < 1e-5);
+        assert!((tl.find_clip(a).unwrap().2.timeline_start - 7.5).abs() < 1e-5);
+
+        // Deleting middle clip C closes the gap immediately
+        assert!(tl.remove_clip(c));
+        assert!((tl.find_clip(b).unwrap().2.timeline_start - 0.0).abs() < 1e-5);
+        assert!((tl.find_clip(a).unwrap().2.timeline_start - 2.5).abs() < 1e-5);
+
+        // Overlay track V2 allows free placement and preserves gaps when trimming or deleting
+        let o1 = tl
+            .add_clip(1, PathBuf::from("ov1.osv"), 3.0, 90, 30.0, Some(2.0))
+            .unwrap();
+        let o2 = tl
+            .add_clip(1, PathBuf::from("ov2.osv"), 4.0, 120, 30.0, Some(9.0))
+            .unwrap();
+        assert!((tl.find_clip(o1).unwrap().2.timeline_start - 2.0).abs() < 1e-5);
+        assert!((tl.find_clip(o2).unwrap().2.timeline_start - 9.0).abs() < 1e-5);
+        tl.trim_clip_left(o2, 11.0);
+        assert!((tl.find_clip(o2).unwrap().2.timeline_start - 11.0).abs() < 1e-5);
+        assert!(tl.remove_clip(o1));
+        assert!((tl.find_clip(o2).unwrap().2.timeline_start - 11.0).abs() < 1e-5);
+
+        // Moving a clip from V1 up to V2 closes V1's gap while placing freely on V2
+        assert!(tl.move_clip(b, 1, 3.5));
+        assert!((tl.find_clip(a).unwrap().2.timeline_start - 0.0).abs() < 1e-5);
+        assert!((tl.find_clip(b).unwrap().2.timeline_start - 3.5).abs() < 1e-5);
+
+        // Main track V1 cannot be deleted even when empty
+        assert!(tl.remove_clip(a));
+        assert!(!tl.remove_empty_track(0));
     }
 }
