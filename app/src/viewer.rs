@@ -2829,8 +2829,9 @@ impl Viewer {
             }
         }
 
-        // If any top visible clip has a sparse strip (> 12 frames away, e.g. long > 2-min clip),
-        // submit a single non-blocking background frame decode so it still updates smoothly.
+        // If any top visible clip has a sparse strip (> 20 frames away, e.g. long > 2-min clip),
+        // submit a single non-blocking background frame decode slightly ahead of the playhead so
+        // it lands near the live position instead of in the past.
         if let Some(top) = visible.last() {
             let tf = top.source_frame_at(self.playhead_sec);
             let pk = path_key(&top.path);
@@ -2839,13 +2840,15 @@ impl Viewer {
                 .get(&pk)
                 .and_then(|s| s.nearest(tf))
                 .map(|(f, _, _)| f.abs_diff(tf));
-            let doc_close = self
-                .document
-                .as_ref()
-                .is_some_and(|d| same_path(&d.path, &top.path) && d.frame.abs_diff(tf) <= 4);
+            let doc_close = speed <= 2.5
+                && self
+                    .document
+                    .as_ref()
+                    .is_some_and(|d| same_path(&d.path, &top.path) && d.frame.abs_diff(tf) <= 4);
+            let sparse_threshold = if speed > 2.5 { 20 } else { 12 };
             if !doc_close
-                && strip_dist.is_none_or(|d| d > 12)
-                && self.last_scrub_submit.elapsed() >= Duration::from_millis(65)
+                && strip_dist.is_none_or(|d| d > sparse_threshold)
+                && self.last_scrub_submit.elapsed() >= Duration::from_millis(85)
             {
                 if let Some(source) = self.source_cache.get(&pk).cloned().or_else(|| {
                     self.document
@@ -2853,13 +2856,20 @@ impl Viewer {
                         .filter(|d| same_path(&d.path, &top.path))
                         .map(|d| d.source.clone())
                 }) {
+                    let lead = if speed > 2.5 {
+                        (top.fps * 0.10 * speed).round() as u32
+                    } else {
+                        0
+                    };
+                    let max_f = source.timing.frames.saturating_sub(1);
+                    let req_frame = tf.saturating_add(lead).min(max_f);
                     self.last_scrub_submit = Instant::now();
                     self.scrub_worker.submit(
                         ScrubRequest {
                             path: top.path.clone(),
                             path_key: pk,
                             source,
-                            frame: tf,
+                            frame: req_frame,
                         },
                         ctx,
                     );
@@ -3427,7 +3437,7 @@ impl Viewer {
     /// Resolves the best available RAM-cached frame for `clip` at `target_f` without blocking UI.
     fn resolve_scrub_frame(&self, clip: &TimelineClip, target_f: u32) -> Option<(Clip, u64, Rotation)> {
         let pk = path_key(&clip.path);
-        let rot = self
+        let motion = self
             .source_cache
             .get(&pk)
             .and_then(|s| s.motion.as_ref())
@@ -3441,103 +3451,155 @@ impl Viewer {
                     .as_ref()
                     .filter(|d| same_path(&d.path, &clip.path))
                     .and_then(|d| d.source.motion.as_ref())
-            })
-            .map_or(Rotation::IDENTITY, |m| {
-                m.correction(target_f, clip.edits.stabilization)
             });
 
-        let resolved: Option<(Clip, u64)> = self
-            .document
-            .as_ref()
-            .filter(|d| same_path(&d.path, &clip.path))
-            .and_then(|d| {
-                d.cached_frame(target_f)
-                    .or_else(|| (d.frame.abs_diff(target_f) <= 3).then_some((&d.clip.frame, d.frame_token)))
-                    .map(|(vf, tok)| {
-                        (
-                            Clip {
-                                lenses: d.clip.lenses,
-                                frame: vf.clone(),
-                            },
-                            tok,
-                        )
-                    })
-            })
-            .or_else(|| {
-                self.bg_layers.get(&clip.id).and_then(|bg| {
-                    if bg.frame.abs_diff(target_f) <= 3 {
-                        bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token))
-                    } else {
-                        bg.history
-                            .iter()
-                            .rev()
-                            .find(|(f, _, _)| f.abs_diff(target_f) <= 2)
-                            .map(|(_, vf, tok)| {
-                                (
-                                    Clip {
-                                        lenses: bg.source.lenses,
-                                        frame: vf.clone(),
-                                    },
-                                    *tok,
-                                )
-                            })
-                    }
-                })
-            })
-            .or_else(|| {
-                self.scrub_exact
-                    .as_ref()
-                    .filter(|e| e.path_key == pk && e.frame.abs_diff(target_f) <= 2)
-                    .map(|e| {
-                        (
-                            Clip {
-                                lenses: e.lenses,
-                                frame: e.video_frame.clone(),
-                            },
-                            e.token,
-                        )
-                    })
-            })
-            .or_else(|| {
-                self.scrub_strips.get(&pk).and_then(|strip| {
-                    strip.nearest(target_f).map(|(_, vf, tok)| {
-                        (
-                            Clip {
-                                lenses: strip.lenses,
-                                frame: vf.clone(),
-                            },
-                            tok,
-                        )
-                    })
-                })
-            })
-            .or_else(|| {
-                self.scrub_exact
-                    .as_ref()
-                    .filter(|e| e.path_key == pk)
-                    .map(|e| {
-                        (
-                            Clip {
-                                lenses: e.lenses,
-                                frame: e.video_frame.clone(),
-                            },
-                            e.token,
-                        )
-                    })
-            })
-            .or_else(|| {
-                self.bg_layers
-                    .get(&clip.id)
-                    .and_then(|bg| bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token)))
-            })
-            .or_else(|| {
-                self.document
-                    .as_ref()
-                    .filter(|d| same_path(&d.path, &clip.path))
-                    .map(|d| (d.clip.clone(), d.frame_token))
-            });
+        // During 4x/8x shuttle, read strictly from the monotonic RAM ScrubStrip (when available)
+        // so playback never bounces between stale decoder buffers, async scrub_exact, and strip
+        // resolutions. Crucially, ALWAYS compute IMU stabilization using `actual_f` (the exact
+        // source frame whose pixels are displayed), NEVER `target_f` — otherwise holding one strip
+        // frame while `target_f` moves applies sawtooth IMU shake to frozen pixels!
+        let prefer_strip_only =
+            self.timeline_playing && self.playback_speed > 2.5 && self.scrub_time.is_none();
 
-        resolved.map(|(c, tok)| (c, tok, rot))
+        let from_strip = || -> Option<(Clip, u64, u32)> {
+            self.scrub_strips.get(&pk).and_then(|strip| {
+                strip.nearest(target_f).map(|(actual_f, vf, tok)| {
+                    (
+                        Clip {
+                            lenses: strip.lenses,
+                            frame: vf.clone(),
+                        },
+                        tok,
+                        actual_f,
+                    )
+                })
+            })
+        };
+
+        let resolved: Option<(Clip, u64, u32)> = if prefer_strip_only {
+            from_strip()
+                .or_else(|| {
+                    self.scrub_exact
+                        .as_ref()
+                        .filter(|e| e.path_key == pk)
+                        .map(|e| {
+                            (
+                                Clip {
+                                    lenses: e.lenses,
+                                    frame: e.video_frame.clone(),
+                                },
+                                e.token,
+                                e.frame,
+                            )
+                        })
+                })
+                .or_else(|| {
+                    self.bg_layers
+                        .get(&clip.id)
+                        .and_then(|bg| bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token, bg.frame)))
+                })
+                .or_else(|| {
+                    self.document
+                        .as_ref()
+                        .filter(|d| same_path(&d.path, &clip.path))
+                        .map(|d| (d.clip.clone(), d.frame_token, d.frame))
+                })
+        } else {
+            self.document
+                .as_ref()
+                .filter(|d| same_path(&d.path, &clip.path))
+                .and_then(|d| {
+                    d.cached_frame(target_f)
+                        .map(|(vf, tok)| (vf, tok, target_f))
+                        .or_else(|| {
+                            (d.frame.abs_diff(target_f) <= 3)
+                                .then_some((&d.clip.frame, d.frame_token, d.frame))
+                        })
+                        .map(|(vf, tok, actual_f)| {
+                            (
+                                Clip {
+                                    lenses: d.clip.lenses,
+                                    frame: vf.clone(),
+                                },
+                                tok,
+                                actual_f,
+                            )
+                        })
+                })
+                .or_else(|| {
+                    self.bg_layers.get(&clip.id).and_then(|bg| {
+                        if bg.frame.abs_diff(target_f) <= 3 {
+                            bg.clip
+                                .as_ref()
+                                .map(|c| (c.clone(), bg.frame_token, bg.frame))
+                        } else {
+                            bg.history
+                                .iter()
+                                .rev()
+                                .find(|(f, _, _)| f.abs_diff(target_f) <= 2)
+                                .map(|(hist_f, vf, tok)| {
+                                    (
+                                        Clip {
+                                            lenses: bg.source.lenses,
+                                            frame: vf.clone(),
+                                        },
+                                        *tok,
+                                        *hist_f,
+                                    )
+                                })
+                        }
+                    })
+                })
+                .or_else(|| {
+                    self.scrub_exact
+                        .as_ref()
+                        .filter(|e| e.path_key == pk && e.frame.abs_diff(target_f) <= 2)
+                        .map(|e| {
+                            (
+                                Clip {
+                                    lenses: e.lenses,
+                                    frame: e.video_frame.clone(),
+                                },
+                                e.token,
+                                e.frame,
+                            )
+                        })
+                })
+                .or_else(from_strip)
+                .or_else(|| {
+                    self.scrub_exact
+                        .as_ref()
+                        .filter(|e| e.path_key == pk)
+                        .map(|e| {
+                            (
+                                Clip {
+                                    lenses: e.lenses,
+                                    frame: e.video_frame.clone(),
+                                },
+                                e.token,
+                                e.frame,
+                            )
+                        })
+                })
+                .or_else(|| {
+                    self.bg_layers
+                        .get(&clip.id)
+                        .and_then(|bg| bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token, bg.frame)))
+                })
+                .or_else(|| {
+                    self.document
+                        .as_ref()
+                        .filter(|d| same_path(&d.path, &clip.path))
+                        .map(|d| (d.clip.clone(), d.frame_token, d.frame))
+                })
+        };
+
+        resolved.map(|(c, tok, actual_f)| {
+            let rot = motion.map_or(Rotation::IDENTITY, |m| {
+                m.correction(actual_f, clip.edits.stabilization)
+            });
+            (c, tok, rot)
+        })
     }
 
     fn display_view(&mut self, ui: &mut Ui, space: Vec2) {
@@ -6571,6 +6633,97 @@ mod tests {
     }
 
     #[test]
+    fn shuttle_4x_8x_matches_imu_to_displayed_frame_without_tremor() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let p = PathBuf::from("handheld_imu.osv");
+        let lenses = [
+            crate::projection::Lens {
+                dimensions: (32, 32),
+                focal: [12.0, 12.0],
+                center: [16.0, 16.0],
+                radial: [0.0; 5],
+                tangent: [0.0; 2],
+                world_to_lens: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                occlusion: [[0.0, 0.0]; 16],
+                occlusion_count: 0,
+            },
+            crate::projection::Lens {
+                dimensions: (32, 32),
+                focal: [12.0, 12.0],
+                center: [16.0, 16.0],
+                radial: [0.0; 5],
+                tangent: [0.0; 2],
+                world_to_lens: [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0]],
+                occlusion: [[0.0, 0.0]; 16],
+                occlusion_count: 0,
+            },
+        ];
+
+        // Strong handheld angular oscillation across 120 frames
+        let orientations: Vec<Rotation> = (0..120)
+            .map(|i| {
+                let a = (i as f32 * 0.14).sin() * 0.25;
+                let (s, c) = (a * 0.5).sin_cos();
+                Rotation::from_dji_fields(c, s, 0.0, 0.0).unwrap()
+            })
+            .collect();
+        let motion = Arc::new(crate::motion::Motion::new(orientations, 1.0 / 30.0).unwrap());
+
+        // Populate ScrubStrip with entries every 10 frames (0, 10, 20, 30, ...)
+        let entries: Vec<(u32, VideoFrame, u64)> = (0..12)
+            .map(|i| {
+                let f = i * 10;
+                let vf = VideoFrame::Rgb24(
+                    image::RgbImage::from_raw(64, 32, vec![(i * 20) as u8; 64 * 32 * 3]).unwrap(),
+                );
+                (f, vf, crate::playback::next_frame_token())
+            })
+            .collect();
+        viewer
+            .scrub_strips
+            .insert(path_key(&p), Arc::new(ScrubStrip { lenses, entries }));
+
+        // Attach a synthetic Source containing the handheld IMU motion
+        let src = Source::synthetic_with_motion(lenses, 120, Some(motion.clone()));
+        viewer.source_cache.insert(path_key(&p), src);
+
+        let cid = viewer.timeline.add_clip(0, p, 4.0, 120, 30.0, Some(0.0)).unwrap();
+        let clip = viewer.timeline.find_clip(cid).unwrap().2.clone();
+
+        for speed in [4.0_f64, 8.0] {
+            viewer.timeline_playing = true;
+            viewer.playback_speed = speed;
+            viewer.scrub_time = None;
+
+            // Every target_f that maps to strip frame 20 MUST receive motion.correction(20),
+            // never motion.correction(target_f) — zero sawtooth IMU tremor!
+            let expected_rot_20 = motion.correction(20, clip.edits.stabilization);
+            let expected_rot_30 = motion.correction(30, clip.edits.stabilization);
+            assert!(
+                expected_rot_20 != expected_rot_30,
+                "Test motion must vary between frame 20 and 30"
+            );
+            for tf in 16..=24 {
+                let (_, _, rot) = viewer.resolve_scrub_frame(&clip, tf).unwrap();
+                assert_eq!(
+                    rot.raw(),
+                    expected_rot_20.raw(),
+                    "Speed {speed}x applied wrong IMU rotation at target_f={tf} for strip frame 20"
+                );
+            }
+            for tf in 26..=34 {
+                let (_, _, rot) = viewer.resolve_scrub_frame(&clip, tf).unwrap();
+                assert_eq!(
+                    rot.raw(),
+                    expected_rot_30.raw(),
+                    "Speed {speed}x applied wrong IMU rotation at target_f={tf} for strip frame 30"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "diagnostico real de 2x/4x/8x con 2 videos OSV simultaneos"]
     fn benchmark_fast_shuttle_two_real_osv_videos() {
         let e1 = PathBuf::from(r"E:\DJI Studio\CAM_20260725182409_0033_D.OSV");
@@ -6615,15 +6768,37 @@ mod tests {
             .unwrap();
             Arc::new(st2.unwrap())
         };
-        viewer.scrub_strips.insert(path_key(&p1), strip1);
+        viewer.scrub_strips.insert(path_key(&p1), strip1.clone());
         viewer.scrub_strips.insert(path_key(&p2), strip2);
 
-        let _c1 = viewer.timeline.add_clip(0, p1, d1, 600, fps1, Some(0.0)).unwrap();
-        let c2 = viewer.timeline.add_clip(1, p2, d2, 600, fps2, Some(0.0)).unwrap();
+        let _c1 = viewer
+            .timeline
+            .add_clip(0, p1, d1, s1.timing.frames, fps1, Some(0.0))
+            .unwrap();
+        let c2 = viewer
+            .timeline
+            .add_clip(1, p2, d2, s2.timing.frames, fps2, Some(0.0))
+            .unwrap();
         if let Some((_, _, clip)) = viewer.timeline.find_clip_mut(c2) {
             clip.in_time = (d2 * 0.2).min(2.0);
             clip.edits.opacity = 0.65;
             clip.edits.scale = 0.5;
+        }
+
+        // Verify real OSV IMU stability at 4x and 8x: every resolved strip frame uses its own IMU frame
+        if let Some(motion) = &s1.motion {
+            let c1_clip = viewer.timeline.find_clip(_c1).unwrap().2.clone();
+            viewer.timeline_playing = true;
+            viewer.playback_speed = 8.0;
+            for tf in 0..120 {
+                let (actual_f, _, _) = strip1.nearest(tf).unwrap();
+                let (_, _, rot) = viewer.resolve_scrub_frame(&c1_clip, tf).unwrap();
+                assert_eq!(
+                    rot.raw(),
+                    motion.correction(actual_f, c1_clip.edits.stabilization).raw(),
+                    "Real OSV 8x IMU mismatch at target_f={tf} (actual_f={actual_f})"
+                );
+            }
         }
 
         for speed in [2.0_f64, 4.0, 8.0] {

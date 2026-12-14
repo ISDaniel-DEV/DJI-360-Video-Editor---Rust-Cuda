@@ -385,6 +385,29 @@ impl ScrubStrip {
 }
 
 impl Source {
+    #[cfg(test)]
+    pub fn synthetic_with_motion(
+        lenses: [Lens; 2],
+        frames: u32,
+        motion: Option<Arc<Motion>>,
+    ) -> Self {
+        let dims = lenses[0].dimensions;
+        Self {
+            lenses,
+            raw_lenses: lenses,
+            raw_dimensions: dims,
+            timing: Timing {
+                frames,
+                timescale: 30,
+                ticks: 1,
+            },
+            has_audio: false,
+            motion,
+            keyframes: Arc::new((0..frames).step_by(30).collect()),
+            preview: dims,
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with_quality(path, PreviewQuality::High)
     }
@@ -500,7 +523,7 @@ impl Source {
         } else {
             1
         };
-        let mut strip = self.run_scrub_pass(
+        let strip = self.run_scrub_pass(
             path,
             (width, height),
             lenses.clone(),
@@ -525,9 +548,9 @@ impl Source {
             return Ok(());
         }
 
-        // Stage 2: Dense ~5 FPS pass for clips <= 90 s (up to 240 frames -> 1 frame every ~0.2 s)
+        // Stage 2: Dense 2.5–8 FPS pass for clips <= 90 s (up to 240 frames)
         if dur_secs <= 90.0 {
-            let target_fps = (MAX_SCRUB_FRAMES as f64 / dur_secs.max(1.0)).clamp(2.5, 5.0);
+            let target_fps = (MAX_SCRUB_FRAMES as f64 / dur_secs.max(1.0)).clamp(2.5, 8.0);
             let step = (src_fps / target_fps).round().max(1.0) as usize;
             let avg_gop = if kf_count > 1 {
                 total_frames as usize / kf_count
@@ -535,12 +558,26 @@ impl Source {
                 total_frames as usize
             };
             if step * 2 < avg_gop || strip.entries.len() < 40 {
-                let mut merged = strip.clone();
+                let stage1_entries = strip.entries.clone();
+                let mut dense_entries: Vec<(u32, VideoFrame, u64)> =
+                    Vec::with_capacity(MAX_SCRUB_FRAMES);
                 let mut pending_batch = 0usize;
+                let build_combined = |dense: &[(u32, VideoFrame, u64)], max_dense_f: u32| {
+                    let mut entries = dense.to_vec();
+                    for (f, vf, tok) in &stage1_entries {
+                        if *f > max_dense_f {
+                            entries.push((*f, vf.clone(), *tok));
+                        }
+                    }
+                    ScrubStrip {
+                        lenses: lenses.clone(),
+                        entries,
+                    }
+                };
                 let dense_res = self.run_scrub_pass(
                     path,
                     (width, height),
-                    lenses,
+                    lenses.clone(),
                     use_cuda,
                     false,
                     step,
@@ -548,22 +585,26 @@ impl Source {
                     &alloc_token,
                     |i, _| ((i * step) as u32).min(total_frames - 1),
                     Some(&mut |f_idx: u32, vf: VideoFrame, tok: u64| {
-                        merged.merge_frame(f_idx, vf, tok);
+                        if dense_entries.last().is_some_and(|(last_f, _, _)| *last_f == f_idx) {
+                            if let Some(last) = dense_entries.last_mut() {
+                                *last = (f_idx, vf, tok);
+                            }
+                        } else {
+                            dense_entries.push((f_idx, vf, tok));
+                        }
                         pending_batch += 1;
                         if pending_batch >= 16 {
                             pending_batch = 0;
-                            return on_update(merged.clone());
+                            return on_update(build_combined(&dense_entries, f_idx));
                         }
                         true
                     }),
                 );
-                if dense_res.is_ok() {
-                    if pending_batch > 0 {
-                        let _ = on_update(merged);
-                    } else {
-                        strip = merged;
-                        let _ = on_update(strip);
-                    }
+                if dense_res.is_ok() && !dense_entries.is_empty() {
+                    let _ = on_update(ScrubStrip {
+                        lenses,
+                        entries: dense_entries,
+                    });
                 }
             }
         }
