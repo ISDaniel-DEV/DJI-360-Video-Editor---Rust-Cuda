@@ -399,6 +399,7 @@ pub struct ImageAdjustments {
     pub highlights: f32,
     pub shadows: f32,
     pub light_balance: f32,
+    pub denoise: f32,
     pub sharpness: f32,
     pub hsl: [HslBand; 8],
     pub curves: ColorCurves,
@@ -418,6 +419,7 @@ impl Default for ImageAdjustments {
             highlights: 0.0,
             shadows: 0.0,
             light_balance: 0.0,
+            denoise: 0.0,
             sharpness: 0.0,
             hsl: [HslBand::default(); 8],
             curves: ColorCurves::default(),
@@ -438,6 +440,7 @@ impl ImageAdjustments {
             && self.highlights.abs() < 1e-4
             && self.shadows.abs() < 1e-4
             && self.light_balance.abs() < 1e-4
+            && self.denoise.abs() < 1e-4
             && self.sharpness.abs() < 1e-4
     }
 
@@ -467,6 +470,7 @@ impl ImageAdjustments {
             highlights: self.highlights.clamp(-1.0, 1.0),
             shadows: self.shadows.clamp(-1.0, 1.0),
             light_balance: self.light_balance.clamp(0.0, 1.0),
+            denoise: self.denoise.clamp(0.0, 1.0),
             sharpness: self.sharpness.clamp(0.0, 1.0),
             hsl: self.hsl.map(HslBand::clamped),
             curves: self.curves.clamped(),

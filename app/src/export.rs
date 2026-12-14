@@ -630,6 +630,75 @@ pub fn write_timeline_audio(
     Ok(())
 }
 
+/// Builds per-clip temporal+spatial FFmpeg video denoising stages (`atadenoise` + `hqdn3d`)
+/// enabled only during the exact timeline intervals where clips have `denoise > 0`.
+fn build_temporal_denoise_filter(timeline: &TimelineProject, total_dur_sec: f64) -> String {
+    let mut buckets: BTreeMap<u32, Vec<(f64, f64)>> = BTreeMap::new();
+    for track in &timeline.tracks {
+        if track.hidden {
+            continue;
+        }
+        for clip in &track.clips {
+            let d = clip.edits.image.denoise.clamp(0.0, 1.0);
+            if d < 0.01 {
+                continue;
+            }
+            let start = clip.timeline_start.clamp(0.0, total_dur_sec);
+            let end = clip.timeline_end().clamp(start, total_dur_sec);
+            if end - start <= 1e-4 {
+                continue;
+            }
+            let key = (d * 20.0).round().clamp(1.0, 20.0) as u32;
+            buckets.entry(key).or_default().push((start, end));
+        }
+    }
+    if buckets.is_empty() {
+        return String::new();
+    }
+    let mut filters = Vec::new();
+    for (bucket, mut ranges) in buckets {
+        ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 + 0.02 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        let d = f64::from(bucket) / 20.0;
+        let a0 = 0.015 + 0.045 * d;
+        let b0 = 0.030 + 0.090 * d;
+        let a1 = 0.025 + 0.065 * d;
+        let b1 = 0.050 + 0.130 * d;
+        let ls = 0.4 + 2.4 * d;
+        let cs = 1.2 + 4.4 * d;
+        let lt = 1.5 + 5.0 * d;
+        let ct = 2.0 + 6.5 * d;
+
+        let covers_all = merged.len() == 1
+            && merged[0].0 <= 0.02
+            && merged[0].1 >= total_dur_sec - 0.02;
+        if covers_all {
+            filters.push(format!(
+                "atadenoise=0a={a0:.3}:0b={b0:.3}:1a={a1:.3}:1b={b1:.3}:2a={a1:.3}:2b={b1:.3}:s=7,hqdn3d={ls:.2}:{cs:.2}:{lt:.2}:{ct:.2}"
+            ));
+        } else {
+            let cond = merged
+                .iter()
+                .map(|(s, e)| format!("between(t,{s:.3},{e:.3})"))
+                .collect::<Vec<_>>()
+                .join("+");
+            filters.push(format!(
+                "atadenoise=0a={a0:.3}:0b={b0:.3}:1a={a1:.3}:1b={b1:.3}:2a={a1:.3}:2b={b1:.3}:s=7:enable='{cond}',hqdn3d=luma_spatial={ls:.2}:chroma_spatial={cs:.2}:luma_tmp={lt:.2}:chroma_tmp={ct:.2}:enable='{cond}'"
+            ));
+        }
+    }
+    filters.join(",")
+}
+
 pub fn write_timeline_mp4(
     timeline: &TimelineProject,
     output: &Path,
@@ -722,8 +791,15 @@ pub fn write_timeline_mp4(
         "-i",
         "pipe:0",
     ]);
-    let bt709_vf =
-        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
+    let temporal_denoise = build_temporal_denoise_filter(timeline, total_dur_sec);
+    let bt709_vf = if temporal_denoise.is_empty() {
+        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"
+            .to_owned()
+    } else {
+        format!(
+            "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p,{temporal_denoise}"
+        )
+    };
     if options.include_audio {
         let (unique_audio_paths, audio_filter) =
             build_timeline_audio_filter(timeline, &sources, total_dur_sec, 2, 1, sr);
@@ -745,7 +821,7 @@ pub fn write_timeline_mp4(
             options.audio_bitrate.ffmpeg_arg(),
         ]);
     } else {
-        command.args(["-vf", bt709_vf, "-map", "0:v:0", "-an"]);
+        command.args(["-vf", &bt709_vf, "-map", "0:v:0", "-an"]);
     }
     command
         .args(&codec_args)

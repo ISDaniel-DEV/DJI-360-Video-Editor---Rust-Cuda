@@ -3621,6 +3621,38 @@ impl Viewer {
                     }
                     ui.add_space(5.0);
 
+                    let dn_pct_label = format!("{}%", (img.denoise * 100.0).round() as i32);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Reducción de ruido")
+                                .size(11.5)
+                                .strong()
+                                .color(if img.denoise > 1e-3 { SIGNAL } else { INK }),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(dn_pct_label)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(if img.denoise > 1e-3 { SIGNAL } else { MUTED }),
+                            );
+                        });
+                    });
+                    let mut dn_pct = (img.denoise * 100.0).round() as i32;
+                    if thin_glow_slider_i32(
+                        ui,
+                        "img-denoise",
+                        &mut dn_pct,
+                        0..=100,
+                        "%",
+                        Some(0),
+                        true,
+                        "Reduce ruido de color y grano preservando bordes en vivo + limpieza temporal (atadenoise/hqdn3d) al exportar · Doble clic para restablecer",
+                    ) {
+                        img.denoise = (dn_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    }
+                    ui.add_space(5.0);
+
                     let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
                         ui.label(RichText::new(label).size(11.5).color(MUTED));
                         let mut pct = (*val / scale * 100.0).round() as i32;
@@ -3732,6 +3764,7 @@ impl Viewer {
                         img.highlights = 0.0;
                         img.shadows = 0.0;
                         img.light_balance = 0.0;
+                        img.denoise = 0.0;
                         img.sharpness = 0.0;
                     }
                     if ui

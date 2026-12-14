@@ -604,6 +604,22 @@ pub fn apply_image_adjustments(
 
     let row_bytes = width * channels;
     let slice = &mut buf[..row_bytes * height];
+
+    // 1. Edge-preserving bilateral + chroma denoise FIRST (before lifting shadows or sharpening
+    //    so sensor grain is cleaned rather than amplified).
+    if adj.denoise > 1e-4 && width >= 3 && height >= 3 {
+        apply_denoise(
+            slice,
+            width,
+            height,
+            channels,
+            adj.denoise,
+            color_mask,
+            cos_r,
+            sin_r,
+        );
+    }
+
     let process_row = |(y, row): (usize, &mut [u8])| {
         if let Some(mask) = color_mask {
             let ny = (y as f32 + 0.5) * inv_h - 1.0;
@@ -735,6 +751,143 @@ pub fn apply_image_adjustments(
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Fast Rayon-parallel edge-preserving YCbCr bilateral + chroma denoiser.
+/// Aggressively cleans high-ISO color blotches while preserving real luminance edges.
+#[allow(clippy::too_many_arguments)]
+fn apply_denoise(
+    slice: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    strength: f32,
+    color_mask: Option<ImageMask>,
+    cos_r: f32,
+    sin_r: f32,
+) {
+    let row_bytes = width * channels;
+    let src = slice.to_vec();
+    let inv_w = 2.0 / width as f32;
+    let inv_h = 2.0 / height as f32;
+    let base_sigma_y = 7.0 + strength * 24.0;
+    let base_sigma_c = 18.0 + strength * 54.0;
+    let blend = (0.30 + strength * 0.70).clamp(0.0, 1.0);
+    // Use 2-pixel strided cross taps at higher strength for wider chroma grain cleanup without 25-tap cost
+    let wide = strength >= 0.45 && width >= 5 && height >= 5;
+
+    let denoise_row = |(y, row): (usize, &mut [u8])| {
+        if y == 0 || y + 1 >= height {
+            return;
+        }
+        let ny = (y as f32 + 0.5) * inv_h - 1.0;
+        let y_up = (y - 1) * row_bytes;
+        let y_mid = y * row_bytes;
+        let y_dn = (y + 1) * row_bytes;
+        let y_up2 = y.saturating_sub(2) * row_bytes;
+        let y_dn2 = (y + 2).min(height - 1) * row_bytes;
+
+        for x in 1..(width - 1) {
+            let eff_blend = if let Some(mask) = color_mask {
+                let nx = (x as f32 + 0.5) * inv_w - 1.0;
+                let m = mask.eval_at(nx, ny, cos_r, sin_r);
+                if m <= 1e-4 {
+                    continue;
+                }
+                blend * m
+            } else {
+                blend
+            };
+
+            let o = x * channels;
+            let cr0 = f32::from(src[y_mid + o]);
+            let cg0 = f32::from(src[y_mid + o + 1]);
+            let cb0 = f32::from(src[y_mid + o + 2]);
+            let cy0 = 0.2126 * cr0 + 0.7152 * cg0 + 0.0722 * cb0;
+            let cu0 = cb0 - cy0;
+            let cv0 = cr0 - cy0;
+
+            // Slightly stronger threshold in darker regions where ISO noise concentrates
+            let shadow_boost = 1.0 + 0.35 * (1.0 - cy0 * (1.0 / 255.0));
+            let inv_sy2 = 1.0 / ((base_sigma_y * shadow_boost).powi(2));
+            let inv_sc2 = 1.0 / ((base_sigma_c * shadow_boost).powi(2));
+
+            let mut sum_y = cy0 * 1.0;
+            let mut w_y = 1.0_f32;
+            let mut sum_u = cu0 * 0.65;
+            let mut sum_v = cv0 * 0.65;
+            let mut w_c = 0.65_f32;
+
+            let mut accum = |base: usize, x_idx: usize, spatial_w: f32| {
+                let idx = base + x_idx * channels;
+                let r = f32::from(src[idx]);
+                let g = f32::from(src[idx + 1]);
+                let b = f32::from(src[idx + 2]);
+                let yv = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let uv = b - yv;
+                let vv = r - yv;
+                let dy = yv - cy0;
+                let dy2 = dy * dy;
+                let wy = spatial_w / (1.0 + dy2 * inv_sy2);
+                sum_y += yv * wy;
+                w_y += wy;
+
+                let du = uv - cu0;
+                let dv = vv - cv0;
+                let dc2 = dy2 * 0.30 + du * du + dv * dv;
+                let wc = spatial_w / (1.0 + dc2 * inv_sc2);
+                sum_u += uv * wc;
+                sum_v += vv * wc;
+                w_c += wc;
+            };
+
+            let xm1 = x - 1;
+            let xp1 = x + 1;
+            accum(y_up, x, 1.35);
+            accum(y_dn, x, 1.35);
+            accum(y_mid, xm1, 1.35);
+            accum(y_mid, xp1, 1.35);
+            accum(y_up, xm1, 0.55);
+            accum(y_up, xp1, 0.55);
+            accum(y_dn, xm1, 0.55);
+            accum(y_dn, xp1, 0.55);
+            if wide {
+                let xm2 = x.saturating_sub(2);
+                let xp2 = (x + 2).min(width - 1);
+                accum(y_up2, x, 0.40);
+                accum(y_dn2, x, 0.40);
+                accum(y_mid, xm2, 0.40);
+                accum(y_mid, xp2, 0.40);
+            }
+
+            let fy = sum_y / w_y;
+            let fu = sum_u / w_c;
+            let fv = sum_v / w_c;
+            let ny_v = cy0 + (fy - cy0) * eff_blend;
+            let nu_v = cu0 + (fu - cu0) * (eff_blend * 1.15).min(1.0);
+            let nv_v = cv0 + (fv - cv0) * (eff_blend * 1.15).min(1.0);
+
+            let nr = ny_v + nv_v;
+            let nb = ny_v + nu_v;
+            let ng = (ny_v - 0.2126 * nr - 0.0722 * nb) * (1.0 / 0.7152);
+            let dst_px = &mut row[o..o + channels];
+            dst_px[0] = nr.clamp(0.0, 255.0) as u8;
+            dst_px[1] = ng.clamp(0.0, 255.0) as u8;
+            dst_px[2] = nb.clamp(0.0, 255.0) as u8;
+        }
+    };
+
+    if slice.len() >= 128 * 1024 {
+        slice
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(denoise_row);
+    } else {
+        slice
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(denoise_row);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1396,6 +1549,41 @@ mod tests {
         assert!(
             blk_px <= 12,
             "Light balance must keep pure black dark without milky haze (got {blk_px})"
+        );
+
+        // 8. Edge-preserving denoise reduces grain variance in flat noisy areas while keeping sharp edges
+        let mut dn_buf = vec![0_u8; 16 * 16 * 3];
+        for y in 0..16 {
+            for x in 0..16 {
+                let o = (y * 16 + x) * 3;
+                if x < 8 {
+                    let jitter: i32 = if (x + y) % 2 == 0 { 14 } else { -14 };
+                    dn_buf[o] = (60 + jitter) as u8;
+                    dn_buf[o + 1] = (60 - jitter) as u8;
+                    dn_buf[o + 2] = (60 + jitter) as u8;
+                } else {
+                    dn_buf[o] = 220;
+                    dn_buf[o + 1] = 220;
+                    dn_buf[o + 2] = 220;
+                }
+            }
+        }
+        let dn_adj = ImageAdjustments {
+            denoise: 0.75,
+            ..ImageAdjustments::default()
+        };
+        apply_image_adjustments(&mut dn_buf, 16, 16, 3, &dn_adj);
+        let p_a = dn_buf[(8 * 16 + 3) * 3];
+        let p_b = dn_buf[(8 * 16 + 4) * 3];
+        let edge_left = dn_buf[(8 * 16 + 7) * 3];
+        let edge_right = dn_buf[(8 * 16 + 8) * 3];
+        assert!(
+            p_a.abs_diff(p_b) < 12,
+            "Denoise must smooth checkerboard grain (got {p_a} vs {p_b})"
+        );
+        assert!(
+            edge_right.saturating_sub(edge_left) > 120,
+            "Denoise must preserve sharp high-contrast edges (left={edge_left}, right={edge_right})"
         );
     }
 }
