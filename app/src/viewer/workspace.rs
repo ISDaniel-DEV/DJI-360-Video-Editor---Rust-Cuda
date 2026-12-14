@@ -2395,12 +2395,7 @@ impl Viewer {
             self.start_export(ctx);
         }
         if let Some(p) = reveal_path {
-            #[cfg(windows)]
-            {
-                let _ = std::process::Command::new("explorer")
-                    .arg(format!("/select,{}", p.display()))
-                    .spawn();
-            }
+            reveal_in_file_explorer(&p);
         }
         if close_modal {
             self.export_dialog.open = false;

@@ -4265,15 +4265,85 @@ fn timecode_hundredths(seconds: f64) -> String {
     format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
 }
 
+#[cfg(target_os = "windows")]
+fn normalize_windows_shell_path(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy();
+    let stripped = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        s.into_owned()
+    };
+    stripped.replace('/', "\\")
+}
+
+#[cfg(target_os = "windows")]
+fn shell_select_item_windows(full_path: &str) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(full_path)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        // COINIT_APARTMENTTHREADED = 0x2
+        let hr_init = CoInitializeEx(ptr::null_mut(), 0x2);
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            // Passing cidl = 0 with a full file PIDL opens the parent folder and selects that exact file.
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if hr_init >= 0 {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
 pub(super) fn reveal_in_file_explorer(path: &Path) {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         if path.exists() {
-            let _ = std::process::Command::new("explorer")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
+            let clean = normalize_windows_shell_path(path);
+            let _ = std::thread::Builder::new()
+                .name("reveal-explorer".into())
+                .spawn(move || {
+                    if !shell_select_item_windows(&clean) {
+                        let escaped = clean.replace('"', "");
+                        let _ = std::process::Command::new("explorer.exe")
+                            .raw_arg(format!("/select,\"{escaped}\""))
+                            .spawn();
+                    }
+                });
         } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
-            let _ = std::process::Command::new("explorer").arg(parent).spawn();
+            let clean = normalize_windows_shell_path(parent);
+            let _ = std::process::Command::new("explorer.exe").arg(clean).spawn();
         }
     }
     #[cfg(target_os = "macos")]
@@ -5810,5 +5880,15 @@ mod tests {
             sig_both, sig_v2_only,
             "Live scrub ignored visible lower track V1 behind semi-transparent PiP V2"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_shell_path_normalizes_separators_and_strips_extended_prefix() {
+        let p = Path::new(r"\\?\E:/DJI Studio/CAM_001.OSV");
+        let norm = normalize_windows_shell_path(p);
+        assert_eq!(norm, r"E:\DJI Studio\CAM_001.OSV");
+        let unc = Path::new(r"\\?\UNC\server\share\clip.osv");
+        assert_eq!(normalize_windows_shell_path(unc), r"\\server\share\clip.osv");
     }
 }
