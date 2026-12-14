@@ -4142,7 +4142,7 @@ impl Viewer {
             ui.painter().rect_filled(stage, 8.0, VIEWPORT);
             ui.painter()
                 .rect_stroke(stage, 8.0, Stroke::new(1.0_f32, EDGE), StrokeKind::Inside);
-            if self.document.is_some() {
+            if self.document.is_some() || (self.scrub_time.is_some() && !self.timeline.is_empty()) {
                 let aspect = self.ratio();
                 let width = (canvas.x - 16.0).min((canvas.y - 16.0) * aspect).max(4.0);
                 let height = width / aspect;

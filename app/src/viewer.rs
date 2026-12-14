@@ -1583,7 +1583,26 @@ impl Viewer {
         self.scrub_time = Some(clamped);
         self.camera_free_look = false;
         self.sync_camera_at(clamped);
-        if let Some((_, clip)) = self.timeline.active_clip_at(clamped) {
+        let visible: Vec<TimelineClip> = self
+            .timeline
+            .visible_clips_at(clamped)
+            .into_iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+        for layer in &visible {
+            let pk = path_key(&layer.path);
+            if !self.scrub_strips.contains_key(&pk) {
+                if let Some(src) = self.source_cache.get(&pk).cloned().or_else(|| {
+                    self.document
+                        .as_ref()
+                        .filter(|d| same_path(&d.path, &layer.path))
+                        .map(|d| d.source.clone())
+                }) {
+                    self.enqueue_scrub_strip(ctx, layer.path.clone(), src);
+                }
+            }
+        }
+        if let Some(clip) = visible.last() {
             let target_f = clip.source_frame_at(clamped);
             let pk = path_key(&clip.path);
             let has_doc_exact = self.document.as_ref().is_some_and(|d| {
@@ -2982,6 +3001,120 @@ impl Viewer {
         }
     }
 
+    /// Resolves the best available RAM-cached frame for `clip` at `target_f` without blocking UI.
+    fn resolve_scrub_frame(&self, clip: &TimelineClip, target_f: u32) -> Option<(Clip, u64, Rotation)> {
+        let pk = path_key(&clip.path);
+        let rot = self
+            .source_cache
+            .get(&pk)
+            .and_then(|s| s.motion.as_ref())
+            .or_else(|| {
+                self.bg_layers
+                    .get(&clip.id)
+                    .and_then(|bg| bg.source.motion.as_ref())
+            })
+            .or_else(|| {
+                self.document
+                    .as_ref()
+                    .filter(|d| same_path(&d.path, &clip.path))
+                    .and_then(|d| d.source.motion.as_ref())
+            })
+            .map_or(Rotation::IDENTITY, |m| {
+                m.correction(target_f, clip.edits.stabilization)
+            });
+
+        let resolved: Option<(Clip, u64)> = self
+            .document
+            .as_ref()
+            .filter(|d| same_path(&d.path, &clip.path))
+            .and_then(|d| {
+                d.cached_frame(target_f).map(|(vf, tok)| {
+                    (
+                        Clip {
+                            lenses: d.clip.lenses,
+                            frame: vf.clone(),
+                        },
+                        tok,
+                    )
+                })
+            })
+            .or_else(|| {
+                self.bg_layers.get(&clip.id).and_then(|bg| {
+                    if bg.frame == target_f {
+                        bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token))
+                    } else {
+                        bg.history
+                            .iter()
+                            .rev()
+                            .find(|(f, _, _)| *f == target_f)
+                            .map(|(_, vf, tok)| {
+                                (
+                                    Clip {
+                                        lenses: bg.source.lenses,
+                                        frame: vf.clone(),
+                                    },
+                                    *tok,
+                                )
+                            })
+                    }
+                })
+            })
+            .or_else(|| {
+                self.scrub_exact
+                    .as_ref()
+                    .filter(|e| e.path_key == pk && e.frame.abs_diff(target_f) <= 2)
+                    .map(|e| {
+                        (
+                            Clip {
+                                lenses: e.lenses,
+                                frame: e.video_frame.clone(),
+                            },
+                            e.token,
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.scrub_strips.get(&pk).and_then(|strip| {
+                    strip.nearest(target_f).map(|(_, vf, tok)| {
+                        (
+                            Clip {
+                                lenses: strip.lenses,
+                                frame: vf.clone(),
+                            },
+                            tok,
+                        )
+                    })
+                })
+            })
+            .or_else(|| {
+                self.scrub_exact
+                    .as_ref()
+                    .filter(|e| e.path_key == pk)
+                    .map(|e| {
+                        (
+                            Clip {
+                                lenses: e.lenses,
+                                frame: e.video_frame.clone(),
+                            },
+                            e.token,
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.bg_layers
+                    .get(&clip.id)
+                    .and_then(|bg| bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token)))
+            })
+            .or_else(|| {
+                self.document
+                    .as_ref()
+                    .filter(|d| same_path(&d.path, &clip.path))
+                    .map(|d| (d.clip.clone(), d.frame_token))
+            });
+
+        resolved.map(|(c, tok)| (c, tok, rot))
+    }
+
     fn display_view(&mut self, ui: &mut Ui, space: Vec2) {
         let (area, response) =
             ui.allocate_exact_size(space.max(Vec2::splat(1.0)), Sense::click_and_drag());
@@ -3025,131 +3158,142 @@ impl Viewer {
             (area.height() * scale).round().max(2.0) as usize,
         ];
 
-        // Non-blocking live video scrubbing path: renders instant keyframe strip / cached frames
-        // at 60-120 FPS without touching synchronous multi-track decoders.
+        // Non-blocking live video scrubbing path: renders and composites ALL visible overlapping tracks
+        // from RAM strips/caches at 60-120 FPS without touching synchronous multi-track decoders.
         if let Some(scrub_t) = self.scrub_time {
-            if let Some((_, active_clip)) = self.timeline.active_clip_at(scrub_t) {
-                let clip = active_clip.clone();
-                let target_f = clip.source_frame_at(scrub_t);
-                let pk = path_key(&clip.path);
-                let scrub_rot = self
-                    .source_cache
-                    .get(&pk)
-                    .and_then(|s| s.motion.as_ref())
-                    .or_else(|| {
-                        self.document
-                            .as_ref()
-                            .filter(|d| same_path(&d.path, &clip.path))
-                            .and_then(|d| d.source.motion.as_ref())
-                    })
-                    .map_or(Rotation::IDENTITY, |m| {
-                        m.correction(target_f, clip.edits.stabilization)
-                    });
-                let resolved: Option<(Clip, u64)> = self
-                    .document
-                    .as_ref()
-                    .filter(|d| same_path(&d.path, &clip.path))
-                    .and_then(|d| {
-                        d.cached_frame(target_f).map(|(vf, tok)| {
-                            (
-                                Clip {
-                                    lenses: d.clip.lenses,
-                                    frame: vf.clone(),
-                                },
-                                tok,
+            let stack: Vec<TimelineClip> = self
+                .timeline
+                .visible_clips_at(scrub_t)
+                .into_iter()
+                .map(|(_, c)| c.clone())
+                .collect();
+            if !stack.is_empty() {
+                let top_idx = stack.len() - 1;
+                let mut resolved_layers: Vec<(
+                    usize,
+                    TimelineClip,
+                    Clip,
+                    u64,
+                    Camera,
+                    Rotation,
+                )> = Vec::with_capacity(stack.len());
+                for (i, layer_clip) in stack.iter().enumerate() {
+                    let target_f = layer_clip.source_frame_at(scrub_t);
+                    if let Some((scrub_clip, scrub_tok, scrub_rot)) =
+                        self.resolve_scrub_frame(layer_clip, target_f)
+                    {
+                        let cam = if i == top_idx {
+                            self.camera
+                        } else {
+                            interpolate_camera(
+                                &layer_clip.edits.keyframes,
+                                target_f,
+                                layer_clip.edits.easing,
                             )
-                        })
-                    })
-                    .or_else(|| {
-                        self.scrub_exact
-                            .as_ref()
-                            .filter(|e| e.path_key == pk && e.frame.abs_diff(target_f) <= 2)
-                            .map(|e| {
-                                (
-                                    Clip {
-                                        lenses: e.lenses,
-                                        frame: e.video_frame.clone(),
-                                    },
-                                    e.token,
-                                )
-                            })
-                    })
-                    .or_else(|| {
-                        self.scrub_strips.get(&pk).and_then(|strip| {
-                            strip.nearest(target_f).map(|(_, vf, tok)| {
-                                (
-                                    Clip {
-                                        lenses: strip.lenses,
-                                        frame: vf.clone(),
-                                    },
-                                    tok,
-                                )
-                            })
-                        })
-                    })
-                    .or_else(|| {
-                        self.scrub_exact
-                            .as_ref()
-                            .filter(|e| e.path_key == pk)
-                            .map(|e| {
-                                (
-                                    Clip {
-                                        lenses: e.lenses,
-                                        frame: e.video_frame.clone(),
-                                    },
-                                    e.token,
-                                )
-                            })
-                    })
-                    .or_else(|| {
-                        self.document
-                            .as_ref()
-                            .filter(|d| same_path(&d.path, &clip.path))
-                            .map(|d| (d.clip.clone(), d.frame_token))
-                    });
+                            .unwrap_or_default()
+                        };
+                        resolved_layers.push((
+                            i,
+                            layer_clip.clone(),
+                            scrub_clip,
+                            scrub_tok,
+                            cam,
+                            scrub_rot,
+                        ));
+                    }
+                }
 
-                if let Some((scrub_clip, scrub_tok)) = resolved {
-                    let layer_sig = hash_layer_stack(Some(&clip), &[]);
+                if !resolved_layers.is_empty() {
+                    let top_layer = resolved_layers.last().unwrap();
+                    let bg_meta: Vec<(u64, u64, Camera, Rotation, f32, f32, f32, f32, ImageAdjustments)> =
+                        resolved_layers[..resolved_layers.len() - 1]
+                            .iter()
+                            .map(|(_, c, _, tok, cam, rot)| {
+                                (
+                                    c.id,
+                                    *tok,
+                                    *cam,
+                                    *rot,
+                                    c.edits.opacity,
+                                    c.edits.scale,
+                                    c.edits.pos_x,
+                                    c.edits.pos_y,
+                                    c.edits.image.clone(),
+                                )
+                            })
+                            .collect();
+                    let layer_sig = hash_layer_stack(Some(&top_layer.1), &bg_meta);
                     let view = (
-                        scrub_tok,
-                        self.camera,
-                        scrub_rot,
+                        top_layer.3,
+                        top_layer.4,
+                        top_layer.5,
                         self.stitch,
                         size,
                         layer_sig,
                     );
                     if self.rendered != Some(view) {
                         let started = Instant::now();
-                        let mut pixels = self.engine.render_rgba(
-                            &scrub_clip,
-                            scrub_tok,
-                            self.camera,
-                            scrub_rot,
-                            self.stitch,
-                            size[0],
-                            size[1],
-                        );
-                        apply_image_adjustments(&mut pixels, size[0], size[1], 4, &clip.edits.image);
-                        if clip.edits.image.mask.is_opacity_cut() {
-                            let mut bg = vec![0_u8; size[0] * size[1] * 4];
-                            for px in bg.chunks_exact_mut(4) {
+                        let pixels = if resolved_layers.len() == 1
+                            && top_layer.1.is_opaque_fullscreen()
+                        {
+                            let mut rgba = self.engine.render_rgba(
+                                &top_layer.2,
+                                top_layer.3,
+                                top_layer.4,
+                                top_layer.5,
+                                self.stitch,
+                                size[0],
+                                size[1],
+                            );
+                            apply_image_adjustments(
+                                &mut rgba,
+                                size[0],
+                                size[1],
+                                4,
+                                &top_layer.1.edits.image,
+                            );
+                            rgba
+                        } else {
+                            let mut canvas = vec![0_u8; size[0] * size[1] * 4];
+                            for px in canvas.chunks_exact_mut(4) {
                                 px[3] = 255;
                             }
-                            composite_layer_over(
-                                &mut bg,
-                                size[0],
-                                size[1],
-                                &pixels,
-                                size[0],
-                                size[1],
-                                0.0,
-                                0.0,
-                                clip.edits.opacity,
-                                4,
-                                Some(clip.edits.image.mask),
-                            );
-                            pixels = bg;
-                        }
+                            for (_, layer_clip, scrub_clip, scrub_tok, cam, rot) in &resolved_layers
+                            {
+                                let (ow, oh) =
+                                    overlay_dimensions(size[0], size[1], layer_clip.edits.scale);
+                                let mut layer_rgba = self.engine.render_rgba(
+                                    scrub_clip,
+                                    *scrub_tok,
+                                    *cam,
+                                    *rot,
+                                    self.stitch,
+                                    ow,
+                                    oh,
+                                );
+                                apply_image_adjustments(
+                                    &mut layer_rgba,
+                                    ow,
+                                    oh,
+                                    4,
+                                    &layer_clip.edits.image,
+                                );
+                                composite_layer_over(
+                                    &mut canvas,
+                                    size[0],
+                                    size[1],
+                                    &layer_rgba,
+                                    ow,
+                                    oh,
+                                    layer_clip.edits.pos_x,
+                                    layer_clip.edits.pos_y,
+                                    layer_clip.edits.opacity,
+                                    4,
+                                    Some(layer_clip.edits.image.mask),
+                                );
+                            }
+                            canvas
+                        };
                         self.last_render_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                         let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
                         if let Some(texture) = &mut self.texture {
@@ -3170,6 +3314,19 @@ impl Viewer {
                             Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                             Color32::WHITE,
                         );
+                    }
+                    if self.inspector_open
+                        && self.inspector_tab == 1
+                        && self.image_subtab == 2
+                        && self.mask_show_guide
+                    {
+                        if let Some(mask) = self
+                            .current_clip()
+                            .map(|c| c.edits.image.mask)
+                            .filter(|m| m.is_active())
+                        {
+                            draw_mask_overlay(&ui.painter_at(area), area, mask);
+                        }
                     }
                     return;
                 }
@@ -5578,5 +5735,80 @@ mod tests {
         assert_eq!(viewer.media.len(), 1);
         assert_eq!(viewer.media[0].path, p2);
         assert!(viewer.timeline.is_empty());
+    }
+
+    #[test]
+    fn live_scrub_composites_all_visible_tracks_with_opacity_and_pip() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let p_v1 = PathBuf::from("C:\\clips\\base_v1.osv");
+        let p_v2 = PathBuf::from("C:\\clips\\top_v2.osv");
+        let _c1 = viewer
+            .timeline
+            .add_clip(0, p_v1.clone(), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        let c2 = viewer
+            .timeline
+            .add_clip(1, p_v2.clone(), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        // Make V2 semi-transparent PiP so V1 must be visible behind it during scrub
+        if let Some((_, _, clip)) = viewer.timeline.find_clip_mut(c2) {
+            clip.edits.opacity = 0.5;
+            clip.edits.scale = 0.5;
+        }
+        let make_strip = |r: u8, g: u8, b: u8, tok: u64| -> Arc<ScrubStrip> {
+            let mut img = image::RgbImage::new(64, 32);
+            for px in img.pixels_mut() {
+                *px = image::Rgb([r, g, b]);
+            }
+            let lenses = [
+                crate::projection::Lens {
+                    dimensions: (32, 32),
+                    focal: [10.0, 10.0],
+                    center: [16.0, 16.0],
+                    radial: [0.0; 5],
+                    tangent: [0.0; 2],
+                    world_to_lens: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    occlusion: [[0.0; 2]; crate::projection::MAX_OCCLUSION_POINTS],
+                    occlusion_count: 0,
+                };
+                2
+            ];
+            let vf = VideoFrame::Rgb24(img);
+            Arc::new(ScrubStrip {
+                lenses,
+                entries: vec![(0, vf, tok)],
+            })
+        };
+        viewer
+            .scrub_strips
+            .insert(path_key(&p_v1), make_strip(220, 40, 40, 1001));
+        viewer
+            .scrub_strips
+            .insert(path_key(&p_v2), make_strip(40, 40, 220, 2002));
+
+        viewer.scrub_time = Some(2.0);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.rendered.is_some(), "Multi-track scrub did not render");
+        let sig_both = viewer.rendered.unwrap().5;
+
+        // Hiding V1 changes the rendered multi-track scrub signature (proving V1 was composited!)
+        viewer.timeline.tracks[0].hidden = true;
+        let mut raw2 = egui::RawInput::default();
+        raw2.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        let _ = ctx.run(raw2, |ctx| viewer.update_ui(ctx));
+        let sig_v2_only = viewer.rendered.unwrap().5;
+        assert_ne!(
+            sig_both, sig_v2_only,
+            "Live scrub ignored visible lower track V1 behind semi-transparent PiP V2"
+        );
     }
 }
