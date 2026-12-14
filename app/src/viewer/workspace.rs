@@ -2617,7 +2617,7 @@ impl Viewer {
                                     let p = ui.painter();
                                     p.rect_filled(
                                         rect,
-                                        2.0,
+                                        3.0,
                                         if active {
                                             Color32::from_rgb(32, 36, 45)
                                         } else {
@@ -5696,22 +5696,22 @@ fn apply_clean_inspector_style(ui: &mut Ui) {
     v.widgets.inactive.weak_bg_fill = Color32::from_rgb(24, 27, 33);
     v.widgets.inactive.bg_stroke =
         Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
-    v.widgets.inactive.corner_radius = egui::CornerRadius::same(2);
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(3);
     v.widgets.hovered.bg_fill = Color32::from_rgb(33, 37, 46);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(33, 37, 46);
     v.widgets.hovered.bg_stroke =
         Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40));
-    v.widgets.hovered.corner_radius = egui::CornerRadius::same(2);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(3);
     v.widgets.active.bg_fill = Color32::from_rgb(39, 44, 54);
     v.widgets.active.bg_stroke = Stroke::new(
         1.0_f32,
         Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 125),
     );
-    v.widgets.active.corner_radius = egui::CornerRadius::same(2);
+    v.widgets.active.corner_radius = egui::CornerRadius::same(3);
     v.widgets.open.bg_fill = Color32::from_rgb(32, 36, 45);
     v.widgets.open.bg_stroke =
         Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48));
-    v.widgets.open.corner_radius = egui::CornerRadius::same(2);
+    v.widgets.open.corner_radius = egui::CornerRadius::same(3);
     v.selection.bg_fill =
         Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 28);
     v.selection.stroke = Stroke::new(
@@ -5732,7 +5732,7 @@ fn inspector_card(
             0.8_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 15),
         ))
-        .corner_radius(3.0)
+        .corner_radius(4.5)
         .inner_margin(Margin::symmetric(11, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -5751,7 +5751,7 @@ fn inspector_card(
                                 0.6_f32,
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 16),
                             ))
-                            .corner_radius(2.0)
+                            .corner_radius(3.0)
                             .inner_margin(Margin::symmetric(6, 1))
                             .show(ui, |ui| {
                                 ui.label(
@@ -5785,7 +5785,7 @@ fn clean_segmented_row(
             0.8_f32,
             Color32::from_rgba_unmultiplied(255, 255, 255, 16),
         ))
-        .corner_radius(3.0)
+        .corner_radius(4.5)
         .inner_margin(Margin::same(3))
         .show(ui, |ui| {
             let gap = 2.0_f32;
@@ -5804,10 +5804,10 @@ fn clean_segmented_row(
                     }
                     let p = ui.painter();
                     if active {
-                        p.rect_filled(rect, 2.0, Color32::from_rgb(34, 38, 47));
+                        p.rect_filled(rect, 3.0, Color32::from_rgb(34, 38, 47));
                         p.rect_stroke(
                             rect,
-                            2.0,
+                            3.0,
                             Stroke::new(
                                 0.7_f32,
                                 Color32::from_rgba_unmultiplied(255, 255, 255, 32),
@@ -5824,7 +5824,7 @@ fn clean_segmented_row(
                     } else if resp.hovered() {
                         p.rect_filled(
                             rect,
-                            2.0,
+                            3.0,
                             Color32::from_rgba_unmultiplied(255, 255, 255, 10),
                         );
                     }
@@ -6074,12 +6074,12 @@ fn color_gradient_slider(
         let pill_h = if active { 14.0_f32 } else { 12.6_f32 };
         let pill_rect = Rect::from_center_size(egui::pos2(hx, cy), egui::vec2(pill_w, pill_h));
         if active {
-            amber_glow_rect(p, pill_rect, 1.5, 1.35);
+            amber_glow_rect(p, pill_rect, 2.0, 1.35);
         }
-        p.rect_filled(pill_rect, 1.5, Color32::from_rgb(245, 247, 252));
+        p.rect_filled(pill_rect, 2.0, Color32::from_rgb(245, 247, 252));
         p.rect_stroke(
             pill_rect,
-            1.5,
+            2.0,
             Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(12, 14, 18, 175)),
             StrokeKind::Outside,
         );
@@ -6110,7 +6110,7 @@ fn color_gradient_slider(
         let sp = ui.painter();
         sp.rect_filled(
             st_rect,
-            2.0,
+            3.0,
             if st_resp.hovered() {
                 Color32::from_rgb(42, 46, 56)
             } else {
@@ -6119,7 +6119,7 @@ fn color_gradient_slider(
         );
         sp.rect_stroke(
             st_rect,
-            2.0,
+            3.0,
             Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
             StrokeKind::Inside,
         );
@@ -6220,10 +6220,10 @@ fn tone_curve_editor(ui: &mut Ui, curves: &mut crate::timeline::ColorCurves, cha
         let (rect, resp) =
             ui.allocate_exact_size(egui::vec2(side, side), Sense::click_and_drag());
         let p = ui.painter();
-        p.rect_filled(rect, 3.0, Color32::from_rgb(13, 15, 19));
+        p.rect_filled(rect, 4.5, Color32::from_rgb(13, 15, 19));
         p.rect_stroke(
             rect,
-            3.0,
+            4.5,
             Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
             StrokeKind::Inside,
         );
