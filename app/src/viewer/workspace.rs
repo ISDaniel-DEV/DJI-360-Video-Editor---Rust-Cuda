@@ -6,8 +6,9 @@ use eframe::egui::{
 };
 
 use super::{
-    ACCENT_BLUE, ALERT, ClipDragMode, EDGE, INK, MUTED, MediaKind, SHELL, SIGNAL, VIEWPORT, Viewer,
-    draw_axis, name, path_key, reveal_in_file_explorer, same_path, timecode, timecode_hundredths,
+    ACCENT_BLUE, ALERT, ClipDragMode, EDGE, INK, MUTED, MediaKind, SHELL, SIGNAL, TimelineMarquee,
+    VIEWPORT, Viewer, draw_axis, name, path_key, reveal_in_file_explorer, same_path, timecode,
+    timecode_hundredths,
 };
 use crate::{discover::format_size, projection::Camera};
 
@@ -4602,7 +4603,8 @@ impl Viewer {
             self.playhead_sec >= c.timeline_start + crate::timeline::MIN_CLIP_DURATION
                 && self.playhead_sec < c.timeline_end() - 1e-4
         });
-        let can_delete = self.selected_clip_id.is_some();
+        let selected_count = self.selected_clip_count();
+        let can_delete = selected_count > 0;
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -4661,15 +4663,35 @@ impl Viewer {
                 let ctx_clone = ui.ctx().clone();
                 self.trim_end_to_playhead(&ctx_clone);
             }
+            let delete_tip = if selected_count > 1 {
+                format!("Eliminar {selected_count} clips seleccionados (Supr)")
+            } else {
+                "Eliminar clip seleccionado (Supr)".to_string()
+            };
             if timeline_tool_button(
                 ui,
                 can_delete,
-                "Eliminar clip seleccionado (Supr)",
+                &delete_tip,
                 TimelineToolIcon::Delete,
             )
             .clicked()
             {
                 self.delete_selected_clip(ui.ctx());
+            }
+            if selected_count > 1 {
+                Frame::new()
+                    .fill(SIGNAL.gamma_multiply(0.14))
+                    .stroke(Stroke::new(1.0_f32, SIGNAL.gamma_multiply(0.45)))
+                    .corner_radius(3.5)
+                    .inner_margin(Margin::symmetric(6, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{selected_count} selec."))
+                                .size(11.0)
+                                .strong()
+                                .color(SIGNAL),
+                        );
+                    });
             }
             ui.add_space(4.0);
             ui.separator();
@@ -4873,6 +4895,7 @@ impl Viewer {
         let mut drop_media_new_track: Option<(usize, bool, f64)> = None;
         let mut move_clip_new_track: Option<(u64, bool, f64)> = None;
         let mut select_and_seek: Option<(u64, f64)> = None;
+        let mut toggle_clip_sel: Option<u64> = None;
         let mut select_keyframe: Option<(u64, u32)> = None;
         let mut deselect_clip = false;
 
@@ -4889,16 +4912,18 @@ impl Viewer {
         let max_scroll = self.timeline_max_scroll() as f32;
         self.timeline_scroll = self.timeline_scroll.clamp(0.0, max_scroll);
 
-        // Auto-pan smoothly when dragging a clip, keyframe, media, or playhead near the left/right edges
+        // Auto-pan smoothly when dragging a clip, clip group, marquee, keyframe, media, or playhead near the left/right edges
         if matches!(
             self.clip_drag,
             Some(
                 ClipDragMode::Move { .. }
+                    | ClipDragMode::MoveGroup { .. }
                     | ClipDragMode::TrimLeft { .. }
                     | ClipDragMode::TrimRight { .. }
                     | ClipDragMode::Keyframe { moved: true, .. }
             )
-        ) || self.dragging_media.is_some()
+        ) || self.timeline_marquee.as_ref().is_some_and(|m| m.active)
+            || self.dragging_media.is_some()
             || self.scrub_time.is_some()
         {
             if let Some(pointer) = ui.ctx().pointer_interact_pos().or(hover_pos) {
@@ -5037,7 +5062,7 @@ impl Viewer {
             .show(ui, |ui| {
                 let (rect, bg_resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), needed_h.max(canvas_h - 1.0)),
-                    Sense::click(),
+                    Sense::click_and_drag(),
                 );
             let painter = ui.painter_at(rect);
             painter.rect_filled(
@@ -5299,7 +5324,7 @@ impl Viewer {
                     egui::pos2(vx0, lane_rect.top() + 2.0),
                     egui::pos2(vx1, lane_rect.bottom() - 2.0),
                 );
-                let selected = self.selected_clip_id == Some(clip.id);
+                let selected = self.is_clip_selected(clip.id);
                 let fill = if track_idx % 2 == 0 { CLIP } else { CLIP_ALT };
                 let stripe = if track_idx % 2 == 0 {
                     CLIP_STRIPE
@@ -5762,7 +5787,7 @@ impl Viewer {
                             let grab_pos = kf_resp.interact_pointer_pos();
                             let grab_t = grab_pos.map_or(kf_tl_t, |p| x_to_t(p.x));
                             let start_x = grab_pos.map_or(kx, |p| p.x);
-                            self.selected_clip_id = Some(clip.id);
+                            self.set_single_selected_clip(Some(clip.id));
                             self.selected_keyframe = Some((clip.id, kf));
                             self.clip_drag = Some(ClipDragMode::Keyframe {
                                 clip_id: clip.id,
@@ -5783,45 +5808,115 @@ impl Viewer {
                 if kf_clicked || pointer_over_kf || dragging_any_kf {
                     // Keyframe click/drag already handled; skip body/trim/volume handling.
                 } else if v_resp.drag_started() {
-                    self.selected_clip_id = Some(clip.id);
+                    self.set_single_selected_clip(Some(clip.id));
                     self.clip_drag = Some(ClipDragMode::Volume {
                         clip_id: clip.id,
                         top: vol_top,
                         bot: vol_bot,
                     });
                 } else if l_resp.as_ref().is_some_and(|r| r.drag_started()) {
-                    self.selected_clip_id = Some(clip.id);
+                    self.set_single_selected_clip(Some(clip.id));
                     self.clip_drag = Some(ClipDragMode::TrimLeft { clip_id: clip.id });
                 } else if r_resp.as_ref().is_some_and(|r| r.drag_started()) {
-                    self.selected_clip_id = Some(clip.id);
+                    self.set_single_selected_clip(Some(clip.id));
                     self.clip_drag = Some(ClipDragMode::TrimRight { clip_id: clip.id });
                 } else if b_resp.drag_started() {
-                    self.selected_clip_id = Some(clip.id);
                     let grab_t = b_resp
                         .interact_pointer_pos()
                         .map_or(clip.timeline_start, |p| x_to_t(p.x));
-                    self.clip_drag = Some(ClipDragMode::Move {
-                        clip_id: clip.id,
-                        grab_offset_sec: (grab_t - clip.timeline_start).max(0.0),
-                    });
+                    let grab_offset_sec = (grab_t - clip.timeline_start).max(0.0);
+                    let sel_ids = self.all_selected_clip_ids();
+                    if sel_ids.len() > 1 && sel_ids.contains(&clip.id) {
+                        let items: Vec<(u64, usize, f64)> = sel_ids
+                            .into_iter()
+                            .filter_map(|id| {
+                                self.timeline
+                                    .find_clip(id)
+                                    .map(|(ti, _, c)| (id, ti, c.timeline_start))
+                            })
+                            .collect();
+                        self.selected_clip_id = Some(clip.id);
+                        self.clip_drag = Some(ClipDragMode::MoveGroup {
+                            anchor_clip_id: clip.id,
+                            anchor_start_sec: clip.timeline_start,
+                            anchor_track: track_idx,
+                            grab_offset_sec,
+                            items,
+                        });
+                    } else {
+                        self.set_single_selected_clip(Some(clip.id));
+                        self.clip_drag = Some(ClipDragMode::Move {
+                            clip_id: clip.id,
+                            grab_offset_sec,
+                        });
+                    }
                 } else if v_resp.clicked()
                     || b_resp.clicked()
                     || l_resp.as_ref().is_some_and(|r| r.clicked())
                     || r_resp.as_ref().is_some_and(|r| r.clicked())
                 {
-                    let click_t = ui
+                    let multi_mod = ui
                         .ctx()
-                        .pointer_interact_pos()
-                        .map_or(clip.timeline_start, |p| x_to_t(p.x));
-                    select_and_seek = Some((clip.id, click_t));
+                        .input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift);
+                    if multi_mod {
+                        toggle_clip_sel = Some(clip.id);
+                    } else {
+                        let click_t = ui
+                            .ctx()
+                            .pointer_interact_pos()
+                            .map_or(clip.timeline_start, |p| x_to_t(p.x));
+                        select_and_seek = Some((clip.id, click_t));
+                    }
                 }
             }
 
-            // Apply active clip trim / move drag
-            if let Some(drag) = self.clip_drag {
+            // Apply active clip trim / move / group-move drag
+            if let Some(drag) = self.clip_drag.clone() {
                 if let Some(pointer) = ui.ctx().pointer_interact_pos() {
                     let t = x_to_t(pointer.x);
                     match drag {
+                        ClipDragMode::MoveGroup {
+                            anchor_clip_id,
+                            anchor_start_sec,
+                            anchor_track,
+                            grab_offset_sec,
+                            items,
+                        } => {
+                            let raw_anchor_start = (t - grab_offset_sec).max(0.0);
+                            let anchor_dur = self
+                                .timeline
+                                .find_clip(anchor_clip_id)
+                                .map_or(0.0, |(_, _, c)| c.duration());
+                            let exclude_ids: Vec<u64> =
+                                items.iter().map(|(id, _, _)| *id).collect();
+                            let target_track = lane_rects
+                                .iter()
+                                .find(|(_, lr)| pointer.y >= lr.top() && pointer.y <= lr.bottom())
+                                .map(|(ti, _)| *ti)
+                                .unwrap_or(anchor_track);
+                            let track_delta = target_track as isize - anchor_track as isize;
+                            let snapped_anchor_start = if snap_active {
+                                let targets = self
+                                    .timeline
+                                    .snap_targets_excluding(&exclude_ids, Some(self.playhead_sec));
+                                let (st, guide) = crate::timeline::snap_clip_range(
+                                    raw_anchor_start,
+                                    anchor_dur,
+                                    &targets,
+                                    snap_thresh_sec,
+                                );
+                                if guide.is_some() {
+                                    active_snap_line = guide;
+                                }
+                                st
+                            } else {
+                                raw_anchor_start
+                            };
+                            let delta_sec = snapped_anchor_start - anchor_start_sec;
+                            self.timeline
+                                .move_clip_group(&items, delta_sec, track_delta);
+                            self.rendered = None;
+                        }
                         ClipDragMode::TrimLeft { clip_id } => {
                             let trim_t = if snap_active {
                                 let targets = self
@@ -6174,7 +6269,147 @@ impl Viewer {
                     Stroke::new(1.6_f32, SIGNAL),
                 );
             }
-            if bg_resp.clicked() {
+            // Marquee / rubber-band multi-clip box selection by dragging on empty timeline area
+            if self.clip_drag.is_none()
+                && self.dragging_media.is_none()
+                && bg_resp.drag_started_by(egui::PointerButton::Primary)
+            {
+                if let Some(start_pos) = bg_resp
+                    .interact_pointer_pos()
+                    .or_else(|| ui.ctx().input(|i| i.pointer.press_origin()))
+                {
+                    if start_pos.x >= lane_left - 4.0 {
+                        let additive = ui.ctx().input(|i| {
+                            i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command
+                        });
+                        let initial_selection = if additive {
+                            self.all_selected_clip_ids().into_iter().collect()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
+                        self.timeline_marquee = Some(TimelineMarquee {
+                            start_time: x_to_t(start_pos.x),
+                            start_rel_y: start_pos.y - rect.top(),
+                            start_screen: start_pos,
+                            current_screen: start_pos,
+                            additive,
+                            initial_selection,
+                            active: false,
+                        });
+                    }
+                }
+            }
+            if let Some(mut marquee) = self.timeline_marquee.take() {
+                if let Some(pos) = ui
+                    .ctx()
+                    .pointer_interact_pos()
+                    .or_else(|| ui.ctx().pointer_hover_pos())
+                {
+                    marquee.current_screen = egui::pos2(
+                        pos.x.clamp(lane_left, lane_left + visible_w),
+                        pos.y.clamp(rect.top(), rect.bottom()),
+                    );
+                }
+                if !marquee.active
+                    && marquee.start_screen.distance(marquee.current_screen) >= 4.0
+                {
+                    marquee.active = true;
+                }
+                if marquee.active {
+                    let anchor_screen = egui::pos2(
+                        t_to_x(marquee.start_time).clamp(lane_left, lane_left + visible_w),
+                        (rect.top() + marquee.start_rel_y).clamp(rect.top(), rect.bottom()),
+                    );
+                    let sel_rect = Rect::from_two_pos(anchor_screen, marquee.current_screen);
+                    let mut hit_ids: Vec<u64> = marquee.initial_selection.iter().copied().collect();
+                    for (track_idx, lane_rect) in &lane_rects {
+                        if let Some(track) = self.timeline.tracks.get(*track_idx) {
+                            let top = lane_rect.top() + 2.0;
+                            let bot = lane_rect.bottom() - 2.0;
+                            for clip in &track.clips {
+                                let cx0 = t_to_x(clip.timeline_start);
+                                let cx1 = t_to_x(clip.timeline_end());
+                                let full_rect = Rect::from_min_max(
+                                    egui::pos2(cx0, top),
+                                    egui::pos2(cx1.max(cx0 + 4.0), bot),
+                                );
+                                if full_rect.intersects(sel_rect) && !hit_ids.contains(&clip.id) {
+                                    hit_ids.push(clip.id);
+                                }
+                            }
+                        }
+                    }
+                    self.set_multi_selected_clips(hit_ids);
+
+                    // Draw frosted amber marquee selection box
+                    painter.rect_filled(
+                        sel_rect,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(
+                            SIGNAL.r(),
+                            SIGNAL.g(),
+                            SIGNAL.b(),
+                            28,
+                        ),
+                    );
+                    painter.rect_stroke(
+                        sel_rect,
+                        3.0,
+                        Stroke::new(
+                            1.25_f32,
+                            Color32::from_rgba_unmultiplied(
+                                SIGNAL.r(),
+                                SIGNAL.g(),
+                                SIGNAL.b(),
+                                215,
+                            ),
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    let count = self.selected_clip_count();
+                    if count > 0 && sel_rect.width() > 22.0 && sel_rect.height() > 14.0 {
+                        let label = if count == 1 {
+                            "1 clip".to_string()
+                        } else {
+                            format!("{count} clips")
+                        };
+                        let badge_pos = egui::pos2(
+                            (sel_rect.right() - 6.0).clamp(lane_left + 44.0, lane_left + visible_w - 6.0),
+                            (sel_rect.bottom() - 6.0).clamp(rect.top() + 18.0, rect.bottom() - 6.0),
+                        );
+                        let badge_rect = Rect::from_min_max(
+                            badge_pos - egui::vec2(52.0, 17.0),
+                            badge_pos,
+                        );
+                        painter.rect_filled(
+                            badge_rect,
+                            3.0,
+                            Color32::from_rgba_unmultiplied(16, 18, 22, 220),
+                        );
+                        painter.rect_stroke(
+                            badge_rect,
+                            3.0,
+                            Stroke::new(0.8_f32, SIGNAL.gamma_multiply(0.6)),
+                            StrokeKind::Inside,
+                        );
+                        painter.text(
+                            badge_rect.center(),
+                            Align2::CENTER_CENTER,
+                            label,
+                            FontId::proportional(10.5),
+                            SIGNAL,
+                        );
+                    }
+                }
+                if ui.ctx().input(|i| i.pointer.any_released()) {
+                    if !marquee.active && !marquee.additive {
+                        deselect_clip = true;
+                    }
+                    ui.ctx().request_repaint();
+                } else {
+                    self.timeline_marquee = Some(marquee);
+                }
+            } else if bg_resp.clicked() {
                 deselect_clip = true;
             }
         });
@@ -6291,7 +6526,7 @@ impl Viewer {
                 self.timeline.insert_bottom_track()
             };
             self.timeline.move_clip(clip_id, track_idx, new_start);
-            self.selected_clip_id = Some(clip_id);
+            self.set_single_selected_clip(Some(clip_id));
             self.rendered = None;
         }
         if let Some((media_idx, track_idx, drop_t)) = drop_media_request {
@@ -6304,16 +6539,19 @@ impl Viewer {
                     item.fps,
                     Some(drop_t),
                 ) {
-                    self.selected_clip_id = Some(cid);
+                    self.set_single_selected_clip(Some(cid));
                     self.seek_timeline(drop_t, ui.ctx());
                 }
             }
             self.dragging_media = None;
         }
         if let Some((cid, kf)) = select_keyframe {
+            self.set_single_selected_clip(Some(cid));
             self.select_and_seek_keyframe(cid, kf, ui.ctx());
+        } else if let Some(cid) = toggle_clip_sel {
+            self.toggle_clip_selection(cid);
         } else if let Some((cid, t)) = select_and_seek {
-            self.selected_clip_id = Some(cid);
+            self.set_single_selected_clip(Some(cid));
             self.seek_timeline(t, ui.ctx());
         } else if let Some(t) = pending_seek {
             let hit_selected = self
@@ -6322,11 +6560,10 @@ impl Viewer {
                 .is_some_and(|(_, _, c)| c.contains_time(t));
             self.seek_timeline(t, ui.ctx());
             if !hit_selected && self.timeline.active_clip_at(t).is_none() {
-                self.selected_clip_id = None;
+                self.clear_clip_selection();
             }
         } else if deselect_clip {
-            self.selected_clip_id = None;
-            self.selected_keyframe = None;
+            self.clear_clip_selection();
         }
     }
 }

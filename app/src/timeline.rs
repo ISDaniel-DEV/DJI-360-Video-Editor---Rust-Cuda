@@ -854,6 +854,97 @@ impl TimelineProject {
         true
     }
 
+    /// Moves a group of clips together preserving their relative timing and track offsets.
+    /// `items` is the initial snapshot `(clip_id, orig_track, orig_start)` for each selected clip.
+    pub fn move_clip_group(
+        &mut self,
+        items: &[(u64, usize, f64)],
+        delta_sec: f64,
+        track_delta: isize,
+    ) -> bool {
+        if items.is_empty() || self.tracks.is_empty() {
+            return false;
+        }
+        let max_track = self.tracks.len().saturating_sub(1) as isize;
+        let min_orig_t = items
+            .iter()
+            .map(|(_, _, t)| *t)
+            .fold(f64::INFINITY, f64::min);
+        let safe_dt = if min_orig_t.is_finite() {
+            delta_sec.max(-min_orig_t)
+        } else {
+            delta_sec
+        };
+
+        let min_track_shift = items
+            .iter()
+            .map(|(_, tr, _)| -(*tr as isize))
+            .max()
+            .unwrap_or(0);
+        let max_track_shift = items
+            .iter()
+            .map(|(_, tr, _)| max_track - (*tr as isize))
+            .min()
+            .unwrap_or(0);
+        let safe_track_delta = track_delta.clamp(min_track_shift, max_track_shift);
+
+        let group_ids: std::collections::HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
+        let mut extracted: Vec<(usize, f64, TimelineClip)> = Vec::with_capacity(items.len());
+        let mut touched_main = false;
+
+        for &(clip_id, orig_track, orig_start) in items {
+            if let Some((cur_track, cur_idx, _)) = self.find_clip(clip_id) {
+                if Self::is_main_track(cur_track) {
+                    touched_main = true;
+                }
+                let mut clip = self.tracks[cur_track].clips.remove(cur_idx);
+                let dst_track = ((orig_track as isize + safe_track_delta).clamp(0, max_track)) as usize;
+                if Self::is_main_track(dst_track) {
+                    touched_main = true;
+                }
+                let dst_start = (orig_start + safe_dt).max(0.0);
+                clip.timeline_start = dst_start;
+                extracted.push((dst_track, dst_start, clip));
+            }
+        }
+        if extracted.is_empty() {
+            return false;
+        }
+
+        // Insert in ascending target time order so relative order is preserved
+        extracted.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut touched_overlay_tracks: Vec<usize> = Vec::new();
+        for (dst_track, _, clip) in extracted {
+            self.tracks[dst_track].clips.push(clip);
+            if !Self::is_main_track(dst_track) && !touched_overlay_tracks.contains(&dst_track) {
+                touched_overlay_tracks.push(dst_track);
+            }
+        }
+
+        if touched_main {
+            self.tracks[Self::MAIN_TRACK]
+                .clips
+                .sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+            self.compact_main_track();
+        }
+
+        for ti in touched_overlay_tracks {
+            let clips = &mut self.tracks[ti].clips;
+            clips.sort_by(|a, b| {
+                a.timeline_start
+                    .total_cmp(&b.timeline_start)
+                    .then_with(|| group_ids.contains(&b.id).cmp(&group_ids.contains(&a.id)))
+            });
+            for i in 1..clips.len() {
+                let prev_end = clips[i - 1].timeline_end();
+                if clips[i].timeline_start < prev_end {
+                    clips[i].timeline_start = prev_end;
+                }
+            }
+        }
+        true
+    }
+
     /// Ensures clips on the same track don't overlap when placing/moving `pinned_id`.
     pub fn resolve_track_overlaps(&mut self, track_idx: usize, pinned_id: u64) {
         let Some(track) = self.tracks.get_mut(track_idx) else {
@@ -1055,6 +1146,17 @@ impl TimelineProject {
         exclude_clip_id: Option<u64>,
         include_playhead: Option<f64>,
     ) -> Vec<f64> {
+        match exclude_clip_id {
+            Some(id) => self.snap_targets_excluding(&[id], include_playhead),
+            None => self.snap_targets_excluding(&[], include_playhead),
+        }
+    }
+
+    pub fn snap_targets_excluding(
+        &self,
+        exclude_clip_ids: &[u64],
+        include_playhead: Option<f64>,
+    ) -> Vec<f64> {
         let total_clips: usize = self.tracks.iter().map(|t| t.clips.len()).sum();
         let mut pts = Vec::with_capacity(total_clips * 2 + 2);
         pts.push(0.0);
@@ -1065,7 +1167,7 @@ impl TimelineProject {
         }
         for track in &self.tracks {
             for clip in &track.clips {
-                if Some(clip.id) == exclude_clip_id {
+                if exclude_clip_ids.contains(&clip.id) {
                     continue;
                 }
                 pts.push(clip.timeline_start);

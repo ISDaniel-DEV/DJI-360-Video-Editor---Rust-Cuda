@@ -532,11 +532,29 @@ pub(super) struct TrimCutGhost {
     pub started: Instant,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+struct TimelineMarquee {
+    start_time: f64,
+    start_rel_y: f32,
+    start_screen: egui::Pos2,
+    current_screen: egui::Pos2,
+    additive: bool,
+    initial_selection: HashSet<u64>,
+    active: bool,
+}
+
+#[derive(Clone)]
 enum ClipDragMode {
     Move {
         clip_id: u64,
         grab_offset_sec: f64,
+    },
+    MoveGroup {
+        anchor_clip_id: u64,
+        anchor_start_sec: f64,
+        anchor_track: usize,
+        grab_offset_sec: f64,
+        items: Vec<(u64, usize, f64)>,
     },
     TrimLeft {
         clip_id: u64,
@@ -570,6 +588,7 @@ struct PendingClipSwitch {
 struct UndoState {
     timeline: TimelineProject,
     selected_clip_id: Option<u64>,
+    selected_clip_ids: Vec<u64>,
     stitch: StitchOptions,
     playhead_sec: f64,
 }
@@ -632,6 +651,8 @@ pub struct Viewer {
     last_gap_tick: Instant,
     timeline: TimelineProject,
     selected_clip_id: Option<u64>,
+    selected_clip_ids: HashSet<u64>,
+    timeline_marquee: Option<TimelineMarquee>,
     selected_keyframe: Option<(u64, u32)>,
     undo_stack: Vec<UndoState>,
     redo_stack: Vec<UndoState>,
@@ -783,6 +804,8 @@ impl Viewer {
             last_gap_tick: Instant::now(),
             timeline: TimelineProject::new(),
             selected_clip_id: None,
+            selected_clip_ids: HashSet::new(),
+            timeline_marquee: None,
             selected_keyframe: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -874,7 +897,7 @@ impl Viewer {
     }
 
     fn select_clip_by_index(&mut self, index: Option<usize>) {
-        self.selected_clip_id = index.and_then(|target| {
+        let id = index.and_then(|target| {
             self.timeline
                 .tracks
                 .iter()
@@ -882,6 +905,96 @@ impl Viewer {
                 .nth(target)
                 .map(|c| c.id)
         });
+        self.set_single_selected_clip(id);
+    }
+
+    pub(super) fn is_clip_selected(&self, id: u64) -> bool {
+        self.selected_clip_id == Some(id) || self.selected_clip_ids.contains(&id)
+    }
+
+    pub(super) fn all_selected_clip_ids(&self) -> Vec<u64> {
+        let mut ids: Vec<u64> = self
+            .selected_clip_ids
+            .iter()
+            .copied()
+            .filter(|id| self.timeline.find_clip(*id).is_some())
+            .collect();
+        if let Some(primary) = self.selected_clip_id {
+            if self.timeline.find_clip(primary).is_some() && !ids.contains(&primary) {
+                ids.push(primary);
+            }
+        }
+        ids.sort_unstable();
+        ids
+    }
+
+    pub(super) fn selected_clip_count(&self) -> usize {
+        self.all_selected_clip_ids().len()
+    }
+
+    pub(super) fn set_single_selected_clip(&mut self, id: Option<u64>) {
+        self.selected_clip_id = id;
+        self.selected_clip_ids.clear();
+        if let Some(cid) = id {
+            self.selected_clip_ids.insert(cid);
+        }
+    }
+
+    pub(super) fn clear_clip_selection(&mut self) {
+        self.selected_clip_id = None;
+        self.selected_clip_ids.clear();
+        self.selected_keyframe = None;
+    }
+
+    pub(super) fn toggle_clip_selection(&mut self, id: u64) {
+        if self.is_clip_selected(id) {
+            self.selected_clip_ids.remove(&id);
+            if self.selected_clip_id == Some(id) {
+                self.selected_clip_id = self.selected_clip_ids.iter().copied().min();
+            }
+            if self.selected_keyframe.is_some_and(|(cid, _)| cid == id) {
+                self.selected_keyframe = None;
+            }
+        } else {
+            if let Some(prev) = self.selected_clip_id {
+                self.selected_clip_ids.insert(prev);
+            }
+            self.selected_clip_ids.insert(id);
+            self.selected_clip_id = Some(id);
+        }
+    }
+
+    pub(super) fn set_multi_selected_clips(&mut self, ids: impl IntoIterator<Item = u64>) {
+        self.selected_clip_ids.clear();
+        let mut first = None;
+        for id in ids {
+            if self.timeline.find_clip(id).is_some() {
+                if first.is_none() {
+                    first = Some(id);
+                }
+                self.selected_clip_ids.insert(id);
+            }
+        }
+        if let Some(cur) = self.selected_clip_id {
+            if !self.selected_clip_ids.contains(&cur) {
+                self.selected_clip_id = first;
+            }
+        } else {
+            self.selected_clip_id = first;
+        }
+        if self.selected_clip_ids.len() != 1 {
+            self.selected_keyframe = None;
+        }
+    }
+
+    pub(super) fn select_all_clips(&mut self) {
+        let all: Vec<u64> = self
+            .timeline
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips.iter().map(|c| c.id))
+            .collect();
+        self.set_multi_selected_clips(all);
     }
 
     fn build_project_snapshot(&self) -> crate::project::SavedProject {
@@ -1038,8 +1151,9 @@ impl Viewer {
                 let before = self.snapshot_undo_state();
                 self.push_undo_state(before);
                 for id in ids_to_remove {
+                    self.selected_clip_ids.remove(&id);
                     if self.selected_clip_id == Some(id) {
-                        self.selected_clip_id = None;
+                        self.selected_clip_id = self.selected_clip_ids.iter().copied().min();
                     }
                     if self.selected_keyframe.is_some_and(|(cid, _)| cid == id) {
                         self.selected_keyframe = None;
@@ -3247,6 +3361,7 @@ impl Viewer {
         UndoState {
             timeline: self.timeline.clone(),
             selected_clip_id: self.selected_clip_id,
+            selected_clip_ids: self.all_selected_clip_ids(),
             stitch: self.stitch,
             playhead_sec: self.playhead_sec,
         }
@@ -3269,16 +3384,26 @@ impl Viewer {
         self.stitch = state.stitch;
         self.playhead_sec = state.playhead_sec.clamp(0.0, self.timeline_duration());
         self.clip_drag = None;
+        self.timeline_marquee = None;
         self.pending_undo_before = None;
         self.scrub_time = None;
         self.stop_tracking();
         self.seek_timeline(self.playhead_sec, ctx);
+        self.selected_clip_ids.clear();
+        for id in state.selected_clip_ids {
+            if self.timeline.find_clip(id).is_some() {
+                self.selected_clip_ids.insert(id);
+            }
+        }
         if let Some(id) = state.selected_clip_id {
             if self.timeline.find_clip(id).is_some() {
                 self.selected_clip_id = Some(id);
+                self.selected_clip_ids.insert(id);
+            } else {
+                self.selected_clip_id = self.selected_clip_ids.iter().copied().min();
             }
         } else {
-            self.selected_clip_id = None;
+            self.selected_clip_id = self.selected_clip_ids.iter().copied().min();
         }
         self.history_acted = true;
         self.rendered = None;
@@ -3323,7 +3448,7 @@ impl Viewer {
     fn split_selected_at_playhead(&mut self) -> bool {
         if let Some(id) = self.target_clip_at_playhead() {
             if let Some(right_id) = self.timeline.split_clip_at(id, self.playhead_sec) {
-                self.selected_clip_id = Some(right_id);
+                self.set_single_selected_clip(Some(right_id));
                 self.rendered = None;
                 return true;
             }
@@ -3407,30 +3532,39 @@ impl Viewer {
     }
 
     fn delete_selected_clip(&mut self, ctx: &egui::Context) {
-        if let Some(id) = self.selected_clip_id.take() {
+        let ids = self.all_selected_clip_ids();
+        if ids.is_empty() {
+            return;
+        }
+        self.clear_clip_selection();
+        let mut removed_any = false;
+        for id in ids {
             if self.timeline.remove_clip(id) {
-                self.stop_tracking();
-                let total = self.timeline.total_duration();
-                if self.playhead_sec > total {
-                    self.playhead_sec = total;
-                }
-                let active = self
-                    .timeline
-                    .active_clip_at(self.playhead_sec)
-                    .map(|(_, c)| c.clone());
-                if let Some(clip) = active {
-                    self.selected_clip_id = Some(clip.id);
-                    let f = clip.source_frame_at(self.playhead_sec);
-                    self.ensure_clip_loaded(&clip, f, false, ctx);
-                } else {
-                    self.timeline_playing = false;
-                    self.extra_audio.clear();
-                    if let Some(doc) = &mut self.document {
-                        doc.pause();
-                    }
-                }
-                self.rendered = None;
+                removed_any = true;
             }
+        }
+        if removed_any {
+            self.stop_tracking();
+            let total = self.timeline.total_duration();
+            if self.playhead_sec > total {
+                self.playhead_sec = total;
+            }
+            let active = self
+                .timeline
+                .active_clip_at(self.playhead_sec)
+                .map(|(_, c)| c.clone());
+            if let Some(clip) = active {
+                self.set_single_selected_clip(Some(clip.id));
+                let f = clip.source_frame_at(self.playhead_sec);
+                self.ensure_clip_loaded(&clip, f, false, ctx);
+            } else {
+                self.timeline_playing = false;
+                self.extra_audio.clear();
+                if let Some(doc) = &mut self.document {
+                    doc.pause();
+                }
+            }
+            self.rendered = None;
         }
     }
 
@@ -4498,6 +4632,8 @@ impl Viewer {
             let mut do_trim_start = false;
             let mut do_trim_end = false;
             let mut do_delete = false;
+            let mut do_select_all = false;
+            let mut do_clear_sel = false;
             let mut do_keyframe = false;
             let mut do_shuttle_l = false;
             let mut do_toggle_snap = false;
@@ -4506,6 +4642,16 @@ impl Viewer {
             ctx.input(|input| {
                 let plain = !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
                 let no_cmd = !input.modifiers.command && !input.modifiers.ctrl;
+                if (input.modifiers.command || input.modifiers.ctrl)
+                    && !input.modifiers.alt
+                    && !input.modifiers.shift
+                    && input.key_pressed(Key::A)
+                {
+                    do_select_all = true;
+                }
+                if plain && input.key_pressed(Key::Escape) && !self.preview_fullscreen {
+                    do_clear_sel = true;
+                }
                 if plain && input.key_pressed(Key::R) {
                     self.camera = Camera::default();
                     self.camera_user_edited = true;
@@ -4598,6 +4744,12 @@ impl Viewer {
             }
             if do_delete {
                 self.delete_selected_clip(ctx);
+            }
+            if do_select_all {
+                self.select_all_clips();
+            }
+            if do_clear_sel {
+                self.clear_clip_selection();
             }
         } else {
             self.key_step_dir = 0;
@@ -6721,6 +6873,106 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn timeline_marquee_box_selects_moves_and_deletes_multiple_clips() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let c1 = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("a.osv"), 4.0, 120, 30.0, Some(0.0))
+            .unwrap();
+        let c2 = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("b.osv"), 4.0, 120, 30.0, Some(4.0))
+            .unwrap();
+        let c3 = viewer
+            .timeline
+            .add_clip(1, PathBuf::from("c.osv"), 4.0, 120, 30.0, Some(3.0))
+            .unwrap();
+        let c4 = viewer
+            .timeline
+            .add_clip(1, PathBuf::from("d.osv"), 3.0, 90, 30.0, Some(10.0))
+            .unwrap();
+        viewer.timeline_height = Some(280.0);
+
+        let run_frame = |viewer: &mut Viewer, events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            ));
+            raw.events = events;
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        };
+
+        // Warm up layout
+        run_frame(&mut viewer, vec![]);
+        run_frame(&mut viewer, vec![]);
+
+        // Timeline panel is at bottom: y in ~480..760.
+        // Empty space far to the right of all clips (~x=1100, y=565) dragged down-left across V2 & V1 (~x=150, y=690)
+        let start = egui::pos2(1100.0, 565.0);
+        let mid = egui::pos2(500.0, 620.0);
+        let end = egui::pos2(150.0, 695.0);
+
+        run_frame(&mut viewer, vec![egui::Event::PointerMoved(start)]);
+        run_frame(
+            &mut viewer,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        run_frame(&mut viewer, vec![egui::Event::PointerMoved(mid)]);
+        run_frame(&mut viewer, vec![egui::Event::PointerMoved(end)]);
+        assert!(
+            viewer.timeline_marquee.as_ref().is_some_and(|m| m.active),
+            "Marquee selection should be active while dragging on empty timeline area"
+        );
+        run_frame(
+            &mut viewer,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(viewer.timeline_marquee.is_none());
+        let selected = viewer.all_selected_clip_ids();
+        assert!(
+            selected.len() >= 3,
+            "Marquee drag should select multiple clips across V1 and V2, got {:?}",
+            selected
+        );
+        assert!(selected.contains(&c1) && selected.contains(&c2) && selected.contains(&c3));
+
+        // Group move on overlay clips c3 & c4 preserves exact relative spacing (+2.5s)
+        let items = vec![(c3, 1, 3.0), (c4, 1, 10.0)];
+        assert!(viewer.timeline.move_clip_group(&items, 2.5, 0));
+        let t3 = viewer.timeline.find_clip(c3).unwrap().2.timeline_start;
+        let t4 = viewer.timeline.find_clip(c4).unwrap().2.timeline_start;
+        assert!((t3 - 5.5).abs() < 1e-4 && (t4 - 12.5).abs() < 1e-4);
+
+        // Multi-delete removes all selected clips in one undoable step, and Ctrl+Z restores all of them
+        viewer.set_multi_selected_clips([c2, c3]);
+        let before = viewer.snapshot_undo_state();
+        viewer.push_undo_state(before);
+        viewer.delete_selected_clip(&ctx);
+        assert!(viewer.timeline.find_clip(c2).is_none());
+        assert!(viewer.timeline.find_clip(c3).is_none());
+        assert!(viewer.timeline.find_clip(c1).is_some());
+        assert!(viewer.timeline.find_clip(c4).is_some());
+
+        assert!(viewer.undo(&ctx));
+        assert!(viewer.timeline.find_clip(c2).is_some());
+        assert!(viewer.timeline.find_clip(c3).is_some());
+        let restored_sel = viewer.all_selected_clip_ids();
+        assert_eq!(restored_sel, vec![c2, c3]);
     }
 
     #[test]
