@@ -3589,6 +3589,38 @@ impl Viewer {
                 });
 
                 inspector_card(ui, "Luz", None, |ui| {
+                    let lb_pct_label = format!("{}%", (img.light_balance * 100.0).round() as i32);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Balanceo de luces")
+                                .size(11.5)
+                                .strong()
+                                .color(if img.light_balance > 1e-3 { SIGNAL } else { INK }),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(lb_pct_label)
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(if img.light_balance > 1e-3 { SIGNAL } else { MUTED }),
+                            );
+                        });
+                    });
+                    let mut lb_pct = (img.light_balance * 100.0).round() as i32;
+                    if thin_glow_slider_i32(
+                        ui,
+                        "img-light-balance",
+                        &mut lb_pct,
+                        0..=100,
+                        "%",
+                        Some(0),
+                        true,
+                        "Equilibra zonas demasiado brillantes y levanta sombras oscuras sin alterar los tonos medios bien expuestos · Doble clic para restablecer",
+                    ) {
+                        img.light_balance = (lb_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    }
+                    ui.add_space(5.0);
+
                     let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
                         ui.label(RichText::new(label).size(11.5).color(MUTED));
                         let mut pct = (*val / scale * 100.0).round() as i32;
@@ -3699,6 +3731,7 @@ impl Viewer {
                         img.tint = 0.0;
                         img.highlights = 0.0;
                         img.shadows = 0.0;
+                        img.light_balance = 0.0;
                         img.sharpness = 0.0;
                     }
                     if ui

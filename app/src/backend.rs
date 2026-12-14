@@ -457,7 +457,14 @@ pub fn apply_image_adjustments(
     let tint_b = adj.tint * 0.12;
     let hi = adj.highlights * 0.35;
     let sh = adj.shadows * 0.35;
-    let do_basic = !adj.basic_is_identity();
+    let do_basic = adj.brightness.abs() >= 1e-4
+        || adj.contrast.abs() >= 1e-4
+        || adj.saturation.abs() >= 1e-4
+        || adj.exposure.abs() >= 1e-4
+        || adj.temperature.abs() >= 1e-4
+        || adj.tint.abs() >= 1e-4
+        || adj.highlights.abs() >= 1e-4
+        || adj.shadows.abs() >= 1e-4;
     let do_tone = hi.abs() > 1e-4 || sh.abs() > 1e-4;
     let do_sat = (sat - 1.0).abs() > 1e-4;
     let do_hsl = !adj.hsl_is_identity();
@@ -630,10 +637,34 @@ pub fn apply_image_adjustments(
         }
     };
 
-    if slice.len() >= 128 * 1024 {
-        slice.par_chunks_exact_mut(row_bytes).enumerate().for_each(process_row);
-    } else {
-        slice.chunks_exact_mut(row_bytes).enumerate().for_each(process_row);
+    if do_basic || do_hsl || do_wheels || do_curves {
+        if slice.len() >= 128 * 1024 {
+            slice
+                .par_chunks_exact_mut(row_bytes)
+                .enumerate()
+                .for_each(process_row);
+        } else {
+            slice
+                .chunks_exact_mut(row_bytes)
+                .enumerate()
+                .for_each(process_row);
+        }
+    }
+
+    // Adaptive local dynamic-range balance ("Balanceo de luces"):
+    // Compresses overly bright highlights and lifts deep shadows using a fast low-res local
+    // luminance envelope while keeping well-exposed midtones (0.38..=0.62) completely untouched.
+    if adj.light_balance > 1e-4 && width >= 4 && height >= 4 {
+        apply_light_balance(
+            slice,
+            width,
+            height,
+            channels,
+            adj.light_balance,
+            color_mask,
+            cos_r,
+            sin_r,
+        );
     }
 
     // Optional Contrast-Adaptive Sharpening (CAS-style edge-aware 5-tap unsharp mask)
@@ -697,6 +728,203 @@ pub fn apply_image_adjustments(
                 .enumerate()
                 .for_each(sharpen_row);
         }
+    }
+}
+
+#[inline]
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_light_balance(
+    slice: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    strength: f32,
+    color_mask: Option<ImageMask>,
+    cos_r: f32,
+    sin_r: f32,
+) {
+    let row_bytes = width * channels;
+    // Build a fast ~1/8 resolution luminance envelope (~160x90 for 1080p) to separate
+    // large bright/dark illumination regions from local edge/texture detail.
+    let ds = ((width.max(height) / 140).max(1)).min(12);
+    let lw = width.div_ceil(ds).max(2);
+    let lh = height.div_ceil(ds).max(2);
+    let mut env = vec![0.0_f32; lw * lh];
+    for ly in 0..lh {
+        let y0 = (ly * ds).min(height - 1);
+        let y1 = ((ly + 1) * ds).min(height);
+        for lx in 0..lw {
+            let x0 = (lx * ds).min(width - 1);
+            let x1 = ((lx + 1) * ds).min(width);
+            let mut sum = 0.0_f32;
+            let mut cnt = 0.0_f32;
+            let step_y = ((y1 - y0) / 3).max(1);
+            let step_x = ((x1 - x0) / 3).max(1);
+            let mut y = y0;
+            while y < y1 {
+                let row_off = y * row_bytes;
+                let mut x = x0;
+                while x < x1 {
+                    let o = row_off + x * channels;
+                    let r = f32::from(slice[o]);
+                    let g = f32::from(slice[o + 1]);
+                    let b = f32::from(slice[o + 2]);
+                    sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) * (1.0 / 255.0);
+                    cnt += 1.0;
+                    x += step_x;
+                }
+                y += step_y;
+            }
+            env[ly * lw + lx] = if cnt > 0.0 { sum / cnt } else { 0.5 };
+        }
+    }
+
+    // Two separable box-blur passes on the tiny grid -> smooth halo-free illumination field
+    let radius = ((lw.max(lh) / 28).max(1)).min(6);
+    let mut tmp = vec![0.0_f32; lw * lh];
+    for _ in 0..2 {
+        for y in 0..lh {
+            let base = y * lw;
+            for x in 0..lw {
+                let a = x.saturating_sub(radius);
+                let b = (x + radius + 1).min(lw);
+                let mut s = 0.0_f32;
+                for ix in a..b {
+                    s += env[base + ix];
+                }
+                tmp[base + x] = s / (b - a) as f32;
+            }
+        }
+        for y in 0..lh {
+            let a = y.saturating_sub(radius);
+            let b = (y + radius + 1).min(lh);
+            let inv = 1.0 / (b - a) as f32;
+            for x in 0..lw {
+                let mut s = 0.0_f32;
+                for iy in a..b {
+                    s += tmp[iy * lw + x];
+                }
+                env[y * lw + x] = s * inv;
+            }
+        }
+    }
+
+    let inv_w = 2.0 / width as f32;
+    let inv_h = 2.0 / height as f32;
+    let scale_x = (lw as f32 - 1.0) / (width.saturating_sub(1).max(1) as f32);
+    let scale_y = (lh as f32 - 1.0) / (height.saturating_sub(1).max(1) as f32);
+
+    let balance_row = |(y, row): (usize, &mut [u8])| {
+        let ny = (y as f32 + 0.5) * inv_h - 1.0;
+        let fy = (y as f32 * scale_y).clamp(0.0, (lh - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(lh - 1);
+        let wy = fy - y0 as f32;
+        let e_row0 = y0 * lw;
+        let e_row1 = y1 * lw;
+
+        for (x, px) in row.chunks_exact_mut(channels).enumerate() {
+            let eff_strength = if let Some(mask) = color_mask {
+                let nx = (x as f32 + 0.5) * inv_w - 1.0;
+                let m = mask.eval_at(nx, ny, cos_r, sin_r);
+                if m <= 1e-4 {
+                    continue;
+                }
+                strength * m
+            } else {
+                strength
+            };
+
+            let r = f32::from(px[0]) * (1.0 / 255.0);
+            let g = f32::from(px[1]) * (1.0 / 255.0);
+            let b = f32::from(px[2]) * (1.0 / 255.0);
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+            // Bilinear sample of the smooth local luminance envelope
+            let fx = (x as f32 * scale_x).clamp(0.0, (lw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(lw - 1);
+            let wx = fx - x0 as f32;
+            let e00 = env[e_row0 + x0];
+            let e10 = env[e_row0 + x1];
+            let e01 = env[e_row1 + x0];
+            let e11 = env[e_row1 + x1];
+            let env_l = (e00 * (1.0 - wx) + e10 * wx) * (1.0 - wy)
+                + (e01 * (1.0 - wx) + e11 * wx) * wy;
+
+            // Blend local envelope with pixel luma so small bright speculars/shadows also respond
+            // cleanly while strictly keeping midtones (0.38..=0.62) untouched.
+            let ref_l = 0.65 * env_l + 0.35 * luma;
+            let hi_mask = smoothstep(0.62, 0.98, ref_l);
+            let sh_mask = 1.0 - smoothstep(0.02, 0.38, ref_l);
+
+            if hi_mask <= 1e-5 && sh_mask <= 1e-5 {
+                continue;
+            }
+
+            let mut target_l = luma;
+            let detail = luma - env_l;
+
+            // 1. Highlight compression: pulls harsh highlights smoothly down & keeps cloud/highlight texture
+            if hi_mask > 1e-5 {
+                let excess = (ref_l - 0.62).max(0.0);
+                let pull = hi_mask * eff_strength * excess * 0.62;
+                let hi_detail = detail * hi_mask * eff_strength * 0.28;
+                target_l = (target_l - pull + hi_detail).clamp(0.0, 1.0);
+            }
+
+            // 2. Shadow lift: raises dark regions while protecting pitch-black floor & micro-contrast
+            if sh_mask > 1e-5 {
+                let toe = smoothstep(0.004, 0.045, luma);
+                let darkness = (0.38 - ref_l).max(0.0);
+                let lift = sh_mask * toe * eff_strength * darkness * 0.92;
+                let sh_detail = detail * sh_mask * toe * eff_strength * 0.22;
+                target_l = (target_l + lift + sh_detail).clamp(0.0, 1.0);
+            }
+
+            // Chrominance-preserving luminance scaling (keeps natural hue & saturation)
+            let (nr, ng, nb) = if luma > 1e-4 {
+                let ratio = (target_l / luma).clamp(0.25, 3.5);
+                let mut rr = r * ratio;
+                let mut gg = g * ratio;
+                let mut bb = b * ratio;
+                // Soft gamut rolloff if a single saturated channel exceeds 1.0 after lift
+                let max_c = rr.max(gg).max(bb);
+                if max_c > 1.0 {
+                    let excess = max_c - 1.0;
+                    let denom = (max_c - target_l).max(1e-4);
+                    let t = (excess / denom).clamp(0.0, 1.0);
+                    rr = rr + (target_l - rr) * t;
+                    gg = gg + (target_l - gg) * t;
+                    bb = bb + (target_l - bb) * t;
+                }
+                (rr, gg, bb)
+            } else {
+                let d = target_l - luma;
+                (r + d, g + d, b + d)
+            };
+
+            px[0] = (nr.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            px[1] = (ng.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            px[2] = (nb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+        }
+    };
+
+    if slice.len() >= 128 * 1024 {
+        slice
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(balance_row);
+    } else {
+        slice
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(balance_row);
     }
 }
 
@@ -1125,6 +1353,49 @@ mod tests {
         assert!(
             dark_edge < 100 && bright_edge > 160,
             "Sharpening must boost edge contrast (dark={dark_edge}, bright={bright_edge})"
+        );
+
+        // 7. Adaptive light balance compresses bright highlights, lifts dark shadows,
+        //    preserves pitch-black floor, and leaves well-exposed midtones untouched.
+        let mut lb_buf = vec![0_u8; 32 * 32 * 3];
+        for y in 0..32 {
+            for x in 0..32 {
+                let val = match (x < 16, y < 16) {
+                    (true, true) => 26_u8,   // deep shadow quadrant
+                    (false, true) => 128_u8, // well-exposed midtone quadrant
+                    (true, false) => 242_u8, // very bright highlight quadrant
+                    (false, false) => 2_u8,  // near-black floor quadrant
+                };
+                let o = (y * 32 + x) * 3;
+                lb_buf[o] = val;
+                lb_buf[o + 1] = val;
+                lb_buf[o + 2] = val;
+            }
+        }
+        let lb_adj = ImageAdjustments {
+            light_balance: 0.85,
+            ..ImageAdjustments::default()
+        };
+        apply_image_adjustments(&mut lb_buf, 32, 32, 3, &lb_adj);
+        let sh_px = lb_buf[(6 * 32 + 6) * 3];
+        let mid_px = lb_buf[(6 * 32 + 24) * 3];
+        let hi_px = lb_buf[(24 * 32 + 6) * 3];
+        let blk_px = lb_buf[(24 * 32 + 24) * 3];
+        assert!(
+            sh_px > 48,
+            "Light balance must noticeably lift dark shadows (got {sh_px})"
+        );
+        assert!(
+            hi_px < 220,
+            "Light balance must compress harsh highlights (got {hi_px})"
+        );
+        assert!(
+            mid_px.abs_diff(128) <= 3,
+            "Light balance must keep well-exposed midtones intact (got {mid_px})"
+        );
+        assert!(
+            blk_px <= 12,
+            "Light balance must keep pure black dark without milky haze (got {blk_px})"
         );
     }
 }
