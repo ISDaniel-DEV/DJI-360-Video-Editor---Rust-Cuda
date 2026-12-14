@@ -187,6 +187,48 @@ impl BgLayer {
         }
         Ok(self.clip.is_some())
     }
+
+    /// Non-blocking frame drain used during 2x shuttle so background tracks never stall the UI thread.
+    fn poll_to_nonblocking(&mut self, target: u32) {
+        let clamped = target.min(self.source.timing.frames.saturating_sub(1));
+        if self.frame >= clamped {
+            return;
+        }
+        if let Some((_, cached, tok)) = self.history.iter().find(|(idx, _, _)| *idx == clamped) {
+            self.clip = Some(Clip {
+                lenses: self.source.lenses,
+                frame: cached.clone(),
+            });
+            self.frame = clamped;
+            self.frame_token = *tok;
+            return;
+        }
+        let mut drained = 0_u32;
+        while self.decoder_next_frame <= clamped && drained < 6 {
+            let Some(dec) = &self.decoder else {
+                break;
+            };
+            match dec.poll() {
+                Ok(crate::osv::PollFrame::Ready(img)) => {
+                    let idx = self.decoder_next_frame;
+                    self.decoder_next_frame += 1;
+                    let tok = crate::playback::next_frame_token();
+                    if self.history.len() >= 6 {
+                        self.history.pop_front();
+                    }
+                    self.history.push_back((idx, img.clone(), tok));
+                    self.clip = Some(Clip {
+                        lenses: self.source.lenses,
+                        frame: img,
+                    });
+                    self.frame = idx;
+                    self.frame_token = tok;
+                    drained += 1;
+                }
+                _ => break,
+            }
+        }
+    }
 }
 
 struct ExtraAudio {
@@ -1718,7 +1760,9 @@ impl Viewer {
                 }
             }
             self.scrub_exact = Some(res);
-            if self.scrub_time.is_some() {
+            if self.scrub_time.is_some()
+                || (self.timeline_playing && self.playback_speed > 1.05)
+            {
                 self.rendered = None;
             }
         }
@@ -1752,7 +1796,9 @@ impl Viewer {
                     }
                 }
             }
-            if self.scrub_time.is_some() {
+            if self.scrub_time.is_some()
+                || (self.timeline_playing && self.playback_speed > 1.05)
+            {
                 self.rendered = None;
             }
         }
@@ -2606,12 +2652,17 @@ impl Viewer {
             return;
         }
         if self.timeline_playing {
+            let was_fast = self.playback_speed > 1.05;
             self.timeline_playing = false;
             self.playback_speed = 1.0;
             self.extra_audio.clear();
             self.clear_preload();
             if let Some(doc) = &mut self.document {
                 doc.pause();
+            }
+            if was_fast {
+                // Snap paused preview to the exact full-quality frame at playhead_sec.
+                self.seek_timeline_impl(self.playhead_sec, !self.camera_free_look, ctx);
             }
             return;
         }
@@ -2639,6 +2690,22 @@ impl Viewer {
         ctx.request_repaint();
     }
 
+    pub(super) fn reset_shuttle_to_1x(&mut self, ctx: &egui::Context) {
+        self.playback_speed = 1.0;
+        self.last_gap_tick = Instant::now();
+        self.rendered = None;
+        if self.timeline_playing {
+            if let Some((_, clip)) = self.timeline.active_clip_at(self.playhead_sec) {
+                let clip = clip.clone();
+                let nf = clip.source_frame_at(self.playhead_sec);
+                self.ensure_clip_loaded(&clip, nf, true, ctx);
+            } else if let Some(doc) = &mut self.document {
+                doc.reset_playback_clock();
+            }
+        }
+        ctx.request_repaint();
+    }
+
     /// Shuttle fast-forward (`L` key):
     /// - When paused: starts playback at 1x.
     /// - When playing: cycles playback speed `1x -> 2x -> 4x -> 8x -> 1x`.
@@ -2651,7 +2718,7 @@ impl Viewer {
             self.toggle_playback(ctx);
             return;
         }
-        self.playback_speed = if self.playback_speed < 1.5 {
+        let next_speed = if self.playback_speed < 1.5 {
             2.0
         } else if self.playback_speed < 3.0 {
             4.0
@@ -2660,17 +2727,155 @@ impl Viewer {
         } else {
             1.0
         };
-        if self.playback_speed > 1.05 {
-            self.extra_audio.clear();
+        if next_speed <= 1.05 {
+            self.reset_shuttle_to_1x(ctx);
+            return;
+        }
+        self.playback_speed = next_speed;
+        self.extra_audio.clear();
+        self.clear_preload();
+        if let Some(doc) = &mut self.document {
+            doc.drop_audio();
+            if next_speed > 2.5 {
+                doc.pause();
+            } else {
+                doc.reset_playback_clock();
+            }
         }
         self.last_gap_tick = Instant::now();
-        if let Some(doc) = &mut self.document {
-            doc.reset_playback_clock();
-        }
         ctx.request_repaint();
     }
 
+    fn tick_fast_shuttle(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_gap_tick)
+            .as_secs_f64()
+            .min(0.08);
+        self.last_gap_tick = now;
+        let speed = self.playback_speed.clamp(2.0, 8.0);
+        let total = self.timeline_duration();
+        if total <= 0.0 {
+            self.timeline_playing = false;
+            self.playback_speed = 1.0;
+            return;
+        }
+        self.playhead_sec = (self.playhead_sec + dt * speed).min(total);
+        if self.playhead_sec >= total - 1e-4 {
+            self.playhead_sec = total;
+            self.timeline_playing = false;
+            self.playback_speed = 1.0;
+            self.extra_audio.clear();
+            self.clear_preload();
+            if let Some(doc) = &mut self.document {
+                doc.pause();
+            }
+            self.seek_timeline_impl(total, !self.camera_free_look, ctx);
+            return;
+        }
+
+        self.keep_playhead_in_view();
+        if !self.camera_free_look {
+            self.sync_camera_at(self.playhead_sec);
+        }
+
+        let visible: Vec<TimelineClip> = self
+            .timeline
+            .visible_clips_at(self.playhead_sec)
+            .into_iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+
+        // Ensure RAM ScrubStrips are queued for every visible track (so 2+ simultaneous videos run effortlessly).
+        for layer in &visible {
+            let pk = path_key(&layer.path);
+            if !self.scrub_strips.contains_key(&pk) {
+                if let Some(src) = self.source_cache.get(&pk).cloned().or_else(|| {
+                    self.document
+                        .as_ref()
+                        .filter(|d| same_path(&d.path, &layer.path))
+                        .map(|d| d.source.clone())
+                }) {
+                    self.enqueue_scrub_strip(ctx, layer.path.clone(), src);
+                }
+            }
+        }
+
+        // At 2x, non-blockingly drain ready decoded frames from already-open decoders so crisp frames
+        // are used whenever the decoder keeps up, with instant RAM ScrubStrip fallback if 2x 8K lags.
+        if speed <= 2.5 {
+            if let Some(top) = visible.last() {
+                let tf = top.source_frame_at(self.playhead_sec);
+                if let Some(doc) = &mut self.document {
+                    if same_path(&doc.path, &top.path) {
+                        doc.drop_audio();
+                        doc.poll_to_frame_nonblocking(tf);
+                    }
+                }
+            }
+            for layer in visible.iter().take(visible.len().saturating_sub(1)) {
+                if let Some(bg) = self.bg_layers.get_mut(&layer.id) {
+                    bg.poll_to_nonblocking(layer.source_frame_at(self.playhead_sec));
+                }
+            }
+        } else {
+            if let Some(doc) = &mut self.document {
+                if doc.playing {
+                    doc.pause();
+                }
+            }
+            for bg in self.bg_layers.values_mut() {
+                bg.decoder = None;
+            }
+        }
+
+        // If any top visible clip has a sparse strip (> 12 frames away, e.g. long > 2-min clip),
+        // submit a single non-blocking background frame decode so it still updates smoothly.
+        if let Some(top) = visible.last() {
+            let tf = top.source_frame_at(self.playhead_sec);
+            let pk = path_key(&top.path);
+            let strip_dist = self
+                .scrub_strips
+                .get(&pk)
+                .and_then(|s| s.nearest(tf))
+                .map(|(f, _, _)| f.abs_diff(tf));
+            let doc_close = self
+                .document
+                .as_ref()
+                .is_some_and(|d| same_path(&d.path, &top.path) && d.frame.abs_diff(tf) <= 4);
+            if !doc_close
+                && strip_dist.is_none_or(|d| d > 12)
+                && self.last_scrub_submit.elapsed() >= Duration::from_millis(65)
+            {
+                if let Some(source) = self.source_cache.get(&pk).cloned().or_else(|| {
+                    self.document
+                        .as_ref()
+                        .filter(|d| same_path(&d.path, &top.path))
+                        .map(|d| d.source.clone())
+                }) {
+                    self.last_scrub_submit = Instant::now();
+                    self.scrub_worker.submit(
+                        ScrubRequest {
+                            path: top.path.clone(),
+                            path_key: pk,
+                            source,
+                            frame: tf,
+                        },
+                        ctx,
+                    );
+                }
+            }
+        }
+
+        self.extra_audio.clear();
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
     fn tick_timeline(&mut self, ctx: &egui::Context) {
+        if self.timeline_playing && self.playback_speed > 1.05 && self.scrub_time.is_none() {
+            self.tick_fast_shuttle(ctx);
+            return;
+        }
         let active_clip = self
             .timeline
             .active_clip_at(self.playhead_sec)
@@ -3246,25 +3451,27 @@ impl Viewer {
             .as_ref()
             .filter(|d| same_path(&d.path, &clip.path))
             .and_then(|d| {
-                d.cached_frame(target_f).map(|(vf, tok)| {
-                    (
-                        Clip {
-                            lenses: d.clip.lenses,
-                            frame: vf.clone(),
-                        },
-                        tok,
-                    )
-                })
+                d.cached_frame(target_f)
+                    .or_else(|| (d.frame.abs_diff(target_f) <= 3).then_some((&d.clip.frame, d.frame_token)))
+                    .map(|(vf, tok)| {
+                        (
+                            Clip {
+                                lenses: d.clip.lenses,
+                                frame: vf.clone(),
+                            },
+                            tok,
+                        )
+                    })
             })
             .or_else(|| {
                 self.bg_layers.get(&clip.id).and_then(|bg| {
-                    if bg.frame == target_f {
+                    if bg.frame.abs_diff(target_f) <= 3 {
                         bg.clip.as_ref().map(|c| (c.clone(), bg.frame_token))
                     } else {
                         bg.history
                             .iter()
                             .rev()
-                            .find(|(f, _, _)| *f == target_f)
+                            .find(|(f, _, _)| f.abs_diff(target_f) <= 2)
                             .map(|(_, vf, tok)| {
                                 (
                                     Clip {
@@ -3370,15 +3577,25 @@ impl Viewer {
             ui.painter().rect_filled(area, 0.0, Color32::from_rgb(13, 17, 22));
             return;
         }
-        let scale = (self.preview_quality.viewport_max_dim() / area.width().max(area.height())).min(1.0);
+        let is_fast_shuttle = self.timeline_playing && self.playback_speed > 1.05;
+        let max_dim = if is_fast_shuttle {
+            self.preview_quality.viewport_max_dim().min(1280.0)
+        } else {
+            self.preview_quality.viewport_max_dim()
+        };
+        let scale = (max_dim / area.width().max(area.height())).min(1.0);
         let size = [
             (area.width() * scale).round().max(2.0) as usize,
             (area.height() * scale).round().max(2.0) as usize,
         ];
 
-        // Non-blocking live video scrubbing path: renders and composites ALL visible overlapping tracks
-        // from RAM strips/caches at 60-120 FPS without touching synchronous multi-track decoders.
-        if let Some(scrub_t) = self.scrub_time {
+        // Non-blocking multi-track fast path for BOTH live playhead scrubbing AND 2x/4x/8x shuttle:
+        // renders & composites ALL visible overlapping tracks from RAM strips/caches at 60+ FPS
+        // without ever blocking UI on synchronous multi-track FFmpeg decoding.
+        if let Some(scrub_t) = self
+            .scrub_time
+            .or_else(|| is_fast_shuttle.then_some(self.playhead_sec))
+        {
             let stack: Vec<TimelineClip> = self
                 .timeline
                 .visible_clips_at(scrub_t)
@@ -3545,6 +3762,21 @@ impl Viewer {
                         {
                             draw_mask_overlay(&ui.painter_at(area), area, mask);
                         }
+                    }
+                    return;
+                }
+                if is_fast_shuttle {
+                    // Never fall through to blocking BgLayer::sync_to during 2x/4x/8x shuttle
+                    // while ScrubStrip Phase 1 is warming up in the background.
+                    if let Some(texture) = &self.texture {
+                        ui.painter().image(
+                            texture.id(),
+                            area,
+                            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().rect_filled(area, 0.0, Color32::from_rgb(13, 17, 22));
                     }
                     return;
                 }
@@ -6241,5 +6473,187 @@ mod tests {
         assert!((viewer.library_width.unwrap() - 210.0).abs() <= 1.0);
         assert!((viewer.inspector_width.unwrap() - 370.0).abs() <= 1.0);
         assert!((viewer.timeline_height.unwrap() - 240.0).abs() <= 1.0);
+    }
+
+    #[test]
+    fn fast_shuttle_2x_4x_8x_runs_smoothly_with_two_overlapping_videos() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let p_v1 = PathBuf::from("C:\\clips\\shuttle_v1.osv");
+        let p_v2 = PathBuf::from("C:\\clips\\shuttle_v2.osv");
+        let _c1 = viewer
+            .timeline
+            .add_clip(0, p_v1.clone(), 20.0, 600, 30.0, Some(0.0))
+            .unwrap();
+        let c2 = viewer
+            .timeline
+            .add_clip(1, p_v2.clone(), 20.0, 600, 30.0, Some(0.0))
+            .unwrap();
+        if let Some((_, _, clip)) = viewer.timeline.find_clip_mut(c2) {
+            clip.edits.opacity = 0.65;
+            clip.edits.scale = 0.5;
+        }
+        let make_strip = |base_tok: u64, color: [u8; 3]| -> Arc<ScrubStrip> {
+            let lenses = [
+                crate::projection::Lens {
+                    dimensions: (32, 32),
+                    focal: [10.0, 10.0],
+                    center: [16.0, 16.0],
+                    radial: [0.0; 5],
+                    tangent: [0.0; 2],
+                    world_to_lens: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                    occlusion: [[0.0; 2]; crate::projection::MAX_OCCLUSION_POINTS],
+                    occlusion_count: 0,
+                };
+                2
+            ];
+            let entries = (0..100_u32)
+                .map(|i| {
+                    let mut img = image::RgbImage::new(64, 32);
+                    let shade = ((i * 2) % 180) as u8;
+                    for px in img.pixels_mut() {
+                        *px = image::Rgb([
+                            color[0].saturating_add(shade / 4),
+                            color[1].saturating_add(shade / 4),
+                            color[2],
+                        ]);
+                    }
+                    (i * 6, VideoFrame::Rgb24(img), base_tok + u64::from(i))
+                })
+                .collect();
+            Arc::new(ScrubStrip { lenses, entries })
+        };
+        viewer
+            .scrub_strips
+            .insert(path_key(&p_v1), make_strip(5000, [180, 40, 40]));
+        viewer
+            .scrub_strips
+            .insert(path_key(&p_v2), make_strip(6000, [40, 40, 180]));
+
+        for speed in [2.0_f64, 4.0, 8.0] {
+            viewer.playhead_sec = 0.0;
+            viewer.timeline_playing = true;
+            viewer.playback_speed = speed;
+            let mut max_frame_ms = 0.0_f64;
+            let mut distinct_renders = HashSet::new();
+            for _ in 0..8 {
+                // Simulate ~25ms wall time per tick
+                viewer.last_gap_tick = Instant::now() - Duration::from_millis(25);
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 760.0),
+                ));
+                let t0 = Instant::now();
+                let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+                max_frame_ms = max_frame_ms.max(t0.elapsed().as_secs_f64() * 1000.0);
+                if let Some(view) = viewer.rendered {
+                    distinct_renders.insert(view.5);
+                }
+            }
+            // 8 ticks * 25ms = 0.20s wall time -> playhead advances ~0.20 * speed seconds
+            let expected_min = 0.16 * speed;
+            assert!(
+                viewer.playhead_sec >= expected_min,
+                "Speed {speed}x under-advanced playhead: {} < {expected_min}",
+                viewer.playhead_sec
+            );
+            assert!(
+                distinct_renders.len() >= 2,
+                "Speed {speed}x failed to render distinct composite frames: {}",
+                distinct_renders.len()
+            );
+            assert!(
+                max_frame_ms < 80.0,
+                "Speed {speed}x frame time too slow with 2 overlapping videos: {max_frame_ms:.2}ms"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "diagnostico real de 2x/4x/8x con 2 videos OSV simultaneos"]
+    fn benchmark_fast_shuttle_two_real_osv_videos() {
+        let e1 = PathBuf::from(r"E:\DJI Studio\CAM_20260725182409_0033_D.OSV");
+        let e2 = PathBuf::from(r"E:\DJI Studio\CAM_20260725181741_0035_D.OSV");
+        let c1 = PathBuf::from(r"C:\Users\sdani\Videos\Tests DJI\CAM_20261208162750_0043_D.OSV");
+        let (p1, p2) = if e1.is_file() && e2.is_file() {
+            (e1, e2)
+        } else if c1.is_file() {
+            (c1.clone(), c1)
+        } else {
+            panic!("No real .OSV sample found on E:\\DJI Studio or C:\\Users\\sdani\\Videos\\Tests DJI");
+        };
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let s1 = Source::open_with_quality(&p1, PreviewQuality::Original).unwrap();
+        let s2 = if same_path(&p1, &p2) {
+            s1.clone()
+        } else {
+            Source::open_with_quality(&p2, PreviewQuality::Original).unwrap()
+        };
+        let d1 = s1.timing.seconds(s1.timing.frames);
+        let d2 = s2.timing.seconds(s2.timing.frames);
+        let fps1 = 1.0 / s1.timing.seconds(1);
+        let fps2 = 1.0 / s2.timing.seconds(1);
+        viewer.source_cache.insert(path_key(&p1), s1.clone());
+        viewer.source_cache.insert(path_key(&p2), s2.clone());
+        let mut strip1 = None;
+        s1.extract_scrub_strip_progressive(&p1, crate::playback::next_frame_token, |st| {
+            strip1 = Some(st);
+            true
+        })
+        .unwrap();
+        let strip1 = Arc::new(strip1.unwrap());
+        let strip2 = if same_path(&p1, &p2) {
+            strip1.clone()
+        } else {
+            let mut st2 = None;
+            s2.extract_scrub_strip_progressive(&p2, crate::playback::next_frame_token, |st| {
+                st2 = Some(st);
+                true
+            })
+            .unwrap();
+            Arc::new(st2.unwrap())
+        };
+        viewer.scrub_strips.insert(path_key(&p1), strip1);
+        viewer.scrub_strips.insert(path_key(&p2), strip2);
+
+        let _c1 = viewer.timeline.add_clip(0, p1, d1, 600, fps1, Some(0.0)).unwrap();
+        let c2 = viewer.timeline.add_clip(1, p2, d2, 600, fps2, Some(0.0)).unwrap();
+        if let Some((_, _, clip)) = viewer.timeline.find_clip_mut(c2) {
+            clip.in_time = (d2 * 0.2).min(2.0);
+            clip.edits.opacity = 0.65;
+            clip.edits.scale = 0.5;
+        }
+
+        for speed in [2.0_f64, 4.0, 8.0] {
+            viewer.playhead_sec = 0.0;
+            viewer.timeline_playing = true;
+            viewer.playback_speed = speed;
+            let mut times_ms = Vec::new();
+            let mut distinct = HashSet::new();
+            for _ in 0..30 {
+                viewer.last_gap_tick = Instant::now() - Duration::from_millis(33);
+                let mut raw = egui::RawInput::default();
+                raw.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                ));
+                let t0 = Instant::now();
+                let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+                times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                if let Some(v) = viewer.rendered {
+                    distinct.insert(v.5);
+                }
+            }
+            let avg = times_ms.iter().sum::<f64>() / times_ms.len() as f64;
+            let max = times_ms.iter().copied().fold(0.0_f64, f64::max);
+            eprintln!(
+                "SHUTTLE {speed:.0}x (2x 8K OSV simultaneous, Original mode): avg={avg:.2}ms max={max:.2}ms playhead={:.2}s distinct_frames={}",
+                viewer.playhead_sec,
+                distinct.len()
+            );
+            assert!(avg < 16.0, "Average frame time exceeded 16ms at {speed}x: {avg:.2}ms");
+        }
     }
 }

@@ -423,6 +423,42 @@ impl Document {
         self.deadline = Instant::now();
     }
 
+    pub fn drop_audio(&mut self) {
+        self.audio = None;
+    }
+
+    /// Drains already-ready decoded frames non-blockingly up to `target` without ever blocking UI.
+    pub fn poll_to_frame_nonblocking(&mut self, target: u32) -> bool {
+        let last = self.source.timing.frames.saturating_sub(1);
+        let goal = target.min(last);
+        if self.frame >= goal || self.seek_to.is_some() {
+            return false;
+        }
+        let mut changed = false;
+        let mut drained = 0_u32;
+        while self.frame < goal && drained < 6 {
+            let Some(decoder) = &self.decoder else {
+                break;
+            };
+            match decoder.poll() {
+                Ok(PollFrame::Ready(frame)) => {
+                    let f_idx = self.decoder_next_frame;
+                    self.decoder_next_frame += 1;
+                    let tok = next_frame_token();
+                    self.record_history(f_idx, &frame, tok);
+                    self.clip.lenses = self.decoder_lenses;
+                    self.clip.frame = frame;
+                    self.frame = f_idx;
+                    self.frame_token = tok;
+                    changed = true;
+                    drained += 1;
+                }
+                Ok(PollFrame::Pending) | Ok(PollFrame::Eof) | Err(_) => break,
+            }
+        }
+        changed
+    }
+
     pub fn tick(
         &mut self,
         ctx: &egui::Context,

@@ -4153,7 +4153,9 @@ impl Viewer {
                     let stage = Rect::from_min_size(ui.max_rect().min, canvas);
                     ui.painter().rect_filled(stage, 0.0, VIEWPORT);
                     if self.document.is_some()
-                        || (self.scrub_time.is_some() && !self.timeline.is_empty())
+                        || ((self.scrub_time.is_some()
+                            || (self.timeline_playing && self.playback_speed > 1.05))
+                            && !self.timeline.is_empty())
                     {
                         let aspect = self.ratio();
                         let width = canvas.x.min(canvas.y * aspect).max(4.0);
@@ -4318,7 +4320,11 @@ impl Viewer {
             ui.painter().rect_filled(stage, 8.0, VIEWPORT);
             ui.painter()
                 .rect_stroke(stage, 8.0, Stroke::new(1.0_f32, EDGE), StrokeKind::Inside);
-            if self.document.is_some() || (self.scrub_time.is_some() && !self.timeline.is_empty()) {
+            if self.document.is_some()
+                || ((self.scrub_time.is_some()
+                    || (self.timeline_playing && self.playback_speed > 1.05))
+                    && !self.timeline.is_empty())
+            {
                 let aspect = self.ratio();
                 let width = (canvas.x - 16.0).min((canvas.y - 16.0) * aspect).max(4.0);
                 let height = width / aspect;
@@ -4517,10 +4523,7 @@ impl Viewer {
                     if speed_resp.hovered() { 1.4 } else { 0.95 },
                 );
                 if speed_resp.clicked() {
-                    self.playback_speed = 1.0;
-                    if let Some(doc) = &mut self.document {
-                        doc.reset_playback_clock();
-                    }
+                    self.reset_shuttle_to_1x(&context);
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
