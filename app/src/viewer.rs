@@ -75,6 +75,7 @@ struct MediaItem {
     path: PathBuf,
     kind: MediaKind,
     poster: TextureHandle,
+    poster_ready: bool,
     seconds: f64,
     frames: u32,
     fps: f64,
@@ -1039,6 +1040,152 @@ impl Viewer {
             .count()
     }
 
+    fn relink_media_dialog(&mut self, old_path: PathBuf, ctx: &egui::Context) {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(format!("Reasignar ubicación · {}", name(&old_path)))
+            .add_filter(
+                "Vídeos / Medios 360°",
+                &[
+                    "osv", "OSV", "mp4", "MP4", "mov", "MOV", "mkv", "mp3", "wav", "m4a", "flac",
+                    "ogg", "png", "jpg", "jpeg",
+                ],
+            )
+            .add_filter("Todos los archivos", &["*"]);
+        if let Some(parent) = old_path.parent().filter(|p| p.is_dir()) {
+            dialog = dialog.set_directory(parent);
+        }
+        if let Some(new_path) = dialog.pick_file() {
+            self.relink_media_path(&old_path, new_path, ctx);
+        }
+    }
+
+    /// Reassigns `old_path` to `new_path` across `Medios`, folder mappings, and all timeline clips
+    /// while preserving all clip edits, keyframes, color grading, masks, and audio settings.
+    /// Also auto-relinks any other missing/offline media files found by exact filename in the new folder.
+    fn relink_media_path(&mut self, old_path: &Path, new_path: PathBuf, ctx: &egui::Context) -> usize {
+        if same_path(old_path, &new_path) && new_path.exists() {
+            return 0;
+        }
+        let before = self.snapshot_undo_state();
+        self.push_undo_state(before);
+
+        let mut pairs: Vec<(PathBuf, PathBuf)> = vec![(old_path.to_path_buf(), new_path.clone())];
+        if let Some(new_dir) = new_path.parent().filter(|d| d.is_dir()) {
+            for item in &self.media {
+                if same_path(&item.path, old_path) || item.path.exists() {
+                    continue;
+                }
+                if let Some(fname) = item.path.file_name() {
+                    let candidate = new_dir.join(fname);
+                    if candidate.is_file()
+                        && !pairs.iter().any(|(o, _)| same_path(o, &item.path))
+                    {
+                        pairs.push((item.path.clone(), candidate));
+                    }
+                }
+            }
+        }
+
+        let mut relinked_active_doc = false;
+        let mut to_reload: Vec<PathBuf> = Vec::new();
+        for (old_p, new_p) in &pairs {
+            let old_key = path_key(old_p);
+            let new_key = path_key(new_p);
+
+            if let Some(folder) = self.media_folder_map.remove(&old_key) {
+                self.media_folder_map.entry(new_key.clone()).or_insert(folder);
+            }
+
+            let existing_new_idx = self
+                .media
+                .iter()
+                .position(|m| !same_path(&m.path, old_p) && same_path(&m.path, new_p));
+            if let Some(old_idx) = self.media.iter().position(|m| same_path(&m.path, old_p)) {
+                if existing_new_idx.is_some() {
+                    self.media.remove(old_idx);
+                } else {
+                    let item = &mut self.media[old_idx];
+                    item.path = new_p.clone();
+                    item.kind = MediaKind::from_path(new_p);
+                    item.poster_ready = false;
+                }
+            }
+
+            for track in &mut self.timeline.tracks {
+                for clip in &mut track.clips {
+                    if same_path(&clip.path, old_p) {
+                        clip.path = new_p.clone();
+                    }
+                }
+            }
+
+            self.source_cache.remove(&old_key);
+            self.scrub_strips.remove(&old_key);
+            self.scrub_strip_order.retain(|k| k != &old_key);
+            self.waveforms.remove(&old_key);
+            self.waveform_in_flight.remove(&old_key);
+            self.no_audio_paths.remove(&old_key);
+            self.bg_layers.retain(|_, bg| !same_path(&bg.path, old_p));
+            self.extra_audio.retain(|_, ea| !same_path(&ea.path, old_p));
+            if self
+                .preloaded_doc
+                .as_ref()
+                .is_some_and(|p| p.key.path_key == old_key)
+            {
+                self.preloaded_doc = None;
+            }
+            if self
+                .document
+                .as_ref()
+                .is_some_and(|d| same_path(&d.path, old_p))
+            {
+                relinked_active_doc = true;
+            }
+            if new_p.exists() && !to_reload.iter().any(|p| same_path(p, new_p)) {
+                to_reload.push(new_p.clone());
+            }
+        }
+
+        self.history_acted = true;
+        self.rendered = None;
+
+        if relinked_active_doc {
+            self.timeline_playing = false;
+            self.playback_speed = 1.0;
+            self.document = None;
+            self.active_doc_clip_id = None;
+            self.clear_preload();
+        }
+
+        // Reload relinked files to regenerate poster thumbnail, scrub strip, and waveform without adding duplicate clips
+        if !to_reload.is_empty() {
+            self.suppress_auto_clip = true;
+            if let Some((_, active_clip)) = self.timeline.active_clip_at(self.playhead_sec) {
+                let active_clip = active_clip.clone();
+                if to_reload.iter().any(|p| same_path(p, &active_clip.path)) {
+                    let nf = active_clip.source_frame_at(self.playhead_sec);
+                    self.ensure_clip_loaded(&active_clip, nf, false, ctx);
+                    to_reload.retain(|p| !same_path(p, &active_clip.path));
+                }
+            }
+            for p in to_reload {
+                self.enqueue_import(ctx, p);
+            }
+        }
+
+        let count = pairs.len();
+        self.export_message = Some(if count > 1 {
+            format!(
+                "Ubicación reasignada · {} (+{} archivos reconectados)",
+                name(&new_path),
+                count - 1
+            )
+        } else {
+            format!("Ubicación reasignada · {}", name(&new_path))
+        });
+        count
+    }
+
     fn maybe_autosave(&mut self, pointer_down: bool) {
         if pointer_down
             || self.clip_drag.is_some()
@@ -1244,17 +1391,47 @@ impl Viewer {
         self.recent_projects = crate::project::load_recent_projects();
         self.error = None;
 
-        // Collect all unique media paths from saved media bin and timeline clips
+        // Collect all unique media paths from saved media bin and timeline clips;
+        // missing files are kept as offline placeholders in Medios so the user can relink them.
         let mut to_load: Vec<PathBuf> = Vec::new();
+        let mut offline_paths: Vec<PathBuf> = Vec::new();
         for p in saved.media_paths.into_iter().chain(
             self.timeline
                 .tracks
                 .iter()
                 .flat_map(|t| t.clips.iter().map(|c| c.path.clone())),
         ) {
-            if p.exists() && !to_load.iter().any(|existing| same_path(existing, &p)) {
-                to_load.push(p);
+            if p.exists() {
+                if !to_load.iter().any(|existing| same_path(existing, &p)) {
+                    to_load.push(p);
+                }
+            } else if !offline_paths.iter().any(|existing| same_path(existing, &p)) {
+                offline_paths.push(p);
             }
+        }
+        for missing_p in &offline_paths {
+            let clip_meta = self
+                .timeline
+                .tracks
+                .iter()
+                .flat_map(|t| t.clips.iter())
+                .find(|c| same_path(&c.path, missing_p))
+                .map(|c| (c.source_duration, c.source_frames, c.fps))
+                .unwrap_or((0.0, 0, 30.0));
+            let tex_name = format!("offline-poster-{}", path_key(missing_p));
+            self.media.push(MediaItem {
+                path: missing_p.clone(),
+                kind: MediaKind::from_path(missing_p),
+                poster: ctx.load_texture(
+                    tex_name,
+                    egui::ColorImage::new([16, 9], Color32::from_rgb(38, 22, 24)),
+                    TextureOptions::LINEAR,
+                ),
+                poster_ready: false,
+                seconds: clip_meta.0,
+                frames: clip_meta.1,
+                fps: clip_meta.2,
+            });
         }
         self.suppress_auto_clip = !to_load.is_empty();
         for media_path in to_load {
@@ -1267,7 +1444,15 @@ impl Viewer {
         self.last_autosave_fp = Some(fp.clone());
         self.last_manual_save_fp = Some(fp);
         self.autosave_note = Some("Cargado".to_owned());
-        self.export_message = Some(format!("Proyecto cargado · {}", name(&path)));
+        self.export_message = Some(if offline_paths.is_empty() {
+            format!("Proyecto cargado · {}", name(&path))
+        } else {
+            format!(
+                "Proyecto cargado · {} ({} archivo(s) sin conexión: clic derecho → Reasignar)",
+                name(&path),
+                offline_paths.len()
+            )
+        });
     }
 
     fn start_scan(&mut self, ctx: &egui::Context) {
@@ -1811,7 +1996,12 @@ impl Viewer {
                 let timing = document.source.timing;
                 let fps = (1.0 / timing.seconds(1)).max(1.0);
                 let seconds = timing.seconds(timing.frames);
-                if !self.media.iter().any(|item| same_path(&item.path, &document.path)) {
+                let existing_idx = self
+                    .media
+                    .iter()
+                    .position(|item| same_path(&item.path, &document.path));
+                let needs_poster = existing_idx.is_none_or(|i| !self.media[i].poster_ready);
+                if needs_poster {
                     let size = [192, 108];
                     let pixels = self.engine.render_rgba(
                         &document.clip,
@@ -1822,24 +2012,40 @@ impl Viewer {
                         size[0],
                         size[1],
                     );
-                    let tex_name = format!("clip-poster-{}", path_key(&document.path));
+                    let tex_name = format!(
+                        "clip-poster-{}-{}",
+                        path_key(&document.path),
+                        document.frame_token
+                    );
                     let kind = MediaKind::from_path(&document.path);
-                    self.media.push(MediaItem {
-                        path: document.path.clone(),
-                        kind,
-                        poster: ctx.load_texture(
-                            tex_name,
-                            egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
-                            TextureOptions::LINEAR,
-                        ),
-                        seconds,
-                        frames: timing.frames,
-                        fps,
-                    });
-                    if let Some(active_folder) = &self.active_media_folder {
-                        self.media_folder_map
-                            .entry(path_key(&document.path))
-                            .or_insert_with(|| active_folder.clone());
+                    let poster = ctx.load_texture(
+                        tex_name,
+                        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
+                        TextureOptions::LINEAR,
+                    );
+                    if let Some(i) = existing_idx {
+                        let item = &mut self.media[i];
+                        item.kind = kind;
+                        item.poster = poster;
+                        item.poster_ready = true;
+                        item.seconds = seconds;
+                        item.frames = timing.frames;
+                        item.fps = fps;
+                    } else {
+                        self.media.push(MediaItem {
+                            path: document.path.clone(),
+                            kind,
+                            poster,
+                            poster_ready: true,
+                            seconds,
+                            frames: timing.frames,
+                            fps,
+                        });
+                        if let Some(active_folder) = &self.active_media_folder {
+                            self.media_folder_map
+                                .entry(path_key(&document.path))
+                                .or_insert_with(|| active_folder.clone());
+                        }
                     }
                 }
                 if document.source.has_audio {
@@ -4728,6 +4934,7 @@ mod tests {
                         path: PathBuf::from("CAM_20260725181741_0035_D.OSV"),
                         kind: MediaKind::Video,
                         poster,
+                        poster_ready: true,
                         seconds: 10.0,
                         frames: 300,
                         fps: 30.0,
@@ -5763,6 +5970,7 @@ mod tests {
             path: p1.clone(),
             kind: MediaKind::Video,
             poster: poster.clone(),
+            poster_ready: true,
             seconds: 8.0,
             frames: 240,
             fps: 30.0,
@@ -5771,6 +5979,7 @@ mod tests {
             path: p2.clone(),
             kind: MediaKind::Video,
             poster,
+            poster_ready: true,
             seconds: 6.0,
             frames: 180,
             fps: 30.0,
@@ -5890,5 +6099,77 @@ mod tests {
         assert_eq!(norm, r"E:\DJI Studio\CAM_001.OSV");
         let unc = Path::new(r"\\?\UNC\server\share\clip.osv");
         assert_eq!(normalize_windows_shell_path(unc), r"\\server\share\clip.osv");
+    }
+
+    #[test]
+    fn relink_media_updates_timeline_folders_and_auto_relinks_siblings() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let poster = ctx.load_texture(
+            "relink-test-poster",
+            egui::ColorImage::new([16, 9], Color32::DARK_GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+
+        let dir = std::env::temp_dir().join(format!("reversedji-relink-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let new_a = dir.join("clip_a.osv");
+        let new_b = dir.join("clip_b.osv");
+        std::fs::write(&new_a, b"dummy").unwrap();
+        std::fs::write(&new_b, b"dummy").unwrap();
+
+        let old_a = PathBuf::from(r"Z:\__missing__\old\clip_a.osv");
+        let old_b = PathBuf::from(r"Z:\__missing__\old\clip_b.osv");
+        viewer.media.push(MediaItem {
+            path: old_a.clone(),
+            kind: MediaKind::Video,
+            poster: poster.clone(),
+            poster_ready: false,
+            seconds: 10.0,
+            frames: 300,
+            fps: 30.0,
+        });
+        viewer.media.push(MediaItem {
+            path: old_b.clone(),
+            kind: MediaKind::Video,
+            poster,
+            poster_ready: false,
+            seconds: 8.0,
+            frames: 240,
+            fps: 30.0,
+        });
+        let folder = viewer.create_media_folder("Viaje");
+        viewer.move_media_to_folder(0, Some(&folder));
+        viewer.move_media_to_folder(1, Some(&folder));
+
+        let c1 = viewer
+            .timeline
+            .add_clip(0, old_a.clone(), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        let c2 = viewer
+            .timeline
+            .add_clip(1, old_b.clone(), 8.0, 240, 30.0, Some(2.0))
+            .unwrap();
+        // Add custom edits to verify they survive relinking intact
+        if let Some((_, _, clip)) = viewer.timeline.find_clip_mut(c1) {
+            clip.edits.image.temperature = 0.42;
+            clip.edits.opacity = 0.8;
+        }
+
+        // Relinking old_a -> new_a should also auto-relink offline sibling old_b -> new_b in the same folder!
+        let count = viewer.relink_media_path(&old_a, new_a.clone(), &ctx);
+        assert_eq!(count, 2);
+        assert_eq!(viewer.media[0].path, new_a);
+        assert_eq!(viewer.media[1].path, new_b);
+        assert_eq!(viewer.media_folder_of(&new_a), Some("Viaje"));
+        assert_eq!(viewer.media_folder_of(&new_b), Some("Viaje"));
+        let (_, _, clip1) = viewer.timeline.find_clip(c1).unwrap();
+        let (_, _, clip2) = viewer.timeline.find_clip(c2).unwrap();
+        assert_eq!(clip1.path, new_a);
+        assert_eq!(clip2.path, new_b);
+        assert!((clip1.edits.image.temperature - 0.42).abs() < 1e-5);
+        assert!((clip1.edits.opacity - 0.8).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

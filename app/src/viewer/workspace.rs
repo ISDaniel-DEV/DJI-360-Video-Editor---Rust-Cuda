@@ -284,6 +284,7 @@ impl Viewer {
         let mut quick_add: Option<usize> = None;
         let mut open_modal = false;
         let mut reveal_path: Option<PathBuf> = None;
+        let mut relink_path: Option<PathBuf> = None;
         let mut copy_path: Option<PathBuf> = None;
         let mut remove_media_req: Option<(usize, bool)> = None;
         let mut move_media_req: Option<(usize, Option<String>)> = None;
@@ -729,6 +730,7 @@ impl Viewer {
                                                 let short_name =
                                                     middle_truncate(&full_name, max_chars);
                                                 let item_path = item.path.clone();
+                                                let is_offline = !item_path.exists();
                                                 let item_secs = item.seconds;
                                                 let item_fps = item.fps;
                                                 let cur_folder = self
@@ -799,7 +801,9 @@ impl Viewer {
                                                     self.dragging_media = Some(idx);
                                                 }
                                                 if !clicked_plus {
-                                                    if img_resp.double_clicked() {
+                                                    if is_offline && img_resp.clicked() {
+                                                        relink_path = Some(item_path.clone());
+                                                    } else if img_resp.double_clicked() {
                                                         quick_add = Some(idx);
                                                     } else if img_resp.clicked()
                                                         && !active
@@ -811,7 +815,7 @@ impl Viewer {
 
                                                 // Right-click context menu on imported media file
                                                 img_resp.context_menu(|ui| {
-                                                    ui.set_min_width(196.0);
+                                                    ui.set_min_width(210.0);
                                                     ui.label(
                                                         RichText::new(middle_truncate(&full_name, 28))
                                                             .size(11.0)
@@ -819,20 +823,41 @@ impl Viewer {
                                                             .color(INK),
                                                     );
                                                     ui.label(
-                                                        RichText::new(format!(
-                                                            "{} · {:.0} fps",
-                                                            timecode(item_secs),
-                                                            item_fps
-                                                        ))
+                                                        RichText::new(if is_offline {
+                                                            "Archivo no encontrado en disco".to_owned()
+                                                        } else {
+                                                            format!(
+                                                                "{} · {:.0} fps",
+                                                                timecode(item_secs),
+                                                                item_fps
+                                                            )
+                                                        })
                                                         .size(10.0)
-                                                        .color(MUTED),
+                                                        .color(if is_offline { ALERT } else { MUTED }),
                                                     );
                                                     ui.separator();
-                                                    if ui
-                                                        .button("Añadir a la línea de tiempo")
-                                                        .clicked()
+                                                    if !is_offline
+                                                        && ui
+                                                            .button("Añadir a la línea de tiempo")
+                                                            .clicked()
                                                     {
                                                         quick_add = Some(idx);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .button(if is_offline {
+                                                            RichText::new("Reasignar ubicación…")
+                                                                .color(SIGNAL)
+                                                                .strong()
+                                                        } else {
+                                                            RichText::new("Reasignar ubicación…")
+                                                        })
+                                                        .on_hover_text(
+                                                            "Elegir la nueva ruta del archivo (conserva todos los recortes, keyframes y color)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        relink_path = Some(item_path.clone());
                                                         ui.close_menu();
                                                     }
                                                     if ui
@@ -976,7 +1001,27 @@ impl Viewer {
                                                     }
                                                 }
 
-                                                if in_timeline {
+                                                if is_offline {
+                                                    let badge = Rect::from_min_size(
+                                                        img_rect.left_top()
+                                                            + egui::vec2(4.0, 4.0),
+                                                        egui::vec2(64.0, 14.0),
+                                                    );
+                                                    p.rect_filled(
+                                                        badge,
+                                                        3.0,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            168, 38, 38, 225,
+                                                        ),
+                                                    );
+                                                    p.text(
+                                                        badge.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        "Sin conexión",
+                                                        FontId::proportional(9.5),
+                                                        Color32::from_rgb(255, 242, 242),
+                                                    );
+                                                } else if in_timeline {
                                                     let badge = Rect::from_min_size(
                                                         img_rect.left_top()
                                                             + egui::vec2(4.0, 4.0),
@@ -1018,7 +1063,9 @@ impl Viewer {
                                                     );
                                                 }
 
-                                                let border = if active {
+                                                let border = if is_offline {
+                                                    Stroke::new(1.4_f32, ALERT)
+                                                } else if active {
                                                     Stroke::new(1.5_f32, SIGNAL)
                                                 } else if card_hovered {
                                                     Stroke::new(
@@ -1177,6 +1224,9 @@ impl Viewer {
         }
         if let Some(path) = reveal_path {
             reveal_in_file_explorer(&path);
+        }
+        if let Some(path) = relink_path {
+            self.relink_media_dialog(path, ctx);
         }
         if let Some(path) = copy_path {
             ctx.copy_text(path.display().to_string());
@@ -3769,15 +3819,49 @@ impl Viewer {
             }
         });
 
-        inspector_card(ui, "Recorte del clip", None, |ui| {
-            if let Some(clip) = self.current_clip().cloned() {
-                property(ui, "Archivo", &name(&clip.path));
-                property(ui, "Entrada fuente", &timecode(clip.in_time));
-                property(ui, "Salida fuente", &timecode(clip.out_time));
-                property(ui, "Duración recorte", &timecode(clip.duration()));
-                ui.add_space(4.0);
-                let playhead = self.playhead_sec;
-                let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+        let clip_missing = self
+            .current_clip()
+            .is_some_and(|c| !c.path.exists());
+        inspector_card(
+            ui,
+            "Recorte y archivo fuente",
+            if clip_missing { Some("Sin conexión") } else { None },
+            |ui| {
+                if let Some(clip) = self.current_clip().cloned() {
+                    property(ui, "Archivo", &name(&clip.path));
+                    property(ui, "Entrada fuente", &timecode(clip.in_time));
+                    property(ui, "Salida fuente", &timecode(clip.out_time));
+                    property(ui, "Duración recorte", &timecode(clip.duration()));
+                    ui.add_space(4.0);
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Reasignar ubicación…").size(11.0))
+                                    .min_size(egui::vec2(half_w, 24.0)),
+                            )
+                            .on_hover_text(
+                                "Elegir la nueva ruta de este vídeo si se movió o renombró en disco",
+                            )
+                            .clicked()
+                        {
+                            let ctx_clone = ui.ctx().clone();
+                            self.relink_media_dialog(clip.path.clone(), &ctx_clone);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Abrir ubicación").size(11.0))
+                                    .min_size(egui::vec2(half_w, 24.0)),
+                            )
+                            .on_hover_text("Abrir la carpeta en el Explorador seleccionando el archivo")
+                            .clicked()
+                        {
+                            reveal_in_file_explorer(&clip.path);
+                        }
+                    });
+                    ui.add_space(4.0);
+                    let playhead = self.playhead_sec;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if ui
