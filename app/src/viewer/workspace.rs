@@ -19,6 +19,7 @@ const CLIP_ALT: Color32 = Color32::from_rgb(52, 42, 74);
 const CLIP_ALT_STRIPE: Color32 = Color32::from_rgb(165, 126, 255);
 const KF_ACTIVE: Color32 = Color32::from_rgb(48, 232, 196);
 const UV: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+const INSPECTOR_MIN_WIDTH: f32 = 240.0;
 
 impl Viewer {
     pub(super) fn workspace(&mut self, ctx: &egui::Context) {
@@ -26,12 +27,37 @@ impl Viewer {
         let avail_rect = ctx.available_rect();
         let width = avail_rect.width();
         let height = avail_rect.height();
+        let screen_w = ctx.screen_rect().width().max(1.0);
+        let ppp = ctx.pixels_per_point();
+        let insp_min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.45).max(180.0));
+        let insp_max_w = (screen_w * 0.45).max(insp_min_w);
+        let adapted_insp = if ctx.cumulative_pass_nr() >= 1 {
+            match self.last_screen_width {
+                Some((prev_sw, prev_ppp))
+                    if (screen_w - prev_sw).abs() >= 2.0 && (ppp - prev_ppp).abs() < 1e-3 =>
+                {
+                    let prev_w = self
+                        .inspector_width
+                        .unwrap_or_else(|| (prev_sw * 0.22).clamp(insp_min_w, 320.0));
+                    let ratio = (prev_w / prev_sw.max(1.0)).clamp(0.18, 0.45);
+                    Some((screen_w * ratio).clamp(insp_min_w, insp_max_w))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if ctx.cumulative_pass_nr() >= 1 {
+            self.last_screen_width = Some((screen_w, ppp));
+        }
+
         let default_lib = self
             .library_width
             .unwrap_or_else(|| (width * 0.174).clamp(150.0, 238.0));
-        let default_insp = self
-            .inspector_width
-            .unwrap_or_else(|| (width * 0.19).clamp(196.0, 260.0));
+        let default_insp = adapted_insp
+            .or(self.inspector_width)
+            .unwrap_or_else(|| (width * 0.22).clamp(insp_min_w, 320.0))
+            .clamp(insp_min_w, insp_max_w);
         let default_tl = self
             .timeline_height
             .unwrap_or_else(|| (height * 0.28).clamp(185.0, 290.0));
@@ -39,7 +65,7 @@ impl Viewer {
         let tl_h = self.timeline(ctx, default_tl);
         let lib_w = self.library(ctx, default_lib);
         let insp_w = if self.inspector_open {
-            self.inspector(ctx, default_insp)
+            self.inspector(ctx, default_insp, adapted_insp)
         } else {
             default_insp
         };
@@ -1785,13 +1811,19 @@ impl Viewer {
         }
     }
 
-    fn inspector(&mut self, ctx: &egui::Context, default_width: f32) -> f32 {
-        let max_w = (ctx.screen_rect().width() * 0.45).max(200.0);
-        let panel_resp = egui::SidePanel::right("editor-inspector")
-            .default_width(default_width.clamp(170.0, max_w))
-            .width_range(170.0..=max_w)
+    fn inspector(&mut self, ctx: &egui::Context, default_width: f32, adapted_width: Option<f32>) -> f32 {
+        let screen_w = ctx.screen_rect().width().max(1.0);
+        let min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.45).max(180.0));
+        let max_w = (screen_w * 0.45).max(min_w);
+        let mut panel = egui::SidePanel::right("editor-inspector")
+            .default_width(default_width.clamp(min_w, max_w))
+            .width_range(min_w..=max_w)
             .resizable(true)
-            .frame(panel_frame())
+            .frame(panel_frame());
+        if let Some(target_w) = adapted_width {
+            panel = panel.exact_width(target_w.clamp(min_w, max_w));
+        }
+        let panel_resp = panel
             .show(ctx, |ui| locked_panel_body(ui, |ui| {
                 ui.label(RichText::new("Inspector").size(14.0).strong().color(INK));
                 ui.add_space(4.0);
@@ -1813,10 +1845,10 @@ impl Viewer {
                     .inner_margin(Margin::same(3))
                     .show(ui, |ui| {
                         let inner_w = ui.available_width();
-                        let tab_w = ((inner_w - 14.0) / 5.0).floor().max(24.0);
+                        let tab_w = ((inner_w - 12.0) / 5.0).floor().max(32.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
-                            let tabs = if avail_w < 245.0 {
+                            let tabs = if avail_w < 275.0 {
                                 ["Vista", "Img", "IMU", "Clip", "Aud"]
                             } else {
                                 ["Vista", "Imagen", "Movim.", "Clip", "Audio"]
@@ -1857,7 +1889,7 @@ impl Viewer {
     fn framing_controls(&mut self, ui: &mut Ui) {
         let frame = self.document.as_ref().map_or(0, |d| d.frame);
         ui.label(RichText::new("Proyección").strong());
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let previous = self.camera.panorama;
             ui.selectable_value(&mut self.camera.panorama, false, "Reencuadre");
             ui.selectable_value(&mut self.camera.panorama, true, "Esfera");
@@ -1871,6 +1903,7 @@ impl Viewer {
             let previous = self.current_edits().aspect_index.min(4);
             let mut chosen = previous;
             egui::ComboBox::from_id_salt("framing-aspect")
+                .width(ui.available_width())
                 .selected_text(labels[previous])
                 .show_ui(ui, |ui| {
                     for (index, label) in labels.into_iter().enumerate() {
@@ -2010,6 +2043,7 @@ impl Viewer {
             .map_or("Suave ligero", |(_, label)| *label);
         let prev_easing = easing;
         egui::ComboBox::from_id_salt("camera-easing")
+            .width(ui.available_width())
             .selected_text(selected_label)
             .show_ui(ui, |ui| {
                 for (id, label) in easing_options {
@@ -2551,7 +2585,7 @@ impl Viewer {
                     c.edits.volume = next_vol;
                 }
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled((clip.edits.volume - 1.0).abs() > 0.01, egui::Button::new("0.0 dB (100%)"))
                     .clicked()
@@ -2590,6 +2624,7 @@ impl Viewer {
             }
             let mut lim_db = clip.edits.limit_db.clamp(-24.0, 0.0);
             ui.label(RichText::new("Techo máximo").size(12.0).color(MUTED));
+            ui.spacing_mut().slider_width = (ui.available_width() - 78.0).max(48.0);
             if ui
                 .add_enabled(
                     lim_enabled,
@@ -2679,7 +2714,7 @@ impl Viewer {
                     c.edits.reverb_mix = rev_slider as f32 / 100.0;
                 }
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (label, preset) in [("Seco", 0.0_f32), ("Sala", 0.25), ("Amplio", 0.55)] {
                     let active = (clip.edits.reverb_mix - preset).abs() < 0.02;
                     if ui.selectable_label(active, label).clicked() {

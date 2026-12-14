@@ -589,6 +589,7 @@ pub struct Viewer {
     library_width: Option<f32>,
     inspector_width: Option<f32>,
     timeline_height: Option<f32>,
+    last_screen_width: Option<(f32, f32)>,
     last_saved_layout: Option<crate::project::WorkspaceLayout>,
     volume: f32,
     inspector_tab: usize,
@@ -723,6 +724,7 @@ impl Viewer {
             library_width: saved_layout.map(|l| l.library_width),
             inspector_width: saved_layout.map(|l| l.inspector_width),
             timeline_height: saved_layout.map(|l| l.timeline_height),
+            last_screen_width: None,
             last_saved_layout: saved_layout,
             volume: 1.0,
             inspector_tab: 0,
@@ -3926,9 +3928,9 @@ mod tests {
     fn panels_stay_stable_on_pointer_move() {
         for ppp in [1.0_f32, 1.25, 1.5] {
             for (init_lib, init_insp, init_tl, with_media, n_tracks) in [
-                (160.0_f32, 200.0_f32, 160.0_f32, false, 1_usize),
-                (200.0, 220.0, 240.0, true, 1),
-                (280.0, 310.0, 360.0, true, 2),
+                (160.0_f32, 245.0_f32, 160.0_f32, false, 1_usize),
+                (200.0, 270.0, 240.0, true, 1),
+                (280.0, 340.0, 360.0, true, 2),
             ] {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(ppp);
@@ -4752,6 +4754,49 @@ mod tests {
         assert!(
             max_ui_ms < 25.0,
             "Live scrubbing blocked UI thread too long: {max_ui_ms:.2} ms"
+        );
+    }
+
+    #[test]
+    fn inspector_respects_min_width_and_adapts_to_window_resize() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let _ = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0));
+        // Even if a tiny saved width is provided, Inspector enforces the 240px floor
+        viewer.inspector_width = Some(140.0);
+
+        let run_at = |ctx: &egui::Context, viewer: &mut Viewer, w: f32, h: f32| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h)));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        };
+
+        run_at(&ctx, &mut viewer, 1200.0, 720.0);
+        run_at(&ctx, &mut viewer, 1200.0, 720.0);
+        let w_1200 = viewer.inspector_width.unwrap();
+        assert!(
+            w_1200 >= 239.5,
+            "Inspector shrank below 240px floor: {w_1200}"
+        );
+
+        // Growing the window adapts Inspector proportionally wider
+        run_at(&ctx, &mut viewer, 1800.0, 900.0);
+        run_at(&ctx, &mut viewer, 1800.0, 900.0);
+        let w_1800 = viewer.inspector_width.unwrap();
+        assert!(
+            w_1800 > w_1200 + 40.0,
+            "Inspector did not expand proportionally when window grew: 1200->{w_1200}, 1800->{w_1800}"
+        );
+
+        // Shrinking the window adapts Inspector narrower while never crossing below 240px floor
+        run_at(&ctx, &mut viewer, 760.0, 600.0);
+        run_at(&ctx, &mut viewer, 760.0, 600.0);
+        let w_760 = viewer.inspector_width.unwrap();
+        assert!(
+            w_760 >= 239.5 && w_760 < w_1800 - 40.0,
+            "Inspector did not adapt cleanly with 240px floor: 1800->{w_1800}, 760->{w_760}"
         );
     }
 }
