@@ -4815,75 +4815,74 @@ fn thin_glow_slider(
         let active = enabled && (track_resp.hovered() || track_resp.dragged());
         let p = ui.painter();
 
-        // Thin base hairline track
+        // Clean Apple-style thin base hairline (no glow on line)
         let base_rect = Rect::from_min_max(
-            egui::pos2(x0, cy - 0.9),
-            egui::pos2(x1, cy + 0.9),
+            egui::pos2(x0, cy - 0.75),
+            egui::pos2(x1, cy + 0.75),
         );
         p.rect_filled(
             base_rect,
-            1.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 34 } else { 18 }),
+            0.75,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 32 } else { 16 }),
         );
 
-        // Optional subtle zero/center reference tick
+        // Subtle zero/center reference tick
         if let Some(anchor_v) = center_anchor {
             if anchor_v > min && anchor_v < max {
                 let ax = to_x(anchor_v);
                 p.line_segment(
-                    [egui::pos2(ax, cy - 4.0), egui::pos2(ax, cy + 4.0)],
+                    [egui::pos2(ax, cy - 3.2), egui::pos2(ax, cy + 3.2)],
                     Stroke::new(
                         1.0_f32,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 65 } else { 30 }),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if enabled { 52 } else { 24 }),
                     ),
                 );
             }
         }
 
-        // Luminous active hairline with soft multi-layer glow
+        // Crisp clean active hairline (no glow around the line)
         let anchor_x = center_anchor.map_or(x0, to_x);
         let fx0 = anchor_x.min(hx);
         let fx1 = anchor_x.max(hx);
         if fx1 > fx0 + 0.5 {
-            if enabled {
-                p.rect_filled(
-                    Rect::from_min_max(egui::pos2(fx0, cy - 3.2), egui::pos2(fx1, cy + 3.2)),
-                    3.2,
-                    Color32::from_rgba_unmultiplied(88, 190, 255, if active { 72 } else { 42 }),
-                );
-                p.rect_filled(
-                    Rect::from_min_max(egui::pos2(fx0, cy - 1.6), egui::pos2(fx1, cy + 1.6)),
-                    1.6,
-                    Color32::from_rgba_unmultiplied(150, 224, 255, if active { 160 } else { 115 }),
-                );
-                p.rect_filled(
-                    Rect::from_min_max(egui::pos2(fx0, cy - 0.8), egui::pos2(fx1, cy + 0.8)),
-                    0.8,
-                    Color32::from_rgb(234, 247, 255),
-                );
+            let line_col = if !enabled {
+                Color32::from_rgba_unmultiplied(140, 148, 162, 60)
+            } else if active {
+                Color32::from_rgb(245, 247, 252)
             } else {
-                p.rect_filled(
-                    Rect::from_min_max(egui::pos2(fx0, cy - 0.8), egui::pos2(fx1, cy + 0.8)),
-                    0.8,
-                    Color32::from_rgba_unmultiplied(140, 148, 162, 65),
-                );
-            }
+                Color32::from_rgb(220, 225, 235)
+            };
+            p.rect_filled(
+                Rect::from_min_max(egui::pos2(fx0, cy - 0.9), egui::pos2(fx1, cy + 0.9)),
+                0.9,
+                line_col,
+            );
         }
 
-        // Glowing minimal pearl thumb
+        // Apple-clean pearl knob with soft radial diffused background glow
         let center = egui::pos2(hx, cy);
         if enabled {
-            let r = if active { 5.2_f32 } else { 4.2_f32 };
-            p.circle_filled(
-                center,
-                r + 3.4,
-                Color32::from_rgba_unmultiplied(112, 206, 255, if active { 78 } else { 44 }),
-            );
-            p.circle_filled(center, r, Color32::from_rgb(245, 250, 255));
+            let r = if active { 4.8_f32 } else { 4.2_f32 };
+            let glow_scale = if active { 1.35_f32 } else { 1.0_f32 };
+            for (extra_r, base_a) in [
+                (8.5_f32, 3.0_f32),
+                (6.8, 6.0),
+                (5.2, 10.0),
+                (3.6, 16.0),
+                (2.0, 24.0),
+            ] {
+                let a = (base_a * glow_scale).round().clamp(0.0, 255.0) as u8;
+                p.circle_filled(
+                    center,
+                    r + extra_r,
+                    Color32::from_rgba_unmultiplied(220, 232, 255, a),
+                );
+            }
+            p.circle_filled(center, r, Color32::from_rgb(247, 249, 253));
             p.circle_stroke(
                 center,
                 r,
-                Stroke::new(0.8_f32, Color32::from_rgb(156, 224, 255)),
+                Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
             );
         } else {
             p.circle_filled(center, 3.6, Color32::from_rgb(94, 100, 112));
