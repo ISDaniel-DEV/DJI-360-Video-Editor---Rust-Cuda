@@ -142,6 +142,7 @@ impl Viewer {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let (mark, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+                    amber_glow_circle(ui.painter(), mark.center(), 6.5, 0.9);
                     draw_axis(ui, mark.center(), 8.5, SIGNAL);
                     ui.label(RichText::new("ReverseDJI").size(18.0).strong().color(INK));
                     Frame::new()
@@ -244,12 +245,19 @@ impl Viewer {
                         .corner_radius(6.0)
                         .fill(if can_open_export { SIGNAL } else { SUBTLE })
                         .stroke(Stroke::NONE);
-                        if ui
+                        let export_resp = ui
                             .add_enabled(can_open_export, export_btn)
                             .on_disabled_hover_text("Importa al menos un clip para exportar.")
-                            .on_hover_text("Abrir ventana de opciones de exportación")
-                            .clicked()
-                        {
+                            .on_hover_text("Abrir ventana de opciones de exportación");
+                        if can_open_export {
+                            amber_glow_rect(
+                                ui.painter(),
+                                export_resp.rect,
+                                6.0,
+                                if export_resp.hovered() { 1.45 } else { 1.0 },
+                            );
+                        }
+                        if export_resp.clicked() {
                             self.open_export_modal();
                         }
                         if ui
@@ -296,7 +304,7 @@ impl Viewer {
                         } else {
                             "+ Importar".to_owned()
                         };
-                        if ui
+                        let imp_resp = ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(label).size(11.5).color(VIEWPORT).strong(),
@@ -305,9 +313,14 @@ impl Viewer {
                                 .fill(SIGNAL)
                                 .stroke(Stroke::NONE),
                             )
-                            .on_hover_text("Abrir ventana visual con portadas .OSV")
-                            .clicked()
-                        {
+                            .on_hover_text("Abrir ventana visual con portadas .OSV");
+                        amber_glow_rect(
+                            ui.painter(),
+                            imp_resp.rect,
+                            5.0,
+                            if imp_resp.hovered() { 1.45 } else { 1.0 },
+                        );
+                        if imp_resp.clicked() {
                             open_modal = true;
                         }
                     });
@@ -325,6 +338,7 @@ impl Viewer {
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 let (ic, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                                amber_glow_circle(ui.painter(), ic.center(), 9.0, 0.85);
                                 draw_axis(ui, ic.center(), 12.0, SIGNAL);
                                 ui.add_space(4.0);
                                 ui.label(
@@ -565,6 +579,9 @@ impl Viewer {
                                             )
                                         };
                                         p.rect_stroke(img_rect, radius, border, StrokeKind::Inside);
+                                        if active {
+                                            amber_glow_rect(p, img_rect, radius, 0.85);
+                                        }
 
                                         // Hover quick-add '+' pill at bottom-right
                                         if card_hovered {
@@ -574,6 +591,9 @@ impl Viewer {
                                                 Color32::from_rgba_unmultiplied(18, 21, 27, 225)
                                             };
                                             let plus_col = if plus_hovered { VIEWPORT } else { INK };
+                                            if plus_hovered {
+                                                amber_glow_rect(p, plus_rect, 4.5, 1.35);
+                                            }
                                             p.rect_filled(plus_rect, 4.5, fill);
                                             if !plus_hovered {
                                                 p.rect_stroke(
@@ -827,11 +847,18 @@ impl Viewer {
                             .corner_radius(6.0)
                             .fill(if sel_count > 0 { SIGNAL } else { SUBTLE })
                             .stroke(Stroke::NONE);
-                            if ui
+                            let import_resp = ui
                                 .add_enabled(sel_count > 0, import_btn)
-                                .on_disabled_hover_text("Selecciona uno o más vídeos arriba")
-                                .clicked()
-                            {
+                                .on_disabled_hover_text("Selecciona uno o más vídeos arriba");
+                            if sel_count > 0 {
+                                amber_glow_rect(
+                                    ui.painter(),
+                                    import_resp.rect,
+                                    6.0,
+                                    if import_resp.hovered() { 1.45 } else { 1.0 },
+                                );
+                            }
+                            if import_resp.clicked() {
                                 for d in &filtered {
                                     if !self.is_media_loaded(&d.path)
                                         && self.import_modal_selected.contains(&path_key(&d.path))
@@ -1034,6 +1061,9 @@ impl Viewer {
                                                 } else {
                                                     let chk_c = img_rect.right_top()
                                                         + egui::vec2(-13.0, 13.0);
+                                                    if selected {
+                                                        amber_glow_circle(p, chk_c, 9.0, 1.1);
+                                                    }
                                                     p.circle_filled(
                                                         chk_c,
                                                         9.0,
@@ -1236,7 +1266,16 @@ impl Viewer {
                                     .corner_radius(5.0)
                                     .fill(if active { SIGNAL } else { Color32::TRANSPARENT })
                                     .stroke(Stroke::NONE);
-                                    if ui.add(btn).clicked() {
+                                    let mode_resp = ui.add(btn);
+                                    if active {
+                                        amber_glow_rect(
+                                            ui.painter(),
+                                            mode_resp.rect,
+                                            5.0,
+                                            if mode_resp.hovered() { 1.3 } else { 0.9 },
+                                        );
+                                    }
+                                    if mode_resp.clicked() {
                                         self.export_dialog.mode = mode;
                                         self.export_dialog.error = None;
                                     }
@@ -1765,7 +1804,16 @@ impl Viewer {
                         .corner_radius(6.0)
                         .fill(if !is_exporting { SIGNAL } else { SUBTLE })
                         .stroke(Stroke::NONE);
-                        if ui.add_enabled(!is_exporting, primary_btn).clicked() {
+                        let primary_resp = ui.add_enabled(!is_exporting, primary_btn);
+                        if !is_exporting {
+                            amber_glow_rect(
+                                ui.painter(),
+                                primary_resp.rect,
+                                6.0,
+                                if primary_resp.hovered() { 1.45 } else { 1.0 },
+                            );
+                        }
+                        if primary_resp.clicked() {
                             trigger_export = true;
                         }
                         let cancel_label = if is_exporting {
@@ -3016,19 +3064,23 @@ impl Viewer {
                             );
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Recuperar proyecto")
-                                                .size(11.5)
-                                                .color(VIEWPORT)
-                                                .strong(),
-                                        )
-                                        .fill(SIGNAL)
-                                        .stroke(Stroke::NONE),
+                                let rec_resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new("Recuperar proyecto")
+                                            .size(11.5)
+                                            .color(VIEWPORT)
+                                            .strong(),
                                     )
-                                    .clicked()
-                                {
+                                    .fill(SIGNAL)
+                                    .stroke(Stroke::NONE),
+                                );
+                                amber_glow_rect(
+                                    ui.painter(),
+                                    rec_resp.rect,
+                                    4.0,
+                                    if rec_resp.hovered() { 1.4 } else { 0.95 },
+                                );
+                                if rec_resp.clicked() {
                                     action_recover = true;
                                 }
                                 if ui.button("Descartar").clicked() {
@@ -3570,6 +3622,14 @@ impl Viewer {
             ruler_range(&rp, ruler_rect, view_start, view_end);
             let px = t_to_x(displayed_hdr);
             if px >= lane_left && px <= lane_left + visible_w {
+                let ph_glow = if self.scrub_time.is_some() { 1.4 } else { 0.95 };
+                amber_glow_circle(&rp, egui::pos2(px, ruler_rect.top() + 18.0), 4.5, ph_glow);
+                amber_glow_line(
+                    &rp,
+                    egui::pos2(px, ruler_rect.top() + 17.0),
+                    egui::pos2(px, ruler_rect.bottom()),
+                    ph_glow * 0.8,
+                );
                 rp.line_segment(
                     [egui::pos2(px, ruler_rect.top() + 17.0), egui::pos2(px, ruler_rect.bottom())],
                     Stroke::new(1.6_f32, SIGNAL),
@@ -3850,6 +3910,9 @@ impl Viewer {
                     ),
                     StrokeKind::Inside,
                 );
+                if selected {
+                    amber_glow_rect(&painter, clip_rect, 5.0, 0.85);
+                }
 
                 // Audio waveform across the full height of the clip bar (blue -> yellow -> red above thresholds)
                 let clip_painter = ui.painter_at(clip_rect.shrink(2.0));
@@ -4098,6 +4161,14 @@ impl Viewer {
                 } else {
                     Color32::from_rgba_unmultiplied(230, 242, 255, 185)
                 };
+                if dragging_this_vol {
+                    amber_glow_line(
+                        &clip_painter,
+                        egui::pos2(clip_rect.left() + 2.0, vol_y),
+                        egui::pos2(clip_rect.right() - 2.0, vol_y),
+                        1.1,
+                    );
+                }
                 clip_painter.line_segment(
                     [
                         egui::pos2(clip_rect.left() + 2.0, vol_y),
@@ -4112,6 +4183,9 @@ impl Viewer {
                         .pointer_hover_pos()
                         .map(|p| p.x.clamp(clip_rect.left() + 26.0, clip_rect.right() - 26.0))
                         .unwrap_or(clip_rect.center().x);
+                    if dragging_this_vol {
+                        amber_glow_circle(&clip_painter, egui::pos2(gx, vol_y), 3.5, 1.35);
+                    }
                     clip_painter.circle_filled(egui::pos2(gx, vol_y), 3.5, vol_line_color);
                     let badge_y = if vol_y - 16.0 > clip_rect.top() {
                         vol_y - 12.0
@@ -4601,6 +4675,12 @@ impl Viewer {
             let displayed = pending_seek.or(self.scrub_time).unwrap_or(self.playhead_sec);
             let px = t_to_x(displayed);
             if px >= lane_left && px <= lane_left + visible_w {
+                amber_glow_line(
+                    &painter,
+                    egui::pos2(px, rect.top()),
+                    egui::pos2(px, rect.bottom()),
+                    if self.scrub_time.is_some() { 1.1 } else { 0.75 },
+                );
                 painter.line_segment(
                     [egui::pos2(px, rect.top()), egui::pos2(px, rect.bottom())],
                     Stroke::new(1.6_f32, SIGNAL),
@@ -4688,6 +4768,9 @@ impl Viewer {
             } else {
                 MUTED.gamma_multiply(0.32)
             };
+            if bar_resp.dragged() {
+                amber_glow_rect(p, thumb_rect, 3.0, 1.2);
+            }
             p.rect_filled(thumb_rect, 3.0, thumb_color);
         }
 
@@ -4973,13 +5056,10 @@ fn clean_segmented_row(
                         );
                         if with_accent_bar {
                             let bar_w = (rect.width() * 0.34).clamp(10.0, 22.0);
-                            p.line_segment(
-                                [
-                                    egui::pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 2.0),
-                                    egui::pos2(rect.center().x + bar_w * 0.5, rect.bottom() - 2.0),
-                                ],
-                                Stroke::new(1.5_f32, Color32::from_rgb(232, 174, 58)),
-                            );
+                            let a = egui::pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 2.0);
+                            let b = egui::pos2(rect.center().x + bar_w * 0.5, rect.bottom() - 2.0);
+                            amber_glow_line(p, a, b, 1.0);
+                            p.line_segment([a, b], Stroke::new(1.5_f32, Color32::from_rgb(232, 174, 58)));
                         }
                     } else if resp.hovered() {
                         p.rect_filled(
@@ -5043,6 +5123,9 @@ fn clean_toggle(ui: &mut Ui, checked: &mut bool, label: &str, tooltip: &str) -> 
     } else {
         Color32::from_rgb(31, 35, 43)
     };
+    if *checked {
+        amber_glow_rect(p, sw_rect, sw_h * 0.5, if resp.hovered() { 1.3 } else { 0.9 });
+    }
     p.rect_filled(sw_rect, sw_h * 0.5, track_fill);
     p.rect_stroke(
         sw_rect,
@@ -5081,6 +5164,51 @@ fn clean_action_button(ui: &mut Ui, enabled: bool, label: &str, full_width: bool
         enabled,
         egui::Button::new(RichText::new(label).size(11.5)).min_size(min_size),
     )
+}
+
+fn amber_glow_circle(painter: &egui::Painter, center: egui::Pos2, radius: f32, intensity: f32) {
+    for (extra_r, base_a) in [(5.5_f32, 1.5_f32), (3.6, 3.0), (1.8, 5.0)] {
+        let a = (base_a * intensity).round().clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            painter.circle_filled(
+                center,
+                radius + extra_r,
+                Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), a),
+            );
+        }
+    }
+}
+
+fn amber_glow_rect(painter: &egui::Painter, rect: Rect, radius: f32, intensity: f32) {
+    for (spread, base_a) in [(5.5_f32, 1.5_f32), (3.5, 3.0), (1.7, 5.0)] {
+        let a = (base_a * intensity).round().clamp(0.0, 255.0) as u8;
+        if a > 0 {
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(
+                    spread,
+                    Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), a),
+                ),
+                StrokeKind::Outside,
+            );
+        }
+    }
+}
+
+fn amber_glow_line(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, intensity: f32) {
+    for (width, base_a) in [(6.5_f32, 1.5_f32), (3.6, 3.2)] {
+        let alpha = (base_a * intensity).round().clamp(0.0, 255.0) as u8;
+        if alpha > 0 {
+            painter.line_segment(
+                [a, b],
+                Stroke::new(
+                    width,
+                    Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), alpha),
+                ),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5197,14 +5325,7 @@ fn thin_glow_slider(
         if enabled {
             let r = if active { 4.4_f32 } else { 3.8_f32 };
             let glow_scale = if active { 1.6_f32 } else { 1.0_f32 };
-            for (extra_r, base_a) in [(5.5_f32, 1.5_f32), (3.6, 3.0), (1.8, 5.0)] {
-                let a = (base_a * glow_scale).round().clamp(0.0, 255.0) as u8;
-                p.circle_filled(
-                    center,
-                    r + extra_r,
-                    Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), a),
-                );
-            }
+            amber_glow_circle(p, center, r, glow_scale);
             let knob_col = if active {
                 SIGNAL
             } else {
@@ -5388,6 +5509,14 @@ fn icon_button(ui: &mut Ui, enabled: bool, label: &str, control: Control) -> egu
     let response = ui.add_enabled(enabled, button).on_hover_text(label);
     response.widget_info(|| WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     let painter = ui.painter();
+    if is_play_toggle && enabled {
+        amber_glow_rect(
+            painter,
+            response.rect,
+            16.0,
+            if response.hovered() { 1.5 } else { 1.0 },
+        );
+    }
     let p = response.rect.center();
     let color = if is_play_toggle {
         if enabled { VIEWPORT } else { MUTED }
