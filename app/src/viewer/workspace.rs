@@ -367,6 +367,7 @@ impl Viewer {
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical()
                         .id_salt("media-imported-scroll")
+                        .drag_to_scroll(false)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let spacing = 8.0_f32;
@@ -911,6 +912,7 @@ impl Viewer {
 
                     egui::ScrollArea::vertical()
                         .id_salt("visual-import-grid-vp")
+                        .drag_to_scroll(false)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let avail_w = (ui.available_width() - 10.0).max(240.0);
@@ -1301,6 +1303,7 @@ impl Viewer {
 
                 egui::ScrollArea::vertical()
                     .id_salt("export-modal-body-scroll")
+                    .drag_to_scroll(false)
                     .max_height(max_body_h)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -1912,6 +1915,7 @@ impl Viewer {
                 ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt(self.inspector_tab)
+                    .drag_to_scroll(false)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
@@ -4045,18 +4049,40 @@ impl Viewer {
             let cur_span = self.timeline_view_span();
             let max_scroll = self.timeline_max_scroll() as f32;
             let cur_px_per_sec = pre_visible_w as f64 / cur_span;
-            // egui already routes Shift+Wheel into smooth_scroll_delta.x; handle x (and fallback y if shift is held).
-            let mut pan_px = smooth_delta.x;
-            if shift_down && pan_px == 0.0 && smooth_delta.y != 0.0 {
-                pan_px = smooth_delta.y;
-            }
-            if pan_px != 0.0 {
-                ui.ctx().input_mut(|i| {
-                    i.smooth_scroll_delta.x = 0.0;
-                    if shift_down {
-                        i.smooth_scroll_delta.y = 0.0;
-                    }
-                });
+            // Dominant-axis lock for smooth touchpad sliding:
+            // - Shift+Wheel always pans horizontally.
+            // - Horizontal touchpad swipe (|x| >= 1.15 * |y|) pans horizontally & suppresses vertical jitter.
+            // - Vertical touchpad swipe (|y| >= 1.15 * |x|) scrolls tracks vertically & suppresses horizontal drift.
+            let mut pan_px = 0.0_f32;
+            if shift_down {
+                pan_px = if smooth_delta.x != 0.0 {
+                    smooth_delta.x
+                } else {
+                    smooth_delta.y
+                };
+                if pan_px != 0.0 {
+                    ui.ctx().input_mut(|i| {
+                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                    });
+                }
+            } else if smooth_delta.x.abs() > 0.0 || smooth_delta.y.abs() > 0.0 {
+                let ax = smooth_delta.x.abs();
+                let ay = smooth_delta.y.abs();
+                if ax >= ay * 1.15 {
+                    pan_px = smooth_delta.x;
+                    ui.ctx().input_mut(|i| {
+                        i.smooth_scroll_delta = egui::Vec2::ZERO;
+                    });
+                } else if ay >= ax * 1.15 {
+                    ui.ctx().input_mut(|i| {
+                        i.smooth_scroll_delta.x = 0.0;
+                    });
+                } else {
+                    pan_px = smooth_delta.x;
+                    ui.ctx().input_mut(|i| {
+                        i.smooth_scroll_delta.x = 0.0;
+                    });
+                }
             }
             if mid_down && mid_dx != 0.0 {
                 pan_px += mid_dx;
@@ -4217,6 +4243,7 @@ impl Viewer {
 
         egui::ScrollArea::vertical()
             .id_salt("timeline-lanes-scroll")
+            .drag_to_scroll(false)
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .max_height(scroll_avail_h)

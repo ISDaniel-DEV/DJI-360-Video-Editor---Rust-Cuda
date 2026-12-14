@@ -592,6 +592,7 @@ pub struct Viewer {
     history_acted: bool,
     key_step_dir: i32,
     key_step_next: Instant,
+    last_touchpad_scroll: Option<Instant>,
     pending_playhead_sync: bool,
     last_seek_spawn: Instant,
     timeline_zoom: f32,
@@ -733,6 +734,7 @@ impl Viewer {
             history_acted: false,
             key_step_dir: 0,
             key_step_next: Instant::now(),
+            last_touchpad_scroll: None,
             pending_playhead_sync: false,
             last_seek_spawn: Instant::now(),
             timeline_zoom: 1.0,
@@ -2747,9 +2749,12 @@ impl Viewer {
             ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
         }
         if response.hovered() {
-            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
-            if scroll != 0.0 {
-                self.camera.zoom((-scroll * 0.002).exp());
+            let (scroll, zoom) = ui.input(|input| (input.smooth_scroll_delta.y, input.zoom_delta()));
+            if (zoom - 1.0).abs() > 1e-3 {
+                self.camera.zoom(1.0 / zoom);
+                self.camera_user_edited = true;
+            } else if scroll != 0.0 {
+                self.camera.zoom((-scroll * 0.0022).exp());
                 self.camera_user_edited = true;
             }
         }
@@ -3698,7 +3703,102 @@ impl Viewer {
     }
 }
 
+/// Normalizes high-resolution Windows Precision Touchpad scroll events so egui applies them
+/// immediately 1:1 without its 100 ms `unprocessed_scroll_delta` lag or `>= 8 pt` latency cliff,
+/// while preserving smooth stepping for notched physical mouse wheels.
+fn normalize_touchpad_scroll(
+    raw_input: &mut egui::RawInput,
+    last_touchpad_scroll: &mut Option<Instant>,
+) {
+    let now = Instant::now();
+    let recent_touchpad = last_touchpad_scroll
+        .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_millis(220));
+    let mut has_wheel = false;
+    for ev in &raw_input.events {
+        if matches!(ev, egui::Event::MouseWheel { .. }) {
+            has_wheel = true;
+            break;
+        }
+    }
+    if !has_wheel {
+        return;
+    }
+
+    const TOUCHPAD_PX_PER_LINE: f32 = 36.0;
+    const MAX_IMMEDIATE_CHUNK: f32 = 7.0; // Strictly below egui's 8.0 pt `is_smooth` threshold
+
+    let old_events = std::mem::take(&mut raw_input.events);
+    let mut new_events = Vec::with_capacity(old_events.len() + 4);
+    for ev in old_events {
+        match ev {
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta,
+                modifiers,
+            } => {
+                let frac_x = delta.x.fract().abs();
+                let frac_y = delta.y.fract().abs();
+                let is_fractional = (frac_x > 1e-3 && (1.0 - frac_x) > 1e-3)
+                    || (frac_y > 1e-3 && (1.0 - frac_y) > 1e-3);
+                let is_touchpad = is_fractional
+                    || (recent_touchpad && delta.x.abs() <= 2.0 && delta.y.abs() <= 2.0);
+                if is_touchpad {
+                    *last_touchpad_scroll = Some(now);
+                    let px = delta * TOUCHPAD_PX_PER_LINE;
+                    let len = px.length();
+                    let chunks = (len / MAX_IMMEDIATE_CHUNK).ceil().clamp(1.0, 16.0) as usize;
+                    let step = px / chunks as f32;
+                    for _ in 0..chunks {
+                        new_events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: step,
+                            modifiers,
+                        });
+                    }
+                } else {
+                    new_events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta,
+                        modifiers,
+                    });
+                }
+            }
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta,
+                modifiers,
+            } => {
+                *last_touchpad_scroll = Some(now);
+                let len = delta.length();
+                if len >= MAX_IMMEDIATE_CHUNK {
+                    let chunks = (len / MAX_IMMEDIATE_CHUNK).ceil().clamp(1.0, 16.0) as usize;
+                    let step = delta / chunks as f32;
+                    for _ in 0..chunks {
+                        new_events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: step,
+                            modifiers,
+                        });
+                    }
+                } else {
+                    new_events.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta,
+                        modifiers,
+                    });
+                }
+            }
+            other => new_events.push(other),
+        }
+    }
+    raw_input.events = new_events;
+}
+
 impl eframe::App for Viewer {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        normalize_touchpad_scroll(raw_input, &mut self.last_touchpad_scroll);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.update_ui(ctx);
     }
@@ -4994,5 +5094,66 @@ mod tests {
                 "Imagen subtab ({subtab}, {subtool}) drifted Inspector width from {anchor} to {w}"
             );
         }
+    }
+
+    #[test]
+    fn touchpad_scroll_is_immediate_without_lag_and_preserves_mouse_wheel() {
+        let ctx = egui::Context::default();
+        let mut last_tp: Option<Instant> = None;
+
+        // 1. Fractional Windows Precision Touchpad event applies 100% on frame 1 with zero tail on frame 2
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -0.45),
+            modifiers: egui::Modifiers::NONE,
+        });
+        normalize_touchpad_scroll(&mut raw, &mut last_tp);
+        assert!(last_tp.is_some());
+        let mut frame1_dy = 0.0_f32;
+        let _ = ctx.run(raw, |ctx| {
+            frame1_dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        });
+        assert!(
+            (frame1_dy - (-0.45 * 36.0)).abs() < 0.05,
+            "Touchpad delta was delayed/buffered instead of immediate 1:1: {frame1_dy}"
+        );
+        // Next frame with no input must have ZERO phantom rubber-band drift
+        let mut raw2 = egui::RawInput::default();
+        raw2.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200.0, 720.0),
+        ));
+        let mut frame2_dy = 0.0_f32;
+        let _ = ctx.run(raw2, |ctx| {
+            frame2_dy = ctx.input(|i| i.smooth_scroll_delta.y);
+        });
+        assert!(
+            frame2_dy.abs() < 1e-4,
+            "Touchpad scroll left phantom drift on next frame: {frame2_dy}"
+        );
+
+        // 2. Notched physical mouse wheel (exact integer 1.0 line, no recent touchpad) stays Line unit
+        let mut raw_mouse = egui::RawInput::default();
+        raw_mouse.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -1.0),
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut no_tp = None;
+        normalize_touchpad_scroll(&mut raw_mouse, &mut no_tp);
+        assert!(no_tp.is_none());
+        assert_eq!(raw_mouse.events.len(), 1);
+        assert!(matches!(
+            raw_mouse.events[0],
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                ..
+            }
+        ));
     }
 }
