@@ -1825,62 +1825,56 @@ impl Viewer {
         }
         let panel_resp = panel
             .show(ctx, |ui| locked_panel_body(ui, |ui| {
-                ui.label(RichText::new("Inspector").size(14.0).strong().color(INK));
-                ui.add_space(4.0);
-                if self.document.is_none() && self.timeline.is_empty() {
-                    ui.separator();
-                    ui.add_space(8.0);
+                apply_clean_inspector_style(ui);
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Importa un vídeo para ajustar vista, estabilización y recorte.")
-                            .size(12.0)
-                            .color(MUTED),
+                        RichText::new("Inspector")
+                            .size(13.5)
+                            .strong()
+                            .color(Color32::from_rgb(235, 238, 245)),
                     );
+                    if let Some(clip) = self.current_clip() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(name(&clip.path))
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(122, 130, 144)),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(6.0);
+                if self.document.is_none() && self.timeline.is_empty() {
+                    inspector_card(ui, "Sin vídeo activo", None, |ui| {
+                        ui.label(
+                            RichText::new("Importa un vídeo para ajustar vista, imagen, estabilización, clip y audio.")
+                                .size(11.5)
+                                .color(MUTED),
+                        );
+                    });
                     return;
                 }
-                let avail_w = ui.available_width();
-                Frame::new()
-                    .fill(VIEWPORT)
-                    .stroke(Stroke::new(1.0_f32, EDGE))
-                    .corner_radius(6.0)
-                    .inner_margin(Margin::same(3))
-                    .show(ui, |ui| {
-                        let inner_w = ui.available_width();
-                        let tab_w = ((inner_w - 12.0) / 5.0).floor().max(32.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            let tabs = if avail_w < 275.0 {
-                                ["Vista", "Img", "IMU", "Clip", "Aud"]
-                            } else {
-                                ["Vista", "Imagen", "Movim.", "Clip", "Audio"]
-                            };
-                            for (index, label) in tabs.into_iter().enumerate() {
-                                let active = self.inspector_tab == index;
-                                let btn = egui::Button::new(
-                                    RichText::new(label)
-                                        .size(10.5)
-                                        .color(if active { VIEWPORT } else { MUTED })
-                                        .strong(),
-                                )
-                                .min_size(egui::vec2(tab_w, 24.0))
-                                .corner_radius(4.0)
-                                .fill(if active { SIGNAL } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::NONE);
-                                if ui.add(btn).clicked() {
-                                    self.inspector_tab = index;
-                                }
-                            }
-                        });
-                    });
-                ui.add_space(6.0);
+                let tabs = ["Vista", "Imagen", "Movim.", "Clip", "Audio"];
+                if let Some(chosen) = clean_segmented_row(ui, &tabs, self.inspector_tab, true) {
+                    self.inspector_tab = chosen;
+                }
+                ui.add_space(8.0);
                 egui::ScrollArea::vertical()
                     .id_salt(self.inspector_tab)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.inspector_tab {
-                        1 => self.image_controls(ui),
-                        2 => self.motion_controls(ui),
-                        3 => self.clip_controls(ui),
-                        4 => self.audio_controls(ui),
-                        _ => self.framing_controls(ui),
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+                        match self.inspector_tab {
+                            1 => self.image_controls(ui),
+                            2 => self.motion_controls(ui),
+                            3 => self.clip_controls(ui),
+                            4 => self.audio_controls(ui),
+                            _ => self.framing_controls(ui),
+                        }
+                        ui.add_space(4.0);
                     });
             }));
         panel_resp.response.rect.width()
@@ -1888,244 +1882,304 @@ impl Viewer {
 
     fn framing_controls(&mut self, ui: &mut Ui) {
         let frame = self.document.as_ref().map_or(0, |d| d.frame);
-        ui.label(RichText::new("Proyección").strong());
-        ui.horizontal_wrapped(|ui| {
-            let previous = self.camera.panorama;
-            ui.selectable_value(&mut self.camera.panorama, false, "Reencuadre");
-            ui.selectable_value(&mut self.camera.panorama, true, "Esfera");
-            if previous != self.camera.panorama {
+        inspector_card(ui, "Proyección y encuadre", None, |ui| {
+            let mode_idx = usize::from(self.camera.panorama);
+            if let Some(chosen) = clean_segmented_row(ui, &["Reencuadre", "Esfera 360°"], mode_idx, false) {
+                let next_pano = chosen == 1;
+                if next_pano != self.camera.panorama {
+                    self.camera.panorama = next_pano;
+                    self.camera_user_edited = true;
+                    self.stop_tracking();
+                }
+            }
+            if !self.camera.panorama {
+                ui.add_space(4.0);
+                let labels = ["16:9", "9:16", "1:1", "4:3", "21:9"];
+                let previous = self.current_edits().aspect_index.min(4);
+                let mut chosen = previous;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Relación").size(11.5).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("framing-aspect")
+                            .width(116.0)
+                            .selected_text(labels[previous])
+                            .show_ui(ui, |ui| {
+                                for (index, label) in labels.into_iter().enumerate() {
+                                    ui.selectable_value(&mut chosen, index, label);
+                                }
+                            });
+                    });
+                });
+                if chosen != previous {
+                    self.current_edits_mut().aspect_index = chosen;
+                    self.stop_tracking();
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Preset óptico").size(11.5).color(MUTED));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.menu_button(
+                            RichText::new("Predefinidos ▾").size(11.5).color(INK),
+                            |ui| {
+                                for (label, fov, correction, pitch) in [
+                                    ("Rectilínea", 90.0, 0.0, 0.0),
+                                    ("Ancha", 120.0, 0.15, 0.0),
+                                    ("Ultrapanorámica", 150.0, 0.40, 0.0),
+                                    ("Bola de cristal", 240.0, 1.0, 0.0),
+                                    ("Asteroide", 300.0, 1.0, -89.5),
+                                ] {
+                                    if ui.button(label).clicked() {
+                                        self.stop_tracking();
+                                        self.camera.correction = correction;
+                                        self.camera.fov = fov;
+                                        self.camera.pitch = pitch;
+                                        self.camera.roll = 0.0;
+                                        self.camera_user_edited = true;
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
+                    });
+                });
+                ui.add_space(4.0);
+                let max_fov = self.camera.max_fov();
+                if angle(
+                    ui,
+                    "Campo de visión horizontal",
+                    &mut self.camera.fov,
+                    15.0..=max_fov,
+                ) {
+                    self.camera_user_edited = true;
+                }
+                ui.label(
+                    RichText::new("Corrección de perspectiva")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+                let mut corr = self.camera.correction;
+                if thin_glow_slider(
+                    ui,
+                    "framing-correction",
+                    &mut corr,
+                    0.0..=1.0,
+                    2,
+                    None,
+                    "",
+                    None,
+                    true,
+                    "Corrección de perspectiva (0.00 rectilínea a 1.00 esférica)",
+                ) {
+                    self.camera.correction = corr.clamp(0.0, 1.0);
+                    self.camera.fov = self.camera.fov.min(self.camera.max_fov());
+                    self.camera_user_edited = true;
+                    self.stop_tracking();
+                }
+            }
+        });
+
+        inspector_card(ui, "Orientación de cámara", None, |ui| {
+            if angle(ui, "Giro", &mut self.camera.yaw, -180.0..=180.0) {
+                self.camera_user_edited = true;
+            }
+            if angle(ui, "Inclinación", &mut self.camera.pitch, -89.5..=89.5) {
+                self.camera_user_edited = true;
+            }
+            if angle(ui, "Rotación", &mut self.camera.roll, -180.0..=180.0) {
+                self.camera_user_edited = true;
+            }
+            ui.add_space(2.0);
+            if clean_action_button(ui, true, "Centrar cámara (R)", true)
+                .on_hover_text("Restablece orientación, FOV 130° y corrección 0.50 (R)")
+                .clicked()
+            {
+                self.camera = Camera::default();
                 self.camera_user_edited = true;
                 self.stop_tracking();
             }
         });
-        if !self.camera.panorama {
-            let labels = ["16:9", "9:16", "1:1", "4:3", "21:9"];
-            let previous = self.current_edits().aspect_index.min(4);
-            let mut chosen = previous;
-            egui::ComboBox::from_id_salt("framing-aspect")
-                .width(ui.available_width())
-                .selected_text(labels[previous])
-                .show_ui(ui, |ui| {
-                    for (index, label) in labels.into_iter().enumerate() {
-                        ui.selectable_value(&mut chosen, index, label);
-                    }
-                });
-            if chosen != previous {
-                self.current_edits_mut().aspect_index = chosen;
-                self.stop_tracking();
-            }
-            ui.menu_button("Ajustes predefinidos", |ui| {
-                for (label, fov, correction, pitch) in [
-                    ("Rectilínea", 90.0, 0.0, 0.0),
-                    ("Ancha", 120.0, 0.15, 0.0),
-                    ("Ultrapanorámica", 150.0, 0.40, 0.0),
-                    ("Bola de cristal", 240.0, 1.0, 0.0),
-                    ("Asteroide", 300.0, 1.0, -89.5),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.stop_tracking();
-                        self.camera.correction = correction;
-                        self.camera.fov = fov;
-                        self.camera.pitch = pitch;
-                        self.camera.roll = 0.0;
-                        self.camera_user_edited = true;
-                        ui.close_menu();
-                    }
-                }
-            });
-            let max_fov = self.camera.max_fov();
-            if angle(
-                ui,
-                "Campo de visión horizontal",
-                &mut self.camera.fov,
-                15.0..=max_fov,
-            ) {
-                self.camera_user_edited = true;
-            }
-            ui.label(
-                RichText::new("Corrección de perspectiva")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            let mut corr = self.camera.correction;
-            if thin_glow_slider(
-                ui,
-                "framing-correction",
-                &mut corr,
-                0.0..=1.0,
-                2,
-                None,
-                "",
-                None,
-                true,
-                "Corrección de perspectiva (0.00 rectilínea a 1.00 esférica)",
-            ) {
-                self.camera.correction = corr.clamp(0.0, 1.0);
-                self.camera.fov = self.camera.fov.min(self.camera.max_fov());
-                self.camera_user_edited = true;
-                self.stop_tracking();
-            }
-            ui.add_space(4.0);
-        }
-        if angle(ui, "Giro", &mut self.camera.yaw, -180.0..=180.0) {
-            self.camera_user_edited = true;
-        }
-        if angle(ui, "Inclinación", &mut self.camera.pitch, -89.5..=89.5) {
-            self.camera_user_edited = true;
-        }
-        if angle(ui, "Rotación", &mut self.camera.roll, -180.0..=180.0) {
-            self.camera_user_edited = true;
-        }
-        if ui.button("Centrar cámara").on_hover_text("R").clicked() {
-            self.camera = Camera::default();
-            self.camera_user_edited = true;
-            self.stop_tracking();
-        }
-        ui.separator();
-        ui.label(RichText::new("Fotogramas clave").strong());
+
         let active_clip_for_kf = self.playhead_clip().cloned();
         let active_kf = active_clip_for_kf
             .as_ref()
             .and_then(|c| self.active_keyframe_for_clip(c));
-        let can_add_kf = self.current_clip_source_frame().is_some();
-        ui.horizontal_wrapped(|ui| {
-            let tip = if active_kf.is_some() {
-                "Quitar este fotograma clave (los cambios de cámara mientras estás encima se guardan automáticamente)"
-            } else {
-                "Añadir fotograma clave de cámara en esta posición (K)"
-            };
-            if diamond_keyframe_button(ui, can_add_kf, active_kf.is_some(), tip).clicked() {
-                self.toggle_keyframe_at_playhead();
-            }
-            ui.label(
-                RichText::new(if let Some(kf) = active_kf {
-                    format!("Clave activa (#{kf})")
+        let kf_badge = active_kf.map(|k| format!("Clave #{k}"));
+        inspector_card(ui, "Fotogramas clave", kf_badge.as_deref(), |ui| {
+            let can_add_kf = self.current_clip_source_frame().is_some();
+            ui.horizontal(|ui| {
+                let tip = if active_kf.is_some() {
+                    "Quitar este fotograma clave (los cambios de cámara mientras estás encima se guardan automáticamente)"
                 } else {
-                    "Añadir clave".to_owned()
-                })
-                .size(12.0)
-                .color(if active_kf.is_some() { KF_ACTIVE } else { INK }),
-            );
-            if let Some(kf) = active_kf {
-                if ui.button("Quitar").clicked() {
-                    if let Some(clip) = &active_clip_for_kf {
-                        if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                            c.edits.keyframes.remove(&kf);
-                        }
-                    }
-                    self.selected_keyframe = None;
+                    "Añadir fotograma clave de cámara en esta posición (K)"
+                };
+                if diamond_keyframe_button(ui, can_add_kf, active_kf.is_some(), tip).clicked() {
+                    self.toggle_keyframe_at_playhead();
                 }
-            }
-        });
-        if active_kf.is_some() {
-            ui.add(
-                egui::Label::new(
-                    RichText::new("Editando clave: mueve el visor o los controles de cámara para actualizarla al instante.")
-                        .size(11.0)
-                        .color(MUTED),
-                )
-                .wrap(),
-            );
-        }
-        let easing_options: [(usize, &str); 5] = [
-            (4, "Suave ligero"),
-            (1, "Suave"),
-            (0, "Lineal"),
-            (2, "Entrada"),
-            (3, "Salida"),
-        ];
-        let mut easing = active_clip_for_kf
-            .as_ref()
-            .map_or_else(|| self.current_edits().easing, |c| c.edits.easing);
-        let selected_label = easing_options
-            .iter()
-            .find(|(id, _)| *id == easing)
-            .map_or("Suave ligero", |(_, label)| *label);
-        let prev_easing = easing;
-        egui::ComboBox::from_id_salt("camera-easing")
-            .width(ui.available_width())
-            .selected_text(selected_label)
-            .show_ui(ui, |ui| {
-                for (id, label) in easing_options {
-                    ui.selectable_value(&mut easing, id, label);
+                ui.label(
+                    RichText::new(if active_kf.is_some() {
+                        "Editando clave actual"
+                    } else {
+                        "Añadir clave (K)"
+                    })
+                    .size(11.5)
+                    .color(if active_kf.is_some() { KF_ACTIVE } else { INK }),
+                );
+                if let Some(kf) = active_kf {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if clean_action_button(ui, true, "Quitar", false).clicked() {
+                            if let Some(clip) = &active_clip_for_kf {
+                                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                                    c.edits.keyframes.remove(&kf);
+                                }
+                            }
+                            self.selected_keyframe = None;
+                        }
+                    });
                 }
             });
-        if easing != prev_easing {
-            if let Some(clip) = &active_clip_for_kf {
-                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                    c.edits.easing = easing;
-                }
-            } else {
-                self.current_edits_mut().easing = easing;
+            if active_kf.is_some() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Mueve el visor o los controles para actualizar esta clave al instante.")
+                            .size(10.5)
+                            .color(MUTED),
+                    )
+                    .wrap(),
+                );
             }
-        }
+            let easing_options: [(usize, &str); 5] = [
+                (4, "Suave ligero"),
+                (1, "Suave"),
+                (0, "Lineal"),
+                (2, "Entrada"),
+                (3, "Salida"),
+            ];
+            let mut easing = active_clip_for_kf
+                .as_ref()
+                .map_or_else(|| self.current_edits().easing, |c| c.edits.easing);
+            let selected_label = easing_options
+                .iter()
+                .find(|(id, _)| *id == easing)
+                .map_or("Suave ligero", |(_, label)| *label);
+            let prev_easing = easing;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Transición").size(11.5).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("camera-easing")
+                        .width(134.0)
+                        .selected_text(selected_label)
+                        .show_ui(ui, |ui| {
+                            for (id, label) in easing_options {
+                                ui.selectable_value(&mut easing, id, label);
+                            }
+                        });
+                });
+            });
+            if easing != prev_easing {
+                if let Some(clip) = &active_clip_for_kf {
+                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                        c.edits.easing = easing;
+                    }
+                } else {
+                    self.current_edits_mut().easing = easing;
+                }
+            }
 
-        let kf_frame = active_clip_for_kf
-            .as_ref()
-            .map(|c| c.source_frame_at(self.playhead_sec))
-            .unwrap_or(frame);
-        let kf_map = active_clip_for_kf
-            .as_ref()
-            .map(|c| &c.edits.keyframes)
-            .unwrap_or(&self.current_edits().keyframes);
-        let previous = kf_map.range(..kf_frame).next_back().map(|(f, _)| *f);
-        let next = kf_map
-            .range(kf_frame.saturating_add(1)..)
-            .next()
-            .map(|(f, _)| *f);
-        let active_clip = active_clip_for_kf;
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(previous.is_some() && active_clip.is_some(), egui::Button::new("Anterior"))
-                .clicked()
-            {
-                if let (Some(f), Some(clip)) = (previous, &active_clip) {
-                    self.select_and_seek_keyframe(clip.id, f, ui.ctx());
+            let kf_frame = active_clip_for_kf
+                .as_ref()
+                .map(|c| c.source_frame_at(self.playhead_sec))
+                .unwrap_or(frame);
+            let kf_map = active_clip_for_kf
+                .as_ref()
+                .map(|c| &c.edits.keyframes)
+                .unwrap_or(&self.current_edits().keyframes);
+            let previous = kf_map.range(..kf_frame).next_back().map(|(f, _)| *f);
+            let next = kf_map
+                .range(kf_frame.saturating_add(1)..)
+                .next()
+                .map(|(f, _)| *f);
+            let active_clip = active_clip_for_kf;
+            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if ui
+                    .add_enabled(
+                        previous.is_some() && active_clip.is_some(),
+                        egui::Button::new(RichText::new("‹ Anterior").size(11.5))
+                            .min_size(egui::vec2(half_w, 25.0)),
+                    )
+                    .clicked()
+                {
+                    if let (Some(f), Some(clip)) = (previous, &active_clip) {
+                        self.select_and_seek_keyframe(clip.id, f, ui.ctx());
+                    }
                 }
-            }
-            if ui
-                .add_enabled(next.is_some() && active_clip.is_some(), egui::Button::new("Siguiente"))
-                .clicked()
-            {
-                if let (Some(f), Some(clip)) = (next, &active_clip) {
-                    self.select_and_seek_keyframe(clip.id, f, ui.ctx());
+                if ui
+                    .add_enabled(
+                        next.is_some() && active_clip.is_some(),
+                        egui::Button::new(RichText::new("Siguiente ›").size(11.5))
+                            .min_size(egui::vec2(half_w, 25.0)),
+                    )
+                    .clicked()
+                {
+                    if let (Some(f), Some(clip)) = (next, &active_clip) {
+                        self.select_and_seek_keyframe(clip.id, f, ui.ctx());
+                    }
                 }
+            });
+        });
+
+        inspector_card(ui, "Costura y calibración", None, |ui| {
+            clean_toggle(
+                ui,
+                &mut self.stitch.use_tangent,
+                "Corrección tangencial (p1, p2)",
+                "Aplica coeficientes tangenciales Brown de calibración de lente",
+            );
+            clean_toggle(
+                ui,
+                &mut self.stitch.use_occlusion,
+                "Máscara de oclusión",
+                "Suaviza el borde oculto por el cuerpo de la cámara",
+            );
+            clean_toggle(
+                ui,
+                &mut self.stitch.use_seam_align,
+                "Alineación y color en costura",
+                "Iguala exposición y tono RGB entre lente delantera y trasera",
+            );
+            ui.add_space(4.0);
+            let mut feather_deg = f32::from(self.stitch.feather_tenths_deg) * 0.1;
+            ui.label(
+                RichText::new("Suavizado de costura")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            if thin_glow_slider(
+                ui,
+                "stitch-feather",
+                &mut feather_deg,
+                0.5..=16.0,
+                1,
+                Some(0.1),
+                "°",
+                None,
+                true,
+                "Anchura angular de mezcla en la costura entre lentes",
+            ) {
+                self.stitch.feather_tenths_deg = (feather_deg * 10.0).round().clamp(5.0, 160.0) as u16;
             }
         });
-        ui.separator();
-        ui.label(RichText::new("Costura y calibración").strong());
-        ui.checkbox(&mut self.stitch.use_tangent, "Corrección tangencial (p1, p2)");
-        ui.checkbox(&mut self.stitch.use_occlusion, "Máscara de oclusión");
-        ui.checkbox(&mut self.stitch.use_seam_align, "Alineación y color en costura");
-        let mut feather_deg = f32::from(self.stitch.feather_tenths_deg) * 0.1;
-        ui.label(
-            RichText::new("Suavizado de costura")
-                .size(12.0)
-                .color(MUTED),
-        );
-        if thin_glow_slider(
-            ui,
-            "stitch-feather",
-            &mut feather_deg,
-            0.5..=16.0,
-            1,
-            Some(0.1),
-            "°",
-            None,
-            true,
-            "Anchura angular de mezcla en la costura entre lentes",
-        ) {
-            self.stitch.feather_tenths_deg = (feather_deg * 10.0).round().clamp(5.0, 160.0) as u16;
-        }
     }
 
     fn image_controls(&mut self, ui: &mut Ui) {
         let Some(cid) = self.current_clip().or_else(|| self.playhead_clip()).map(|c| c.id) else {
-            ui.label(
-                RichText::new("Selecciona un clip para ajustar opacidad, brillo, contraste y color.")
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            inspector_card(ui, "Imagen", None, |ui| {
+                ui.label(
+                    RichText::new("Selecciona un clip para ajustar opacidad, brillo, contraste y color.")
+                        .size(11.5)
+                        .color(MUTED),
+                );
+            });
             return;
         };
         let Some((_, _, clip)) = self.timeline.find_clip(cid) else {
@@ -2136,103 +2190,104 @@ impl Viewer {
         let orig_opacity = opacity;
         let orig_img = img;
 
-        ui.label(RichText::new("Opacidad del vídeo").size(14.0).strong());
-        let mut op_pct = (opacity * 100.0).round() as i32;
-        if thin_glow_slider_i32(
-            ui,
-            "img-opacity",
-            &mut op_pct,
-            0..=100,
-            "%",
-            None,
-            true,
-            "Transparencia del vídeo (permite mezclar pistas superpuestas)",
-        ) {
-            opacity = (op_pct as f32 / 100.0).clamp(0.0, 1.0);
-        }
-        ui.add_space(3.0);
-        ui.horizontal_wrapped(|ui| {
-            for pct in [100_i32, 75, 50, 25, 0] {
-                let target = pct as f32 / 100.0;
-                let active = (opacity - target).abs() < 0.015;
-                if ui.selectable_label(active, format!("{pct}%")).clicked() {
-                    opacity = target;
-                }
-            }
-        });
-        ui.separator();
-
-        ui.label(RichText::new("Ajustes de imagen").size(14.0).strong());
-        ui.add_space(2.0);
-        let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
-            ui.label(RichText::new(label).size(12.0).color(MUTED));
-            let mut pct = (*val / scale * 100.0).round() as i32;
-            if thin_glow_slider_i32(ui, ("img-adj", label), &mut pct, -100..=100, "", Some(0), true, tip) {
-                *val = (pct as f32 / 100.0 * scale).clamp(-scale, scale);
+        let op_badge = format!("{}%", (opacity * 100.0).round() as i32);
+        inspector_card(ui, "Opacidad del vídeo", Some(&op_badge), |ui| {
+            let mut op_pct = (opacity * 100.0).round() as i32;
+            if thin_glow_slider_i32(
+                ui,
+                "img-opacity",
+                &mut op_pct,
+                0..=100,
+                "%",
+                None,
+                true,
+                "Transparencia del vídeo (permite mezclar pistas superpuestas)",
+            ) {
+                opacity = (op_pct as f32 / 100.0).clamp(0.0, 1.0);
             }
             ui.add_space(4.0);
-        };
+            let presets = [100_i32, 75, 50, 25, 0];
+            let active_idx = presets
+                .iter()
+                .position(|&p| (opacity - p as f32 / 100.0).abs() < 0.015)
+                .unwrap_or(usize::MAX);
+            if let Some(chosen) =
+                clean_segmented_row(ui, &["100%", "75%", "50%", "25%", "0%"], active_idx, false)
+            {
+                opacity = presets[chosen] as f32 / 100.0;
+            }
+        });
 
-        pct_slider(
-            ui,
-            "Exposición",
-            &mut img.exposure,
-            2.0,
-            "Compensación de exposición en pasos de luz (-2 EV a +2 EV)",
-        );
-        pct_slider(
-            ui,
-            "Brillo",
-            &mut img.brightness,
-            1.0,
-            "Luminosidad general de la imagen",
-        );
-        pct_slider(
-            ui,
-            "Contraste",
-            &mut img.contrast,
-            1.0,
-            "Diferencia entre tonos claros y oscuros",
-        );
-        pct_slider(
-            ui,
-            "Saturación",
-            &mut img.saturation,
-            1.0,
-            "Intensidad de color (-100 = blanco y negro)",
-        );
-        pct_slider(
-            ui,
-            "Temperatura",
-            &mut img.temperature,
-            1.0,
-            "Balance frío (negativo) o cálido (positivo)",
-        );
-        pct_slider(
-            ui,
-            "Luces",
-            &mut img.highlights,
-            1.0,
-            "Recupera o realza las zonas más brillantes",
-        );
-        pct_slider(
-            ui,
-            "Sombras",
-            &mut img.shadows,
-            1.0,
-            "Levanta o profundiza las zonas oscuras",
-        );
+        inspector_card(ui, "Color y luz", None, |ui| {
+            let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
+                ui.label(RichText::new(label).size(11.5).color(MUTED));
+                let mut pct = (*val / scale * 100.0).round() as i32;
+                if thin_glow_slider_i32(ui, ("img-adj", label), &mut pct, -100..=100, "", Some(0), true, tip) {
+                    *val = (pct as f32 / 100.0 * scale).clamp(-scale, scale);
+                }
+                ui.add_space(3.0);
+            };
 
-        ui.add_space(4.0);
-        let is_modified = !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
-        if ui
-            .add_enabled(is_modified, egui::Button::new("Restablecer imagen"))
-            .on_hover_text("Devuelve opacidad (100%) y todos los ajustes de color a 0")
-            .clicked()
-        {
-            opacity = 1.0;
-            img = crate::timeline::ImageAdjustments::default();
-        }
+            pct_slider(
+                ui,
+                "Exposición",
+                &mut img.exposure,
+                2.0,
+                "Compensación de exposición en pasos de luz (-2 EV a +2 EV)",
+            );
+            pct_slider(
+                ui,
+                "Brillo",
+                &mut img.brightness,
+                1.0,
+                "Luminosidad general de la imagen",
+            );
+            pct_slider(
+                ui,
+                "Contraste",
+                &mut img.contrast,
+                1.0,
+                "Diferencia entre tonos claros y oscuros",
+            );
+            pct_slider(
+                ui,
+                "Saturación",
+                &mut img.saturation,
+                1.0,
+                "Intensidad de color (-100 = blanco y negro)",
+            );
+            pct_slider(
+                ui,
+                "Temperatura",
+                &mut img.temperature,
+                1.0,
+                "Balance frío (negativo) o cálido (positivo)",
+            );
+            pct_slider(
+                ui,
+                "Luces",
+                &mut img.highlights,
+                1.0,
+                "Recupera o realza las zonas más brillantes",
+            );
+            pct_slider(
+                ui,
+                "Sombras",
+                &mut img.shadows,
+                1.0,
+                "Levanta o profundiza las zonas oscuras",
+            );
+
+            ui.add_space(3.0);
+            let is_modified = !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
+            if clean_action_button(ui, is_modified, "Restablecer imagen", true)
+                .on_hover_text("Devuelve opacidad (100%) y todos los ajustes de color a 0")
+                .clicked()
+            {
+                opacity = 1.0;
+                img = crate::timeline::ImageAdjustments::default();
+            }
+        });
 
         if (opacity - orig_opacity).abs() > 1e-5 || img != orig_img {
             if let Some((_, _, c)) = self.timeline.find_clip_mut(cid) {
@@ -2248,67 +2303,83 @@ impl Viewer {
             .document
             .as_ref()
             .is_some_and(|doc| doc.source.motion.is_some());
-        ui.label(RichText::new("Estabilización IMU").strong());
-        ui.add_enabled_ui(has_motion, |ui| {
-            let before = self.current_edits().stabilization;
-            let mut chosen = before;
-            egui::ComboBox::from_id_salt("stabilization-mode")
-                .width(ui.available_width())
-                .selected_text(before.label())
-                .show_ui(ui, |ui| {
-                    for mode in crate::motion::Stabilization::ALL {
-                        ui.selectable_value(&mut chosen, mode, mode.label());
+        inspector_card(
+            ui,
+            "Estabilización IMU",
+            Some(if has_motion { "1000 Hz" } else { "Sin datos" }),
+            |ui| {
+                ui.add_enabled_ui(has_motion, |ui| {
+                    let before = self.current_edits().stabilization;
+                    let mut chosen = before;
+                    egui::ComboBox::from_id_salt("stabilization-mode")
+                        .width(ui.available_width())
+                        .selected_text(before.label())
+                        .show_ui(ui, |ui| {
+                            for mode in crate::motion::Stabilization::ALL {
+                                ui.selectable_value(&mut chosen, mode, mode.label());
+                            }
+                        });
+                    if chosen != before {
+                        self.current_edits_mut().stabilization = chosen;
+                        self.stop_tracking();
                     }
                 });
-            if chosen != before {
-                self.current_edits_mut().stabilization = chosen;
-                self.stop_tracking();
-            }
-        });
-        if !has_motion {
-            ui.label(
-                RichText::new("No hay orientación por fotograma compatible en este clip.")
-                    .color(MUTED),
-            );
-        }
-        ui.separator();
-        ui.label(RichText::new("Seguimiento de sujeto").strong());
-        if self.selecting || self.tracker.is_some() {
-            ui.label(if self.selecting {
-                "Dibuja un recuadro sobre el sujeto en el visor."
-            } else {
-                "Sujeto seleccionado"
-            });
-            if ui.button("Detener seguimiento").clicked() {
-                self.stop_tracking();
-            }
-        } else if ui
-            .add_enabled(
+                if !has_motion {
+                    ui.label(
+                        RichText::new("No hay orientación por fotograma compatible en este clip.")
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+            },
+        );
+
+        inspector_card(ui, "Seguimiento de sujeto", None, |ui| {
+            if self.selecting || self.tracker.is_some() {
+                ui.label(
+                    RichText::new(if self.selecting {
+                        "Dibuja un recuadro sobre el sujeto en el visor."
+                    } else {
+                        "Sujeto seleccionado y activo"
+                    })
+                    .size(11.5)
+                    .color(INK),
+                );
+                ui.add_space(4.0);
+                if clean_action_button(ui, true, "Detener seguimiento", true).clicked() {
+                    self.stop_tracking();
+                }
+            } else if clean_action_button(
+                ui,
                 !self.camera.panorama && self.document.is_some(),
-                egui::Button::new("Seleccionar sujeto"),
+                "Seleccionar sujeto",
+                true,
             )
             .on_disabled_hover_text("Cambia a Reencuadre para seleccionar un sujeto.")
             .clicked()
-        {
-            self.timeline_playing = false;
-            if let Some(doc) = &mut self.document {
-                doc.pause();
+            {
+                self.timeline_playing = false;
+                if let Some(doc) = &mut self.document {
+                    doc.pause();
+                }
+                self.selecting = true;
+                self.tracking_note = None;
             }
-            self.selecting = true;
-            self.tracking_note = None;
-        }
-        if let Some(note) = self.tracking_note {
-            ui.label(RichText::new(note).color(MUTED));
-        }
-        if self.tracking_curve.len() > 1 && ui.button("Guardar recorrido como claves").clicked() {
-            self.stop_tracking();
-            let curve = std::mem::take(&mut self.tracking_curve);
-            let edits = self.current_edits_mut();
-            for (frame, pose) in curve {
-                edits.keyframes.entry(frame).or_insert(pose);
+            if let Some(note) = self.tracking_note {
+                ui.label(RichText::new(note).size(11.0).color(MUTED));
             }
-            self.tracking_note = Some("Recorrido guardado en la línea de tiempo.");
-        }
+            if self.tracking_curve.len() > 1
+                && clean_action_button(ui, true, "Guardar recorrido como claves", true).clicked()
+            {
+                self.stop_tracking();
+                let curve = std::mem::take(&mut self.tracking_curve);
+                let edits = self.current_edits_mut();
+                for (frame, pose) in curve {
+                    edits.keyframes.entry(frame).or_insert(pose);
+                }
+                self.tracking_note = Some("Recorrido guardado en la línea de tiempo.");
+            }
+        });
     }
 
     fn clip_controls(&mut self, ui: &mut Ui) {
@@ -2318,95 +2389,108 @@ impl Viewer {
                 let mut scale = clip.edits.scale;
                 let mut pos_x = clip.edits.pos_x;
                 let mut pos_y = clip.edits.pos_y;
-                ui.label(RichText::new("Superposición visual").size(14.0).strong());
-                ui.label(
-                    RichText::new("Opacidad")
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                let mut op_pct = (opacity * 100.0).round() as i32;
-                if thin_glow_slider_i32(
-                    ui,
-                    "clip-opacity",
-                    &mut op_pct,
-                    0..=100,
-                    "%",
-                    None,
-                    true,
-                    "Transparencia del clip sobre las pistas inferiores (V1 detrás)",
-                ) {
-                    opacity = op_pct as f32 / 100.0;
-                }
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new("Escala (PiP)")
-                        .size(12.0)
-                        .color(MUTED),
-                );
-                let mut sc_pct = (scale * 100.0).round() as i32;
-                if thin_glow_slider_i32(
-                    ui,
-                    "clip-scale",
-                    &mut sc_pct,
-                    15..=100,
-                    "%",
-                    None,
-                    true,
-                    "Tamaño sobre el vídeo de fondo (imagen dentro de imagen)",
-                ) {
-                    scale = sc_pct as f32 / 100.0;
-                }
-                if scale < 0.995 {
-                    ui.add_space(3.0);
-                    ui.label(RichText::new("Posición horizontal").size(12.0).color(MUTED));
-                    let mut px_pct = (pos_x * 100.0).round() as i32;
+                inspector_card(ui, "Superposición y escala", None, |ui| {
+                    ui.label(RichText::new("Opacidad").size(11.5).color(MUTED));
+                    let mut op_pct = (opacity * 100.0).round() as i32;
                     if thin_glow_slider_i32(
                         ui,
-                        "clip-pos-x",
-                        &mut px_pct,
-                        -100..=100,
+                        "clip-opacity",
+                        &mut op_pct,
+                        0..=100,
                         "%",
-                        Some(0),
+                        None,
                         true,
-                        "Posición horizontal en pantalla",
+                        "Transparencia del clip sobre las pistas inferiores (V1 detrás)",
                     ) {
-                        pos_x = px_pct as f32 / 100.0;
+                        opacity = op_pct as f32 / 100.0;
                     }
                     ui.add_space(3.0);
-                    ui.label(RichText::new("Posición vertical").size(12.0).color(MUTED));
-                    let mut py_pct = (pos_y * 100.0).round() as i32;
+                    ui.label(RichText::new("Escala (PiP)").size(11.5).color(MUTED));
+                    let mut sc_pct = (scale * 100.0).round() as i32;
                     if thin_glow_slider_i32(
                         ui,
-                        "clip-pos-y",
-                        &mut py_pct,
-                        -100..=100,
+                        "clip-scale",
+                        &mut sc_pct,
+                        15..=100,
                         "%",
-                        Some(0),
+                        None,
                         true,
-                        "Posición vertical en pantalla",
+                        "Tamaño sobre el vídeo de fondo (imagen dentro de imagen)",
                     ) {
-                        pos_y = py_pct as f32 / 100.0;
+                        scale = sc_pct as f32 / 100.0;
                     }
-                }
-                ui.add_space(3.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (label, o, s, x, y) in [
+                    if scale < 0.995 {
+                        ui.add_space(3.0);
+                        ui.label(RichText::new("Posición horizontal").size(11.5).color(MUTED));
+                        let mut px_pct = (pos_x * 100.0).round() as i32;
+                        if thin_glow_slider_i32(
+                            ui,
+                            "clip-pos-x",
+                            &mut px_pct,
+                            -100..=100,
+                            "%",
+                            Some(0),
+                            true,
+                            "Posición horizontal en pantalla",
+                        ) {
+                            pos_x = px_pct as f32 / 100.0;
+                        }
+                        ui.add_space(3.0);
+                        ui.label(RichText::new("Posición vertical").size(11.5).color(MUTED));
+                        let mut py_pct = (pos_y * 100.0).round() as i32;
+                        if thin_glow_slider_i32(
+                            ui,
+                            "clip-pos-y",
+                            &mut py_pct,
+                            -100..=100,
+                            "%",
+                            Some(0),
+                            true,
+                            "Posición vertical en pantalla",
+                        ) {
+                            pos_y = py_pct as f32 / 100.0;
+                        }
+                    }
+                    ui.add_space(4.0);
+                    let presets = [
                         ("Completa", 1.0_f32, 1.0_f32, 0.0_f32, 0.0_f32),
                         ("PiP sup. der.", 1.0, 0.34, 0.88, -0.82),
                         ("PiP inf. der.", 1.0, 0.34, 0.88, 0.82),
                         ("Mezcla 50%", 0.5, 1.0, 0.0, 0.0),
-                    ] {
-                        let active = (opacity - o).abs() < 0.02
-                            && (scale - s).abs() < 0.02
-                            && (pos_x - x).abs() < 0.04
-                            && (pos_y - y).abs() < 0.04;
-                        if ui.selectable_label(active, label).clicked() {
-                            opacity = o;
-                            scale = s;
-                            pos_x = x;
-                            pos_y = y;
-                        }
+                    ];
+                    let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                    for row in presets.chunks(2) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for &(label, o, s, x, y) in row {
+                                let active = (opacity - o).abs() < 0.02
+                                    && (scale - s).abs() < 0.02
+                                    && (pos_x - x).abs() < 0.04
+                                    && (pos_y - y).abs() < 0.04;
+                                if ui
+                                    .add_sized(
+                                        egui::vec2(half_w, 24.0),
+                                        egui::SelectableLabel::new(active, RichText::new(label).size(11.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    opacity = o;
+                                    scale = s;
+                                    pos_x = x;
+                                    pos_y = y;
+                                }
+                            }
+                        });
                     }
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Usa V2 encima de V1 para que el vídeo inferior siga avanzando detrás.")
+                                .size(10.5)
+                                .color(MUTED),
+                        )
+                        .wrap(),
+                    );
                 });
                 if let Some((_, _, c)) = self.timeline.find_clip_mut(cid) {
                     c.edits.opacity = opacity.clamp(0.0, 1.0);
@@ -2414,386 +2498,397 @@ impl Viewer {
                     c.edits.pos_x = pos_x.clamp(-1.0, 1.0);
                     c.edits.pos_y = pos_y.clamp(-1.0, 1.0);
                 }
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("Usa V2 encima de V1 para que el vídeo inferior siga avanzando detrás.")
-                            .size(11.0)
-                            .color(MUTED),
-                    )
-                    .wrap(),
-                );
-                ui.separator();
             }
         }
         if let Some(doc) = &self.document {
-            ui.label(RichText::new("Grabación").size(14.0).strong());
             let timing = doc.source.timing;
-            property(
-                ui,
-                "Cadencia",
-                &format!("{:.2} fps", 1.0 / timing.seconds(1)),
-            );
-            property(ui, "Fotogramas", &timing.frames.to_string());
-            property(ui, "Formato", "OSV · HEVC");
-            ui.separator();
-        }
-        ui.label(RichText::new("Aceleración GPU").strong());
-        let before_backend = self.engine.requested();
-        let mut chosen_backend = before_backend;
-        let combo_w = (ui.available_width() - 6.0).max(40.0);
-        egui::ComboBox::from_id_salt("compute-backend")
-            .width(combo_w)
-            .truncate()
-            .selected_text(chosen_backend.label())
-            .show_ui(ui, |ui| {
-                for mode in crate::backend::ComputeBackend::ALL {
-                    ui.selectable_value(&mut chosen_backend, mode, mode.label());
-                }
-            });
-        if chosen_backend != before_backend {
-            self.engine.select(chosen_backend);
-            self.rendered = None;
-        }
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!("Activo: {}", self.engine.status_label()))
-                    .size(11.0)
-                    .color(MUTED),
-            )
-            .wrap(),
-        );
-        if let Some(ms) = self.last_render_ms {
-            ui.label(
-                RichText::new(format!("Último render: {ms:.2} ms ({:.0} fps)", 1000.0 / ms.max(0.01)))
-                    .size(11.0)
-                    .color(MUTED),
-            );
-        }
-        if self.document.is_some() && ui.button("Comparar CPU vs wgpu vs CUDA").clicked() {
-            let stitch = self.stitch;
-            let clip = &self.document.as_ref().unwrap().clip;
-            self.bench_results =
-                crate::backend::benchmark_clip(clip, stitch, [1280, 720], 12);
-        }
-        for row in &self.bench_results {
-            if row.camera_ms.is_finite() {
-                ui.label(
-                    RichText::new(format!(
-                        "{}: cámara {:.2} ms · frame {:.2} ms",
-                        row.backend.label(),
-                        row.camera_ms,
-                        row.upload_ms
-                    ))
-                    .size(11.0)
-                    .color(MUTED),
+            inspector_card(ui, "Grabación", Some("OSV · HEVC"), |ui| {
+                property(
+                    ui,
+                    "Cadencia",
+                    &format!("{:.2} fps", 1.0 / timing.seconds(1)),
                 );
+                property(ui, "Fotogramas", &timing.frames.to_string());
+                property(ui, "Duración", &timecode(timing.seconds(timing.frames)));
+            });
+        }
+        let render_badge = self
+            .last_render_ms
+            .map(|ms| format!("{ms:.1} ms"));
+        inspector_card(ui, "Rendimiento y GPU", render_badge.as_deref(), |ui| {
+            ui.label(RichText::new("Motor de procesamiento").size(11.5).color(MUTED));
+            let before_backend = self.engine.requested();
+            let mut chosen_backend = before_backend;
+            let combo_w = ui.available_width();
+            egui::ComboBox::from_id_salt("compute-backend")
+                .width(combo_w)
+                .truncate()
+                .selected_text(chosen_backend.label())
+                .show_ui(ui, |ui| {
+                    for mode in crate::backend::ComputeBackend::ALL {
+                        ui.selectable_value(&mut chosen_backend, mode, mode.label());
+                    }
+                });
+            if chosen_backend != before_backend {
+                self.engine.select(chosen_backend);
+                self.rendered = None;
+            }
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Activo: {}", self.engine.status_label()))
+                        .size(10.5)
+                        .color(MUTED),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Calidad de vista previa")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            let before_quality = self.preview_quality;
+            let mut chosen_quality = before_quality;
+            egui::ComboBox::from_id_salt("clip-preview-quality")
+                .width(combo_w)
+                .truncate()
+                .selected_text(chosen_quality.label())
+                .show_ui(ui, |ui| {
+                    for q in crate::osv::PreviewQuality::ALL {
+                        ui.selectable_value(&mut chosen_quality, q, q.label());
+                    }
+                });
+            if chosen_quality != before_quality {
+                let ctx_clone = ui.ctx().clone();
+                self.set_preview_quality(chosen_quality, &ctx_clone);
+            }
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Códec de exportación")
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            egui::ComboBox::from_id_salt("export-codec")
+                .width(combo_w)
+                .truncate()
+                .selected_text(self.export_codec.label())
+                .show_ui(ui, |ui| {
+                    for codec in crate::export::ExportCodec::ALL {
+                        ui.selectable_value(&mut self.export_codec, codec, codec.label());
+                    }
+                });
+            if self.document.is_some() {
+                ui.add_space(4.0);
+                if clean_action_button(ui, true, "Comparar CPU vs wgpu vs CUDA", true).clicked() {
+                    let stitch = self.stitch;
+                    let clip = &self.document.as_ref().unwrap().clip;
+                    self.bench_results =
+                        crate::backend::benchmark_clip(clip, stitch, [1280, 720], 12);
+                }
+            }
+            for row in &self.bench_results {
+                if row.camera_ms.is_finite() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}: cámara {:.2} ms · frame {:.2} ms",
+                            row.backend.label(),
+                            row.camera_ms,
+                            row.upload_ms
+                        ))
+                        .size(10.5)
+                        .color(MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("{}: {}", row.backend.label(), row.device))
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                }
+            }
+        });
+
+        inspector_card(ui, "Recorte del clip", None, |ui| {
+            if let Some(clip) = self.current_clip().cloned() {
+                property(ui, "Archivo", &name(&clip.path));
+                property(ui, "Entrada fuente", &timecode(clip.in_time));
+                property(ui, "Salida fuente", &timecode(clip.out_time));
+                property(ui, "Duración recorte", &timecode(clip.duration()));
+                ui.add_space(4.0);
+                let playhead = self.playhead_sec;
+                let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Recortar inicio").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some(ti) = self.timeline.trim_clip_left(clip.id, playhead) {
+                            if crate::timeline::TimelineProject::is_main_track(ti) {
+                                if let Some((_, _, c)) = self.timeline.find_clip(clip.id) {
+                                    self.playhead_sec = c.timeline_start;
+                                }
+                            }
+                        }
+                        self.rendered = None;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Recortar fin").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .clicked()
+                    {
+                        self.timeline.trim_clip_right(clip.id, playhead);
+                        self.rendered = None;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Dividir (B)").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .on_hover_text("Dividir el clip en el cabezal (B o S)")
+                        .clicked()
+                    {
+                        self.split_selected_at_playhead();
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("Restablecer").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .clicked()
+                    {
+                        self.timeline.reset_clip_trim(clip.id);
+                        self.rendered = None;
+                    }
+                });
             } else {
                 ui.label(
-                    RichText::new(format!("{}: {}", row.backend.label(), row.device))
-                        .size(11.0)
+                    RichText::new("Selecciona un clip en la línea de tiempo.")
+                        .size(11.5)
                         .color(MUTED),
                 );
             }
-        }
-        ui.label(
-            RichText::new("Calidad de vista previa")
-                .size(12.0)
-                .color(MUTED),
-        );
-        let before_quality = self.preview_quality;
-        let mut chosen_quality = before_quality;
-        let combo_w = (ui.available_width() - 6.0).max(40.0);
-        egui::ComboBox::from_id_salt("clip-preview-quality")
-            .width(combo_w)
-            .truncate()
-            .selected_text(chosen_quality.label())
-            .show_ui(ui, |ui| {
-                for q in crate::osv::PreviewQuality::ALL {
-                    ui.selectable_value(&mut chosen_quality, q, q.label());
-                }
-            });
-        if chosen_quality != before_quality {
-            let ctx_clone = ui.ctx().clone();
-            self.set_preview_quality(chosen_quality, &ctx_clone);
-        }
-        ui.add_space(4.0);
-        ui.label(
-            RichText::new("Códec de exportación")
-                .size(12.0)
-                .color(MUTED),
-        );
-        egui::ComboBox::from_id_salt("export-codec")
-            .width(combo_w)
-            .truncate()
-            .selected_text(self.export_codec.label())
-            .show_ui(ui, |ui| {
-                for codec in crate::export::ExportCodec::ALL {
-                    ui.selectable_value(&mut self.export_codec, codec, codec.label());
-                }
-            });
-        ui.separator();
-
-        ui.label(RichText::new("Recorte del clip seleccionado").strong());
-        if let Some(clip) = self.current_clip().cloned() {
-            property(ui, "Archivo", &name(&clip.path));
-            property(ui, "Entrada fuente", &timecode(clip.in_time));
-            property(ui, "Salida fuente", &timecode(clip.out_time));
-            property(ui, "Duración recorte", &timecode(clip.duration()));
-            let playhead = self.playhead_sec;
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Recortar inicio aquí").clicked() {
-                    if let Some(ti) = self.timeline.trim_clip_left(clip.id, playhead) {
-                        if crate::timeline::TimelineProject::is_main_track(ti) {
-                            if let Some((_, _, c)) = self.timeline.find_clip(clip.id) {
-                                self.playhead_sec = c.timeline_start;
-                            }
-                        }
-                    }
-                    self.rendered = None;
-                }
-                if ui.button("Recortar fin aquí").clicked() {
-                    self.timeline.trim_clip_right(clip.id, playhead);
-                    self.rendered = None;
-                }
-                if ui.button("Dividir aquí").on_hover_text("S").clicked() {
-                    self.split_selected_at_playhead();
-                }
-                if ui.button("Restablecer recorte").clicked() {
-                    self.timeline.reset_clip_trim(clip.id);
-                    self.rendered = None;
-                }
-            });
-        } else {
-            ui.label(RichText::new("Selecciona un clip en la línea de tiempo.").color(MUTED));
-        }
+        });
     }
 
     fn audio_controls(&mut self, ui: &mut Ui) {
         if let Some(clip) = self.current_clip().cloned() {
             let db_str = crate::waveform::format_db(clip.edits.volume);
             let pct = (clip.edits.volume * 100.0).round() as u32;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Volumen del clip").size(14.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("{db_str} ({pct}%)"))
-                            .size(11.5)
-                            .monospace()
-                            .color(SIGNAL),
-                    );
-                });
-            });
-            let mut db = if clip.edits.volume <= 0.001 {
-                -36.0
-            } else {
-                crate::waveform::linear_to_db(clip.edits.volume).clamp(-36.0, 6.0)
-            };
-            if thin_glow_slider(
-                ui,
-                "audio-clip-db",
-                &mut db,
-                -36.0..=6.0,
-                1,
-                Some(0.2),
-                " dB",
-                Some(0.0),
-                true,
-                "Ganancia del clip en decibelios (-36 a +6 dB)",
-            ) {
-                let next_vol = if db <= -35.8 {
-                    0.0
+            let vol_badge = format!("{db_str} · {pct}%");
+            inspector_card(ui, "Volumen del clip", Some(&vol_badge), |ui| {
+                let mut db = if clip.edits.volume <= 0.001 {
+                    -36.0
                 } else {
-                    crate::waveform::db_to_linear(db)
+                    crate::waveform::linear_to_db(clip.edits.volume).clamp(-36.0, 6.0)
                 };
-                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                    c.edits.volume = next_vol;
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled((clip.edits.volume - 1.0).abs() > 0.01, egui::Button::new("0.0 dB (100%)"))
-                    .clicked()
-                {
-                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                        c.edits.volume = 1.0;
-                    }
-                }
-                if ui
-                    .add_enabled(clip.edits.volume > 0.001, egui::Button::new("Silenciar (-∞)"))
-                    .clicked()
-                {
-                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                        c.edits.volume = 0.0;
-                    }
-                }
-            });
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new("Normalizador / Limitador dBFS")
-                    .size(14.0)
-                    .strong(),
-            );
-            let mut lim_enabled = clip.edits.limit_enabled;
-            if ui
-                .checkbox(&mut lim_enabled, "Limitar pico máximo (dBFS)")
-                .on_hover_text("Evita que la intensidad supere el techo de decibelios tanto en reproducción como en exportación")
-                .changed()
-            {
-                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                    c.edits.limit_enabled = lim_enabled;
-                }
-            }
-            let mut lim_db = clip.edits.limit_db.clamp(-24.0, 0.0);
-            ui.label(RichText::new("Techo máximo").size(12.0).color(MUTED));
-            if thin_glow_slider(
-                ui,
-                "audio-limit-db",
-                &mut lim_db,
-                -24.0..=0.0,
-                1,
-                Some(0.5),
-                " dB",
-                None,
-                lim_enabled,
-                "Techo máximo de decibelios del limitador",
-            ) {
-                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                    c.edits.limit_db = lim_db;
-                }
-            }
-
-            let raw_peak = self
-                .waveforms
-                .get(&path_key(&clip.path))
-                .and_then(|w| w.as_ref())
-                .map(|wf| wf.peak_range(clip.in_time, clip.out_time));
-            if let Some(peak) = raw_peak {
-                let effective = if clip.edits.limit_enabled {
-                    (peak * clip.edits.volume)
-                        .min(crate::waveform::db_to_linear(clip.edits.limit_db))
-                } else {
-                    peak * clip.edits.volume
-                };
-                property(ui, "Pico del clip", &crate::waveform::format_db(effective));
-                if ui
-                    .add_enabled(peak > 0.001, egui::Button::new("Normalizar pico al techo"))
-                    .on_hover_text("Ajusta el volumen del clip para llevar su pico al techo dBFS y activa el limitador")
-                    .clicked()
-                {
-                    let target_lin = crate::waveform::db_to_linear(clip.edits.limit_db).clamp(0.0625, 1.0);
-                    let next_vol = (target_lin / peak).clamp(0.0, 2.0);
+                if thin_glow_slider(
+                    ui,
+                    "audio-clip-db",
+                    &mut db,
+                    -36.0..=6.0,
+                    1,
+                    Some(0.2),
+                    " dB",
+                    Some(0.0),
+                    true,
+                    "Ganancia del clip en decibelios (-36 a +6 dB)",
+                ) {
+                    let next_vol = if db <= -35.8 {
+                        0.0
+                    } else {
+                        crate::waveform::db_to_linear(db)
+                    };
                     if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
                         c.edits.volume = next_vol;
-                        c.edits.limit_enabled = true;
                     }
                 }
-            } else {
-                ui.label(
-                    RichText::new("Analizando picos de onda…")
-                        .size(11.5)
-                        .color(MUTED),
-                );
-            }
-
-            if let Some((ti, _, _)) = self.timeline.find_clip(clip.id) {
-                let mut track_muted = self.timeline.tracks[ti].muted;
-                if ui
-                    .checkbox(&mut track_muted, format!("Silenciar pista {}", self.timeline.tracks[ti].name))
-                    .changed()
-                {
-                    self.timeline.tracks[ti].muted = track_muted;
-                }
-            }
-
-            ui.add_space(6.0);
-            ui.separator();
-            ui.add_space(4.0);
-            let rev_pct = (clip.edits.reverb_mix * 100.0).round() as u32;
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Reverb").size(14.0).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let badge = if rev_pct == 0 {
-                        "Desactivado".to_owned()
-                    } else {
-                        format!("{rev_pct}%")
-                    };
-                    ui.label(
-                        RichText::new(badge)
-                            .size(11.5)
-                            .monospace()
-                            .color(if rev_pct > 0 { SIGNAL } else { MUTED }),
-                    );
-                });
-            });
-            let mut rev_slider = rev_pct as i32;
-            if thin_glow_slider_i32(
-                ui,
-                "audio-reverb",
-                &mut rev_slider,
-                0..=100,
-                "%",
-                None,
-                true,
-                "Añade reverberación estéreo al audio del clip (en vivo y al exportar)",
-            ) {
-                if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                    c.edits.reverb_mix = rev_slider as f32 / 100.0;
-                }
-            }
-            ui.horizontal_wrapped(|ui| {
-                for (label, preset) in [("Seco", 0.0_f32), ("Sala", 0.25), ("Amplio", 0.55)] {
-                    let active = (clip.edits.reverb_mix - preset).abs() < 0.02;
-                    if ui.selectable_label(active, label).clicked() {
+                ui.add_space(4.0);
+                let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add_enabled(
+                            (clip.edits.volume - 1.0).abs() > 0.01,
+                            egui::Button::new(RichText::new("0.0 dB (100%)").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .clicked()
+                    {
                         if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
-                            c.edits.reverb_mix = preset;
+                            c.edits.volume = 1.0;
                         }
+                    }
+                    if ui
+                        .add_enabled(
+                            clip.edits.volume > 0.001,
+                            egui::Button::new(RichText::new("Silenciar (-∞)").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .clicked()
+                    {
+                        if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                            c.edits.volume = 0.0;
+                        }
+                    }
+                });
+                if let Some((ti, _, _)) = self.timeline.find_clip(clip.id) {
+                    ui.add_space(4.0);
+                    let mut track_muted = self.timeline.tracks[ti].muted;
+                    let label = format!("Silenciar pista {}", self.timeline.tracks[ti].name);
+                    if clean_toggle(ui, &mut track_muted, &label, "Silencia todos los clips de esta pista") {
+                        self.timeline.tracks[ti].muted = track_muted;
+                    }
+                }
+            });
+
+            let lim_badge = if clip.edits.limit_enabled {
+                format!("{:.1} dB", clip.edits.limit_db)
+            } else {
+                "Off".to_owned()
+            };
+            inspector_card(ui, "Normalizador / Limitador", Some(&lim_badge), |ui| {
+                let mut lim_enabled = clip.edits.limit_enabled;
+                if clean_toggle(
+                    ui,
+                    &mut lim_enabled,
+                    "Limitar pico máximo (dBFS)",
+                    "Evita que la intensidad supere el techo de decibelios tanto en reproducción como en exportación",
+                ) {
+                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                        c.edits.limit_enabled = lim_enabled;
+                    }
+                }
+                ui.add_space(2.0);
+                let mut lim_db = clip.edits.limit_db.clamp(-24.0, 0.0);
+                ui.label(RichText::new("Techo máximo").size(11.5).color(MUTED));
+                if thin_glow_slider(
+                    ui,
+                    "audio-limit-db",
+                    &mut lim_db,
+                    -24.0..=0.0,
+                    1,
+                    Some(0.5),
+                    " dB",
+                    None,
+                    lim_enabled,
+                    "Techo máximo de decibelios del limitador",
+                ) {
+                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                        c.edits.limit_db = lim_db;
+                    }
+                }
+                let raw_peak = self
+                    .waveforms
+                    .get(&path_key(&clip.path))
+                    .and_then(|w| w.as_ref())
+                    .map(|wf| wf.peak_range(clip.in_time, clip.out_time));
+                if let Some(peak) = raw_peak {
+                    let effective = if clip.edits.limit_enabled {
+                        (peak * clip.edits.volume)
+                            .min(crate::waveform::db_to_linear(clip.edits.limit_db))
+                    } else {
+                        peak * clip.edits.volume
+                    };
+                    ui.add_space(2.0);
+                    property(ui, "Pico del clip", &crate::waveform::format_db(effective));
+                    ui.add_space(3.0);
+                    if clean_action_button(ui, peak > 0.001, "Normalizar pico al techo", true)
+                        .on_hover_text("Ajusta el volumen del clip para llevar su pico al techo dBFS y activa el limitador")
+                        .clicked()
+                    {
+                        let target_lin = crate::waveform::db_to_linear(clip.edits.limit_db).clamp(0.0625, 1.0);
+                        let next_vol = (target_lin / peak).clamp(0.0, 2.0);
+                        if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                            c.edits.volume = next_vol;
+                            c.edits.limit_enabled = true;
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("Analizando picos de onda…")
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+            });
+
+            let rev_pct = (clip.edits.reverb_mix * 100.0).round() as u32;
+            let rev_badge = if rev_pct == 0 {
+                "Seco".to_owned()
+            } else {
+                format!("{rev_pct}%")
+            };
+            inspector_card(ui, "Reverb estéreo", Some(&rev_badge), |ui| {
+                let mut rev_slider = rev_pct as i32;
+                if thin_glow_slider_i32(
+                    ui,
+                    "audio-reverb",
+                    &mut rev_slider,
+                    0..=100,
+                    "%",
+                    None,
+                    true,
+                    "Añade reverberación estéreo al audio del clip (en vivo y al exportar)",
+                ) {
+                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                        c.edits.reverb_mix = rev_slider as f32 / 100.0;
+                    }
+                }
+                ui.add_space(4.0);
+                let presets = [0.0_f32, 0.25, 0.55];
+                let active_idx = presets
+                    .iter()
+                    .position(|&p| (clip.edits.reverb_mix - p).abs() < 0.02)
+                    .unwrap_or(usize::MAX);
+                if let Some(chosen) =
+                    clean_segmented_row(ui, &["Seco", "Sala", "Amplio"], active_idx, false)
+                {
+                    if let Some((_, _, c)) = self.timeline.find_clip_mut(clip.id) {
+                        c.edits.reverb_mix = presets[chosen];
                     }
                 }
             });
         } else {
-            ui.label(
-                RichText::new("Selecciona un clip en la línea de tiempo para ajustar su ganancia y normalizador.")
-                    .size(12.0)
-                    .color(MUTED),
-            );
-        }
-
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Salida del editor").size(14.0).strong());
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            inspector_card(ui, "Audio del clip", None, |ui| {
                 ui.label(
-                    RichText::new(crate::waveform::format_db(self.volume))
+                    RichText::new("Selecciona un clip en la línea de tiempo para ajustar su ganancia y normalizador.")
                         .size(11.5)
-                        .monospace()
                         .color(MUTED),
                 );
             });
-        });
-        let mut percent = (self.volume * 100.0).round() as i32;
-        if thin_glow_slider_i32(
-            ui,
-            "audio-master-vol",
-            &mut percent,
-            0..=100,
-            "%",
-            None,
-            true,
-            "Volumen general de previsualización",
-        ) {
-            self.volume = percent as f32 / 100.0;
         }
-        if let Some(doc) = &self.document {
-            if let Some(error) = &doc.audio_error {
-                ui.label(RichText::new("Audio no disponible").color(ALERT))
-                    .on_hover_text(error);
+
+        let master_badge = crate::waveform::format_db(self.volume);
+        inspector_card(ui, "Salida del editor", Some(&master_badge), |ui| {
+            let mut percent = (self.volume * 100.0).round() as i32;
+            if thin_glow_slider_i32(
+                ui,
+                "audio-master-vol",
+                &mut percent,
+                0..=100,
+                "%",
+                None,
+                true,
+                "Volumen general de previsualización",
+            ) {
+                self.volume = percent as f32 / 100.0;
             }
-        }
+            if let Some(doc) = &self.document {
+                if let Some(error) = &doc.audio_error {
+                    ui.label(RichText::new("Audio no disponible").size(11.0).color(ALERT))
+                        .on_hover_text(error);
+                }
+            }
+        });
     }
 
     fn player(&mut self, ui: &mut Ui) {
@@ -4750,6 +4845,244 @@ fn locked_panel_body(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
     add_contents(&mut child);
 }
 
+fn apply_clean_inspector_style(ui: &mut Ui) {
+    let style = ui.style_mut();
+    style.spacing.button_padding = egui::vec2(9.0, 4.5);
+    style.spacing.item_spacing = egui::vec2(7.0, 5.5);
+    let v = &mut style.visuals;
+    v.widgets.inactive.bg_fill = Color32::from_rgb(24, 27, 33);
+    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(24, 27, 33);
+    v.widgets.inactive.bg_stroke =
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.hovered.bg_fill = Color32::from_rgb(33, 37, 46);
+    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(33, 37, 46);
+    v.widgets.hovered.bg_stroke =
+        Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 40));
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.active.bg_fill = Color32::from_rgb(39, 44, 54);
+    v.widgets.active.bg_stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 125),
+    );
+    v.widgets.active.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.open.bg_fill = Color32::from_rgb(32, 36, 45);
+    v.widgets.open.bg_stroke =
+        Stroke::new(0.9_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 48));
+    v.selection.bg_fill =
+        Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 28);
+    v.selection.stroke = Stroke::new(
+        0.9_f32,
+        Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 120),
+    );
+}
+
+fn inspector_card(
+    ui: &mut Ui,
+    title: &str,
+    badge: Option<&str>,
+    body: impl FnOnce(&mut Ui),
+) {
+    Frame::new()
+        .fill(Color32::from_rgb(18, 20, 25))
+        .stroke(Stroke::new(
+            0.8_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 15),
+        ))
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(11, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(12.0)
+                        .strong()
+                        .color(Color32::from_rgb(228, 232, 240)),
+                );
+                if let Some(text) = badge {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                            .stroke(Stroke::new(
+                                0.6_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+                            ))
+                            .corner_radius(4.0)
+                            .inner_margin(Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(text)
+                                        .size(10.0)
+                                        .monospace()
+                                        .color(Color32::from_rgb(196, 202, 214)),
+                                );
+                            });
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            body(ui);
+        });
+}
+
+fn clean_segmented_row(
+    ui: &mut Ui,
+    labels: &[&str],
+    active_index: usize,
+    with_accent_bar: bool,
+) -> Option<usize> {
+    if labels.is_empty() {
+        return None;
+    }
+    let mut clicked_idx = None;
+    Frame::new()
+        .fill(Color32::from_rgb(15, 17, 21))
+        .stroke(Stroke::new(
+            0.8_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        ))
+        .corner_radius(7.0)
+        .inner_margin(Margin::same(3))
+        .show(ui, |ui| {
+            let gap = 2.0_f32;
+            let n = labels.len();
+            let inner_w = ui.available_width().max(60.0);
+            let item_w = ((inner_w - gap * (n.saturating_sub(1)) as f32) / n as f32).max(24.0);
+            let item_h = if with_accent_bar { 25.0 } else { 22.0 };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (idx, &label) in labels.iter().enumerate() {
+                    let active = idx == active_index;
+                    let (rect, resp) =
+                        ui.allocate_exact_size(egui::vec2(item_w, item_h), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let p = ui.painter();
+                    if active {
+                        p.rect_filled(rect, 5.0, Color32::from_rgb(34, 38, 47));
+                        p.rect_stroke(
+                            rect,
+                            5.0,
+                            Stroke::new(
+                                0.7_f32,
+                                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        if with_accent_bar {
+                            let bar_w = (rect.width() * 0.34).clamp(10.0, 22.0);
+                            p.line_segment(
+                                [
+                                    egui::pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 2.0),
+                                    egui::pos2(rect.center().x + bar_w * 0.5, rect.bottom() - 2.0),
+                                ],
+                                Stroke::new(1.5_f32, Color32::from_rgb(232, 174, 58)),
+                            );
+                        }
+                    } else if resp.hovered() {
+                        p.rect_filled(
+                            rect,
+                            5.0,
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+                        );
+                    }
+                    p.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(11.0),
+                        if active {
+                            Color32::from_rgb(242, 245, 250)
+                        } else if resp.hovered() {
+                            Color32::from_rgb(200, 206, 218)
+                        } else {
+                            Color32::from_rgb(138, 145, 158)
+                        },
+                    );
+                    if resp.clicked() {
+                        clicked_idx = Some(idx);
+                    }
+                }
+            });
+        });
+    clicked_idx
+}
+
+fn clean_toggle(ui: &mut Ui, checked: &mut bool, label: &str, tooltip: &str) -> bool {
+    let mut changed = false;
+    let avail_w = ui.available_width().max(80.0);
+    let (row_rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w, 22.0), Sense::click());
+    let resp = resp.on_hover_text(tooltip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *checked = !*checked;
+        changed = true;
+    }
+    let p = ui.painter();
+    p.text(
+        egui::pos2(row_rect.left(), row_rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.5),
+        if resp.hovered() { INK } else { Color32::from_rgb(196, 202, 214) },
+    );
+    let sw_w = 30.0_f32;
+    let sw_h = 16.0_f32;
+    let sw_rect = Rect::from_min_size(
+        egui::pos2(row_rect.right() - sw_w, row_rect.center().y - sw_h * 0.5),
+        egui::vec2(sw_w, sw_h),
+    );
+    let track_fill = if *checked {
+        Color32::from_rgb(194, 146, 48)
+    } else if resp.hovered() {
+        Color32::from_rgb(42, 46, 56)
+    } else {
+        Color32::from_rgb(31, 35, 43)
+    };
+    p.rect_filled(sw_rect, sw_h * 0.5, track_fill);
+    p.rect_stroke(
+        sw_rect,
+        sw_h * 0.5,
+        Stroke::new(
+            0.7_f32,
+            Color32::from_rgba_unmultiplied(255, 255, 255, if *checked { 36 } else { 20 }),
+        ),
+        StrokeKind::Inside,
+    );
+    let knob_r = 5.6_f32;
+    let knob_x = if *checked {
+        sw_rect.right() - sw_h * 0.5
+    } else {
+        sw_rect.left() + sw_h * 0.5
+    };
+    p.circle_filled(
+        egui::pos2(knob_x, sw_rect.center().y),
+        knob_r,
+        if *checked {
+            Color32::from_rgb(248, 250, 253)
+        } else {
+            Color32::from_rgb(168, 174, 188)
+        },
+    );
+    changed
+}
+
+fn clean_action_button(ui: &mut Ui, enabled: bool, label: &str, full_width: bool) -> egui::Response {
+    let min_size = if full_width {
+        egui::vec2(ui.available_width(), 26.0)
+    } else {
+        egui::vec2(0.0, 24.0)
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label).size(11.5)).min_size(min_size),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn thin_glow_slider(
     ui: &mut Ui,
@@ -4963,9 +5296,17 @@ fn angle(ui: &mut Ui, label: &str, value: &mut f32, range: std::ops::RangeInclus
 
 fn property(ui: &mut Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0).color(MUTED));
+        ui.label(RichText::new(label).size(11.5).color(MUTED));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(value).size(12.0)).truncate());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(value)
+                        .size(11.5)
+                        .monospace()
+                        .color(Color32::from_rgb(212, 218, 228)),
+                )
+                .truncate(),
+            );
         });
     });
 }
