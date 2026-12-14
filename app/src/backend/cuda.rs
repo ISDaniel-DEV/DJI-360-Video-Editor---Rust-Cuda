@@ -1380,8 +1380,11 @@ mod tests {
         let t_stream = std::time::Instant::now();
         while received < 20 && t_stream.elapsed().as_secs_f64() < 5.0 {
             match decoder.poll()? {
-                Some(_) => received += 1,
-                None => std::thread::sleep(std::time::Duration::from_millis(2)),
+                crate::osv::PollFrame::Ready(_) => received += 1,
+                crate::osv::PollFrame::Pending => {
+                    std::thread::sleep(std::time::Duration::from_millis(2))
+                }
+                crate::osv::PollFrame::Eof => break,
             }
         }
         let decode_ms = t_stream.elapsed().as_secs_f64() * 1000.0 / received.max(1) as f64;

@@ -327,13 +327,14 @@ pub fn cuda_decode_supported() -> bool {
     })
 }
 
+#[derive(Clone)]
 pub struct Source {
     pub lenses: [Lens; 2],
     raw_lenses: [Lens; 2],
     raw_dimensions: (u32, u32),
     pub timing: Timing,
     pub has_audio: bool,
-    pub motion: Option<Motion>,
+    pub motion: Option<Arc<Motion>>,
     preview: (u32, u32),
 }
 
@@ -383,7 +384,7 @@ impl Source {
             raw_dimensions: master.dimensions,
             timing: master.timing,
             has_audio,
-            motion,
+            motion: motion.map(Arc::new),
             preview: master.dimensions,
         };
         source.set_preview_quality(quality);
@@ -601,6 +602,13 @@ impl Decoder {
                     .filter(|b| b.len() == byte_len)
                     .unwrap_or_else(|| vec![0; byte_len]);
                 if let Err(error) = stdout.read_exact(&mut pixels) {
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof
+                        && index > first
+                        && index.saturating_add(4) >= timing.frames
+                    {
+                        wake();
+                        return;
+                    }
                     let details = diagnostics.join().unwrap_or_default();
                     let _ = sender.send(Err(anyhow::anyhow!(
                         "FFmpeg se detuvo en el fotograma {index}. {error}. {details}"
@@ -636,16 +644,22 @@ impl Decoder {
             .context("El decodificador no entregó el primer par")?
     }
 
-    pub fn poll(&self) -> Result<Option<VideoFrame>> {
+    pub fn poll(&self) -> Result<PollFrame> {
         let Some(receiver) = &self.receiver else {
-            return Ok(None);
+            return Ok(PollFrame::Eof);
         };
         match receiver.try_recv() {
-            Ok(frame) => frame.map(Some),
-            Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => bail!("El decodificador se cerró antes de tiempo"),
+            Ok(frame) => frame.map(PollFrame::Ready),
+            Err(TryRecvError::Empty) => Ok(PollFrame::Pending),
+            Err(TryRecvError::Disconnected) => Ok(PollFrame::Eof),
         }
     }
+}
+
+pub enum PollFrame {
+    Ready(VideoFrame),
+    Pending,
+    Eof,
 }
 
 impl Drop for Decoder {

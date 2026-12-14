@@ -101,8 +101,14 @@ struct BgLayer {
 }
 
 impl BgLayer {
-    fn open(path: PathBuf, quality: PreviewQuality) -> anyhow::Result<Self> {
-        let source = Source::open_with_quality(&path, quality)?;
+    fn open(path: PathBuf, cached_source: Option<Source>, quality: PreviewQuality) -> anyhow::Result<Self> {
+        let source = match cached_source {
+            Some(mut src) => {
+                src.set_preview_quality(quality);
+                src
+            }
+            None => Source::open_with_quality(&path, quality)?,
+        };
         Ok(Self {
             path,
             source,
@@ -187,6 +193,19 @@ struct ExtraAudio {
     audio: Audio,
     base_src: f64,
     end_src: f64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PreloadKey {
+    clip_id: u64,
+    path_key: String,
+    start_frame: u32,
+    quality: PreviewQuality,
+}
+
+struct PreloadedDoc {
+    key: PreloadKey,
+    document: Document,
 }
 
 fn f32_bits(v: f32) -> i32 {
@@ -409,6 +428,9 @@ pub struct Viewer {
     import_modal_selected: HashSet<String>,
     pending_switch: Option<PendingClipSwitch>,
     active_doc_clip_id: Option<u64>,
+    source_cache: HashMap<String, Source>,
+    preloaded_doc: Option<PreloadedDoc>,
+    preloading: Option<(PreloadKey, Receiver<anyhow::Result<Document>>)>,
     bg_layers: HashMap<u64, BgLayer>,
     extra_audio: HashMap<u64, ExtraAudio>,
     no_audio_paths: HashSet<String>,
@@ -533,6 +555,9 @@ impl Viewer {
             import_modal_selected: HashSet::new(),
             pending_switch: None,
             active_doc_clip_id: None,
+            source_cache: HashMap::new(),
+            preloaded_doc: None,
+            preloading: None,
             bg_layers: HashMap::new(),
             extra_audio: HashMap::new(),
             no_audio_paths: HashSet::new(),
@@ -818,6 +843,7 @@ impl Viewer {
         self.media.clear();
         self.document = None;
         self.active_doc_clip_id = None;
+        self.clear_preload();
         self.bg_layers.clear();
         self.extra_audio.clear();
         self.rendered = None;
@@ -1070,7 +1096,16 @@ impl Viewer {
         }
     }
 
+    fn clear_preload(&mut self) {
+        self.preloaded_doc = None;
+        self.preloading = None;
+    }
+
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.load_at_frame(ctx, path, 0);
+    }
+
+    fn load_at_frame(&mut self, ctx: &egui::Context, path: PathBuf, start_frame: u32) {
         if self.loading.is_some() {
             return;
         }
@@ -1079,15 +1114,119 @@ impl Viewer {
         if let Some(doc) = &mut self.document {
             doc.pause();
         }
+        let cached_source = self.source_cache.get(&path_key(&path)).cloned();
         let (send, receive) = mpsc::channel();
         let worker_path = path.clone();
         let quality = self.preview_quality;
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = send.send(Document::open_with_quality(worker_path, quality, &ctx));
+            let _ = send.send(Document::open_at_frame(
+                worker_path,
+                cached_source,
+                quality,
+                start_frame,
+                false,
+                &ctx,
+            ));
             ctx.request_repaint();
         });
         self.loading = Some((path, receive));
+    }
+
+    fn poll_preload(&mut self) {
+        let result = match &self.preloading {
+            Some((_, rx)) => match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            },
+            None => return,
+        };
+        let (key, _) = self.preloading.take().unwrap();
+        if let Some(Ok(doc)) = result {
+            self.source_cache
+                .entry(path_key(&doc.path))
+                .or_insert_with(|| doc.source.clone());
+            if self.timeline_playing && key.quality == self.preview_quality {
+                self.preloaded_doc = Some(PreloadedDoc { key, document: doc });
+            }
+        }
+    }
+
+    fn next_upcoming_transition(
+        &self,
+        from_t: f64,
+        current_clip_id: Option<u64>,
+    ) -> Option<(f64, TimelineClip)> {
+        const LOOKAHEAD_SECS: f64 = 2.5;
+        let segs = self.timeline.segments();
+        for seg in segs {
+            if seg.start <= from_t + 1e-4 {
+                continue;
+            }
+            if seg.start - from_t > LOOKAHEAD_SECS {
+                break;
+            }
+            if let Some((_, clip)) = seg.clip {
+                if Some(clip.id) != current_clip_id {
+                    return Some((seg.start, clip));
+                }
+            }
+        }
+        None
+    }
+
+    fn maybe_preload_next_clip(&mut self, ctx: &egui::Context) {
+        if !self.timeline_playing || self.loading.is_some() || self.scrub_time.is_some() {
+            return;
+        }
+        let Some((cut_t, next_clip)) =
+            self.next_upcoming_transition(self.playhead_sec, self.active_doc_clip_id)
+        else {
+            return;
+        };
+        let start_frame = next_clip.source_frame_at(cut_t);
+        // Skip preload when the cut is a contiguous split inside the exact same already-open file
+        if let (Some(doc), Some(cur_id)) = (&self.document, self.active_doc_clip_id) {
+            if same_path(&doc.path, &next_clip.path) {
+                if let Some((_, _, cur_clip)) = self.timeline.find_clip(cur_id) {
+                    let cur_end_frame = cur_clip.source_frame_at(cut_t);
+                    if cur_end_frame.abs_diff(start_frame) <= 2 {
+                        return;
+                    }
+                }
+            }
+        }
+        let key = PreloadKey {
+            clip_id: next_clip.id,
+            path_key: path_key(&next_clip.path),
+            start_frame,
+            quality: self.preview_quality,
+        };
+        if self.preloaded_doc.as_ref().is_some_and(|p| p.key == key)
+            || self.preloading.as_ref().is_some_and(|(k, _)| *k == key)
+        {
+            return;
+        }
+        self.preloaded_doc = None;
+        let cached_source = self.source_cache.get(&key.path_key).cloned();
+        let worker_path = next_clip.path.clone();
+        let quality = self.preview_quality;
+        let wake_ctx = ctx.clone();
+        let (send, recv) = mpsc::channel();
+        thread::spawn(move || {
+            let res = Document::open_at_frame(
+                worker_path,
+                cached_source,
+                quality,
+                start_frame,
+                true,
+                &wake_ctx,
+            );
+            let _ = send.send(res);
+            wake_ctx.request_repaint();
+        });
+        self.preloading = Some((key, recv));
     }
 
     fn set_preview_quality(&mut self, quality: PreviewQuality, ctx: &egui::Context) {
@@ -1096,6 +1235,7 @@ impl Viewer {
         }
         self.preview_quality = quality;
         self.rendered = None;
+        self.clear_preload();
         self.bg_layers.clear();
         if let Some(doc) = &mut self.document {
             if let Err(err) = doc.set_preview_quality(quality, ctx) {
@@ -1116,6 +1256,9 @@ impl Viewer {
         let (path, _) = self.loading.take().unwrap();
         match result {
             Ok(mut document) => {
+                self.source_cache
+                    .entry(path_key(&document.path))
+                    .or_insert_with(|| document.source.clone());
                 let timing = document.source.timing;
                 let fps = (1.0 / timing.seconds(1)).max(1.0);
                 let seconds = timing.seconds(timing.frames);
@@ -1152,11 +1295,14 @@ impl Viewer {
                 }
 
                 let pending = self.pending_switch.take();
-                if let Some(sw) = pending.filter(|sw| sw.path == document.path) {
-                    if sw.source_frame > 0 {
+                if let Some(sw) = pending.filter(|sw| same_path(&sw.path, &document.path)) {
+                    if sw.source_frame != document.frame {
                         let _ = document.seek(sw.source_frame, ctx);
                     }
                     self.active_doc_clip_id = Some(sw.clip_id);
+                    if sw.resume_play && self.timeline_playing && document.seek_to.is_none() {
+                        document.start_preloaded();
+                    }
                     self.document = Some(document);
                     self.stop_tracking();
                     self.rendered = None;
@@ -1590,6 +1736,7 @@ impl Viewer {
         self.playhead_sec = clamped;
         self.scrub_time = None;
         self.extra_audio.clear();
+        self.clear_preload();
         self.stop_tracking();
         if let Some((kid, kframe)) = self.selected_keyframe {
             let keep = self.timeline.find_clip(kid).is_some_and(|(_, _, c)| {
@@ -1626,8 +1773,34 @@ impl Viewer {
         resume_play: bool,
         ctx: &egui::Context,
     ) {
+        // Fast path 1: instant (< 0.1 ms) swap from background pre-roll when ready
+        let preload_hit = self.preloaded_doc.as_ref().is_some_and(|pre| {
+            pre.key.quality == self.preview_quality
+                && same_path(&pre.document.path, &clip.path)
+                && pre.key.start_frame.abs_diff(source_frame) <= 1
+        });
+        if preload_hit {
+            if let Some(mut pre) = self.preloaded_doc.take() {
+                if let Some(old) = &mut self.document {
+                    old.pause();
+                }
+                self.active_doc_clip_id = Some(clip.id);
+                if resume_play {
+                    pre.document.start_preloaded();
+                } else {
+                    pre.document.pause();
+                }
+                self.document = Some(pre.document);
+                self.stop_tracking();
+                self.rendered = None;
+                ctx.request_repaint();
+                return;
+            }
+        }
+
+        // Fast path 2: reuse already-open Document for the same file
         if let Some(doc) = &mut self.document {
-            if doc.path == clip.path {
+            if same_path(&doc.path, &clip.path) {
                 self.active_doc_clip_id = Some(clip.id);
                 if source_frame != doc.frame || doc.seek_to.is_some() {
                     if let Err(err) = doc.seek(source_frame, ctx) {
@@ -1651,7 +1824,7 @@ impl Viewer {
                 source_frame,
                 resume_play,
             });
-            self.load(ctx, clip.path.clone());
+            self.load_at_frame(ctx, clip.path.clone(), source_frame);
         }
     }
 
@@ -1662,6 +1835,7 @@ impl Viewer {
         if self.timeline_playing {
             self.timeline_playing = false;
             self.extra_audio.clear();
+            self.clear_preload();
             if let Some(doc) = &mut self.document {
                 doc.pause();
             }
@@ -1773,10 +1947,57 @@ impl Viewer {
                 Ok(false) => {}
                 Err(error) => {
                     self.timeline_playing = false;
+                    self.clear_preload();
                     self.error = Some(format!("{error:#}"));
                 }
             }
         }
+
+        // If an untrimmed clip reached its final frame and finished (doc.playing == false),
+        // advance playhead cleanly to clip.timeline_end() so the next clip or gap continues playing.
+        if self.timeline_playing && self.loading.is_none() && self.scrub_time.is_none() {
+            let doc_ended_path = self
+                .document
+                .as_ref()
+                .filter(|d| !d.playing && d.seek_to.is_none() && d.reached_eof())
+                .map(|d| d.path.clone());
+            if let Some(ended_path) = doc_ended_path {
+                let driving_clip = self
+                    .active_doc_clip_id
+                    .and_then(|id| self.timeline.find_clip(id).map(|(_, _, c)| c.clone()))
+                    .or_else(|| active_clip.clone());
+                if let Some(clip) = driving_clip.filter(|c| same_path(&c.path, &ended_path)) {
+                    let total = self.timeline_duration();
+                    let end_t = clip.timeline_end().min(total);
+                    if end_t >= total - 1e-4 {
+                        self.playhead_sec = total;
+                        self.timeline_playing = false;
+                        self.clear_preload();
+                    } else {
+                        self.playhead_sec = end_t;
+                        self.keep_playhead_in_view();
+                        let next_top = self
+                            .timeline
+                            .active_clip_at(end_t)
+                            .map(|(_, c)| c.clone());
+                        if let Some(nc) = next_top.filter(|c| c.id != clip.id) {
+                            let nf = nc.source_frame_at(end_t);
+                            self.ensure_clip_loaded(&nc, nf, true, ctx);
+                            self.advance_camera();
+                        } else {
+                            self.active_doc_clip_id = None;
+                            self.last_gap_tick = Instant::now();
+                        }
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        }
+
+        let active_clip = self
+            .timeline
+            .active_clip_at(self.playhead_sec)
+            .map(|(_, c)| c.clone());
 
         // Keep document synced when playhead steps into an overlapping track even during playback
         if self.timeline_playing && self.loading.is_none() {
@@ -1785,7 +2006,7 @@ impl Viewer {
                     && self
                         .document
                         .as_ref()
-                        .is_some_and(|d| d.path == top_now.path);
+                        .is_some_and(|d| same_path(&d.path, &top_now.path));
                 if !doc_matches {
                     let nf = top_now.source_frame_at(self.playhead_sec);
                     self.ensure_clip_loaded(top_now, nf, true, ctx);
@@ -1803,6 +2024,7 @@ impl Viewer {
             if self.playhead_sec >= total {
                 self.playhead_sec = total;
                 self.timeline_playing = false;
+                self.clear_preload();
             } else if let Some((_, next_clip)) = self.timeline.active_clip_at(self.playhead_sec) {
                 let nc = next_clip.clone();
                 let nf = nc.source_frame_at(self.playhead_sec);
@@ -1814,6 +2036,7 @@ impl Viewer {
         } else {
             self.last_gap_tick = Instant::now();
         }
+        self.maybe_preload_next_clip(ctx);
         self.sync_extra_audio();
     }
 
@@ -2232,7 +2455,11 @@ impl Viewer {
         for layer_clip in stack.iter().take(bg_count) {
             let quality = self.preview_quality;
             if !self.bg_layers.contains_key(&layer_clip.id) {
-                if let Ok(bg) = BgLayer::open(layer_clip.path.clone(), quality) {
+                let cached = self.source_cache.get(&path_key(&layer_clip.path)).cloned();
+                if let Ok(bg) = BgLayer::open(layer_clip.path.clone(), cached, quality) {
+                    self.source_cache
+                        .entry(path_key(&layer_clip.path))
+                        .or_insert_with(|| bg.source.clone());
                     self.bg_layers.insert(layer_clip.id, bg);
                 }
             }
@@ -2739,6 +2966,7 @@ impl Viewer {
         self.history_acted = false;
         self.poll_scan(ctx);
         self.poll_load(ctx);
+        self.poll_preload();
         self.poll_waveforms();
         self.poll_export();
         if self.export_dialog.open
@@ -3909,5 +4137,105 @@ mod tests {
         assert!(viewer.timeline_playing);
         assert!(!viewer.camera_free_look);
         assert!(viewer.camera.yaw > 10.0, "No se recoloco la camara al reanudar: {}", viewer.camera.yaw);
+    }
+
+    #[test]
+    fn next_upcoming_transition_detects_cuts_within_lookahead() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let c1 = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("a.osv"), 10.0, 300, 30.0, None)
+            .unwrap();
+        let c2 = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("b.osv"), 8.0, 240, 30.0, None)
+            .unwrap();
+
+        // Far from cut (t = 2.0s, cut at 10.0s -> 8.0s away > 2.5s): no preload yet
+        assert!(viewer.next_upcoming_transition(2.0, Some(c1)).is_none());
+
+        // Within lookahead (t = 8.0s, cut at 10.0s -> 2.0s away): detects c2 at 10.0s
+        let (cut_t, next) = viewer
+            .next_upcoming_transition(8.0, Some(c1))
+            .expect("Expected upcoming transition to c2");
+        assert!((cut_t - 10.0).abs() < 1e-5);
+        assert_eq!(next.id, c2);
+
+        // No transition after last clip
+        assert!(viewer.next_upcoming_transition(16.0, Some(c2)).is_none());
+    }
+
+    #[test]
+    #[ignore = "diagnostico real de transicion sin corte ni tiron entre dos clips OSV"]
+    fn plays_seamlessly_across_untrimmed_clip_boundary_on_real_osv() {
+        let osv1 = PathBuf::from(r"E:\DJI Studio\CAM_20260725182409_0033_D.OSV");
+        if !osv1.exists() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, Some(osv1.clone()));
+        let run_frame = |ctx: &egui::Context, viewer: &mut Viewer| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 720.0),
+            ));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        };
+        for _ in 0..200 {
+            run_frame(&ctx, &mut viewer);
+            if viewer.document.is_some() && viewer.loading.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let doc = viewer.document.as_ref().expect("osv1 should load");
+        let dur1 = doc.source.timing.seconds(doc.source.timing.frames);
+        let frames1 = doc.source.timing.frames;
+        let fps1 = 1.0 / doc.source.timing.seconds(1);
+        let c1 = viewer.timeline.tracks[0].clips[0].id;
+        // Append a second full untrimmed clip right after c1 on V1 (starting at frame 0 -> jump from end to 0)
+        let c2 = viewer
+            .timeline
+            .add_clip(0, osv1.clone(), dur1, frames1, fps1, None)
+            .unwrap();
+        assert!((viewer.timeline.find_clip(c2).unwrap().2.timeline_start - dur1).abs() < 1e-4);
+
+        // Start playback 1.5s before the end of untrimmed clip 1
+        viewer.seek_timeline((dur1 - 1.5).max(0.0), &ctx);
+        for _ in 0..80 {
+            run_frame(&ctx, &mut viewer);
+            if viewer.document.as_ref().is_some_and(|d| d.seek_to.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        viewer.toggle_playback(&ctx);
+        assert!(viewer.timeline_playing);
+
+        let mut saw_preload_ready = false;
+        let mut crossed_to_c2 = false;
+        let mut max_playhead = 0.0_f64;
+        let start = Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            run_frame(&ctx, &mut viewer);
+            if viewer.preloaded_doc.is_some() {
+                saw_preload_ready = true;
+            }
+            max_playhead = max_playhead.max(viewer.playhead_sec);
+            if viewer.active_doc_clip_id == Some(c2) && viewer.playhead_sec > dur1 + 0.3 {
+                crossed_to_c2 = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        eprintln!(
+            "DIAG_TRANSITION: dur1={dur1:.3} max_playhead={max_playhead:.3} playing={} active_clip={:?} c1={c1} c2={c2} preloaded={saw_preload_ready} err={:?}",
+            viewer.timeline_playing, viewer.active_doc_clip_id, viewer.error
+        );
+        assert!(saw_preload_ready, "Pre-roll should have preloaded clip 2 before the cut!");
+        assert!(crossed_to_c2, "Playback stalled at end of clip 1 instead of advancing into clip 2!");
+        assert!(viewer.timeline_playing, "Playback should still be running in clip 2!");
     }
 }

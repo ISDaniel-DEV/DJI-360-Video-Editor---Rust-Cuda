@@ -10,7 +10,7 @@ use eframe::egui;
 
 use crate::{
     audio::Audio,
-    osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame},
+    osv::{Clip, Decoder, PollFrame, PreviewQuality, Source, VideoFrame},
 };
 
 const HISTORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
@@ -171,41 +171,85 @@ impl Document {
         Self::open_with_quality(path, PreviewQuality::High, ctx)
     }
 
+    #[cfg(test)]
     pub fn open_with_quality(
         path: PathBuf,
         quality: PreviewQuality,
         ctx: &egui::Context,
     ) -> Result<Self> {
-        let source = Source::open_with_quality(&path, quality)?;
+        Self::open_at_frame(path, None, quality, 0, false, ctx)
+    }
+
+    pub fn open_at_frame(
+        path: PathBuf,
+        cached_source: Option<Source>,
+        quality: PreviewQuality,
+        start_frame: u32,
+        prewarm_audio: bool,
+        ctx: &egui::Context,
+    ) -> Result<Self> {
+        let mut source = match cached_source {
+            Some(mut src) => {
+                src.set_preview_quality(quality);
+                src
+            }
+            None => Source::open_with_quality(&path, quality)?,
+        };
+        let clamped = start_frame.min(source.timing.frames.saturating_sub(1));
         let wake = ctx.clone();
-        let decoder = source.decoder(&path, 0, move || wake.request_repaint())?;
+        let decoder = source.decoder(&path, clamped, move || wake.request_repaint())?;
         let first_frame = decoder.first()?;
         let mut history = VecDeque::new();
         let bytes = first_frame.byte_size();
-        history.push_back((0, first_frame.clone()));
+        history.push_back((clamped, first_frame.clone()));
         let decoder_lenses = source.lenses;
         let clip = Clip {
             lenses: source.lenses,
             frame: first_frame,
         };
+        let audio = if prewarm_audio && source.has_audio {
+            let end = source.timing.seconds(source.timing.frames);
+            Some(Audio::start(
+                path.clone(),
+                source.timing.seconds(clamped),
+                end,
+            ))
+        } else {
+            None
+        };
+        // Ensure source lenses stay synced with decoded frame
+        source.lenses = decoder_lenses;
         Ok(Self {
             path,
             clip,
             source,
-            frame: 0,
+            frame: clamped,
             frame_token: next_frame_token(),
             playing: false,
             seek_to: None,
             audio_error: None,
             decoder: Some(decoder),
             decoder_lenses,
-            decoder_next_frame: 1,
+            decoder_next_frame: clamped.saturating_add(1),
             history,
             history_bytes: bytes,
             deadline: Instant::now(),
-            audio: None,
+            audio,
             drain_until: None,
         })
+    }
+
+    /// Begins playback immediately on a pre-rolled document whose decoder (and optional audio)
+    /// are already positioned and buffered at `self.frame`.
+    pub fn start_preloaded(&mut self) {
+        self.playing = true;
+        self.seek_to = None;
+        self.drain_until = None;
+        self.deadline = Instant::now() + self.source.timing.period();
+    }
+
+    pub fn reached_eof(&self) -> bool {
+        self.frame.saturating_add(1) >= self.source.timing.frames || self.decoder.is_none()
     }
 
     fn record_history(&mut self, frame_idx: u32, frame: &VideoFrame) {
@@ -411,24 +455,32 @@ impl Document {
             if self.frame == last && (audio.ended() || audio.submitted() >= end - 0.000_1) {
                 let drain = *self
                     .drain_until
-                    .get_or_insert(now + Duration::from_millis(40));
-                if now >= drain {
+                    .get_or_insert(now + Duration::from_millis(24));
+                if now >= drain || audio.ended() {
                     self.finish();
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(drain.saturating_duration_since(now));
                 }
-                ctx.request_repaint_after(drain.saturating_duration_since(now));
                 return Ok(false);
             }
             let position = audio.position();
-            if audio.ended() && position + timing.seconds(2) < end {
-                self.audio_error =
-                    Some("La decodificación de audio terminó antes de tiempo".into());
+            if audio.ended() {
+                if position + timing.seconds(2) < end {
+                    self.audio_error =
+                        Some("La decodificación de audio terminó antes de tiempo".into());
+                }
+                // Release audio clock so any final 1-2 video frames finish smoothly instead of stalling.
                 self.audio = None;
                 self.deadline = now + period;
+                ctx.request_repaint_after(period);
+                return Ok(false);
             }
             ((position / timing.seconds(1)).floor() as u32).min(last)
         } else {
             if self.frame == last {
                 self.finish();
+                ctx.request_repaint();
                 return Ok(false);
             }
             if self.deadline > now {
@@ -444,7 +496,7 @@ impl Document {
                 break;
             };
             match decoder.poll() {
-                Ok(Some(frame)) => {
+                Ok(PollFrame::Ready(frame)) => {
                     let f_idx = self.decoder_next_frame;
                     self.decoder_next_frame += 1;
                     self.record_history(f_idx, &frame);
@@ -460,7 +512,16 @@ impl Document {
                         }
                     }
                 }
-                Ok(None) => break,
+                Ok(PollFrame::Pending) => break,
+                Ok(PollFrame::Eof) => {
+                    if seeking {
+                        self.seek_to = None;
+                    } else {
+                        self.finish();
+                        ctx.request_repaint();
+                    }
+                    break;
+                }
                 Err(error) => {
                     self.finish();
                     return Err(error);
