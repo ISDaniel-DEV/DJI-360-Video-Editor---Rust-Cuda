@@ -5773,80 +5773,69 @@ fn clean_segmented_row(
     ui: &mut Ui,
     labels: &[&str],
     active_index: usize,
-    with_accent_bar: bool,
+    primary: bool,
 ) -> Option<usize> {
     if labels.is_empty() {
         return None;
     }
     let mut clicked_idx = None;
-    Frame::new()
-        .fill(Color32::from_rgb(15, 17, 21))
-        .stroke(Stroke::new(
-            0.8_f32,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-        ))
-        .corner_radius(4.5)
-        .inner_margin(Margin::same(3))
-        .show(ui, |ui| {
-            let gap = 2.0_f32;
-            let n = labels.len();
-            let inner_w = ui.available_width().max(60.0);
-            let item_w = ((inner_w - gap * (n.saturating_sub(1)) as f32) / n as f32).max(24.0);
-            let item_h = if with_accent_bar { 25.0 } else { 22.0 };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (idx, &label) in labels.iter().enumerate() {
-                    let active = idx == active_index;
-                    let (rect, resp) =
-                        ui.allocate_exact_size(egui::vec2(item_w, item_h), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let p = ui.painter();
-                    if active {
-                        p.rect_filled(rect, 3.0, Color32::from_rgb(34, 38, 47));
-                        p.rect_stroke(
-                            rect,
-                            3.0,
-                            Stroke::new(
-                                0.7_f32,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 32),
-                            ),
-                            StrokeKind::Inside,
-                        );
-                        if with_accent_bar {
-                            let bar_w = (rect.width() * 0.34).clamp(10.0, 22.0);
-                            let a = egui::pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 2.0);
-                            let b = egui::pos2(rect.center().x + bar_w * 0.5, rect.bottom() - 2.0);
-                            amber_glow_line(p, a, b, 1.0);
-                            p.line_segment([a, b], Stroke::new(1.5_f32, Color32::from_rgb(232, 174, 58)));
-                        }
-                    } else if resp.hovered() {
-                        p.rect_filled(
-                            rect,
-                            3.0,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 10),
-                        );
-                    }
-                    p.text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        label,
-                        FontId::proportional(11.0),
-                        if active {
-                            Color32::from_rgb(242, 245, 250)
-                        } else if resp.hovered() {
-                            Color32::from_rgb(200, 206, 218)
-                        } else {
-                            Color32::from_rgb(138, 145, 158)
-                        },
-                    );
-                    if resp.clicked() {
-                        clicked_idx = Some(idx);
-                    }
-                }
-            });
-        });
+    let n = labels.len();
+    let total_w = ui.available_width().max(60.0);
+    let item_h = if primary { 27.0_f32 } else { 24.0_f32 };
+    let radius = 4.5_f32;
+
+    let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(total_w, item_h), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(bar_rect, radius, Color32::from_rgb(16, 17, 20));
+
+    let seg_w = bar_rect.width() / n as f32;
+    let font_size = if primary { 11.5 } else { 11.0 };
+    for (idx, &label) in labels.iter().enumerate() {
+        let x0 = bar_rect.left() + idx as f32 * seg_w;
+        let x1 = if idx + 1 == n {
+            bar_rect.right()
+        } else {
+            x0 + seg_w
+        };
+        let seg_rect = Rect::from_min_max(
+            egui::pos2(x0, bar_rect.top()),
+            egui::pos2(x1, bar_rect.bottom()),
+        );
+        let resp = ui.interact(
+            seg_rect,
+            ui.id().with(("seg-tab", n, idx, label)),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let active = idx == active_index;
+        if active {
+            p.rect_filled(seg_rect, radius, Color32::from_rgb(52, 54, 60));
+        } else if resp.hovered() {
+            p.rect_filled(
+                seg_rect,
+                radius,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 9),
+            );
+        }
+        p.text(
+            seg_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(font_size),
+            if active {
+                Color32::from_rgb(242, 244, 248)
+            } else if resp.hovered() {
+                Color32::from_rgb(208, 213, 222)
+            } else {
+                Color32::from_rgb(156, 162, 174)
+            },
+        );
+        if resp.clicked() {
+            clicked_idx = Some(idx);
+        }
+    }
     clicked_idx
 }
 
