@@ -536,6 +536,8 @@ struct ProjectFingerprint {
     timeline: TimelineProject,
     stitch: StitchOptions,
     media_paths: Vec<PathBuf>,
+    media_folders: Vec<String>,
+    media_folder_pairs: Vec<(String, String)>,
     preview_quality: PreviewQuality,
     backend: crate::backend::ComputeBackend,
     export_codec: ExportCodec,
@@ -616,6 +618,12 @@ pub struct Viewer {
     texture: Option<TextureHandle>,
     rendered: Option<ViewKey>,
     media: Vec<MediaItem>,
+    media_folders: Vec<String>,
+    media_folder_map: HashMap<String, String>,
+    active_media_folder: Option<String>,
+    creating_media_folder: bool,
+    new_folder_name: String,
+    renaming_media_folder: Option<(String, String)>,
     waveforms: HashMap<String, Option<Arc<AudioWaveform>>>,
     waveform_in_flight: HashSet<String>,
     waveform_tx: Sender<(PathBuf, Option<Arc<AudioWaveform>>)>,
@@ -760,6 +768,12 @@ impl Viewer {
             texture: None,
             rendered: None,
             media: Vec::new(),
+            media_folders: Vec::new(),
+            media_folder_map: HashMap::new(),
+            active_media_folder: None,
+            creating_media_folder: false,
+            new_folder_name: String::new(),
+            renaming_media_folder: None,
             waveforms: HashMap::new(),
             waveform_in_flight: HashSet::new(),
             waveform_tx,
@@ -826,8 +840,16 @@ impl Viewer {
     }
 
     fn build_project_snapshot(&self) -> crate::project::SavedProject {
+        let mut media_folder_map = Vec::new();
+        for item in &self.media {
+            if let Some(folder) = self.media_folder_map.get(&path_key(&item.path)) {
+                media_folder_map.push((item.path.clone(), folder.clone()));
+            }
+        }
         crate::project::SavedProject {
             media_paths: self.media.iter().map(|m| m.path.clone()).collect(),
+            media_folders: self.media_folders.clone(),
+            media_folder_map,
             timeline: self.timeline.clone(),
             playhead_sec: self.playhead_sec,
             timeline_zoom: self.timeline_zoom,
@@ -841,15 +863,180 @@ impl Viewer {
     }
 
     fn project_fingerprint(&self) -> ProjectFingerprint {
+        let mut media_folder_pairs: Vec<(String, String)> = self
+            .media_folder_map
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        media_folder_pairs.sort();
         ProjectFingerprint {
             timeline: self.timeline.clone(),
             stitch: self.stitch,
             media_paths: self.media.iter().map(|m| m.path.clone()).collect(),
+            media_folders: self.media_folders.clone(),
+            media_folder_pairs,
             preview_quality: self.preview_quality,
             backend: self.engine.requested(),
             export_codec: self.export_codec,
             volume_milli: (self.volume * 1000.0).round() as i32,
         }
+    }
+
+    fn create_media_folder(&mut self, raw_name: &str) -> String {
+        let trimmed = raw_name.trim();
+        let base = if trimmed.is_empty() {
+            "Nueva carpeta"
+        } else {
+            trimmed
+        };
+        let mut candidate = base.to_owned();
+        let mut n = 2_usize;
+        while self
+            .media_folders
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&candidate))
+        {
+            candidate = format!("{base} {n}");
+            n += 1;
+        }
+        self.media_folders.push(candidate.clone());
+        candidate
+    }
+
+    fn rename_media_folder(&mut self, old_name: &str, new_raw: &str) -> bool {
+        let trimmed = new_raw.trim();
+        if trimmed.is_empty() || trimmed == old_name {
+            return false;
+        }
+        if self
+            .media_folders
+            .iter()
+            .any(|f| f != old_name && f.eq_ignore_ascii_case(trimmed))
+        {
+            return false;
+        }
+        let Some(slot) = self.media_folders.iter_mut().find(|f| f.as_str() == old_name) else {
+            return false;
+        };
+        *slot = trimmed.to_owned();
+        for val in self.media_folder_map.values_mut() {
+            if val == old_name {
+                *val = trimmed.to_owned();
+            }
+        }
+        if self.active_media_folder.as_deref() == Some(old_name) {
+            self.active_media_folder = Some(trimmed.to_owned());
+        }
+        true
+    }
+
+    fn delete_media_folder(&mut self, folder_name: &str) {
+        self.media_folders.retain(|f| f != folder_name);
+        self.media_folder_map.retain(|_, v| v != folder_name);
+        if self.active_media_folder.as_deref() == Some(folder_name) {
+            self.active_media_folder = None;
+        }
+        if self
+            .renaming_media_folder
+            .as_ref()
+            .is_some_and(|(old, _)| old == folder_name)
+        {
+            self.renaming_media_folder = None;
+        }
+    }
+
+    fn move_media_to_folder(&mut self, media_idx: usize, folder: Option<&str>) {
+        let Some(item) = self.media.get(media_idx) else {
+            return;
+        };
+        let key = path_key(&item.path);
+        match folder {
+            Some(name) if self.media_folders.iter().any(|f| f == name) => {
+                self.media_folder_map.insert(key, name.to_owned());
+            }
+            _ => {
+                self.media_folder_map.remove(&key);
+            }
+        }
+    }
+
+    fn remove_media_item(
+        &mut self,
+        media_idx: usize,
+        also_remove_from_timeline: bool,
+        ctx: &egui::Context,
+    ) {
+        if media_idx >= self.media.len() {
+            return;
+        }
+        let removed = self.media.remove(media_idx);
+        let key = path_key(&removed.path);
+        self.media_folder_map.remove(&key);
+        if self.dragging_media == Some(media_idx) {
+            self.dragging_media = None;
+        } else if let Some(d) = self.dragging_media {
+            if d > media_idx {
+                self.dragging_media = Some(d - 1);
+            }
+        }
+
+        if also_remove_from_timeline {
+            let mut ids_to_remove = Vec::new();
+            for track in &self.timeline.tracks {
+                for clip in &track.clips {
+                    if same_path(&clip.path, &removed.path) {
+                        ids_to_remove.push(clip.id);
+                    }
+                }
+            }
+            if !ids_to_remove.is_empty() {
+                let before = self.snapshot_undo_state();
+                self.push_undo_state(before);
+                for id in ids_to_remove {
+                    if self.selected_clip_id == Some(id) {
+                        self.selected_clip_id = None;
+                    }
+                    if self.selected_keyframe.is_some_and(|(cid, _)| cid == id) {
+                        self.selected_keyframe = None;
+                    }
+                    self.timeline.remove_clip(id);
+                }
+                self.history_acted = true;
+            }
+        }
+
+        let doc_matches = self
+            .document
+            .as_ref()
+            .is_some_and(|d| same_path(&d.path, &removed.path));
+        if doc_matches && (also_remove_from_timeline || !self.is_media_in_timeline(&removed.path)) {
+            self.timeline_playing = false;
+            self.playback_speed = 1.0;
+            self.document = None;
+            self.active_doc_clip_id = None;
+            self.rendered = None;
+            self.clear_preload();
+            let total = self.timeline_duration();
+            if self.playhead_sec > total {
+                self.playhead_sec = total;
+            }
+            if let Some((_, next_clip)) = self.timeline.active_clip_at(self.playhead_sec) {
+                let nc = next_clip.clone();
+                let nf = nc.source_frame_at(self.playhead_sec);
+                self.ensure_clip_loaded(&nc, nf, false, ctx);
+            }
+        }
+    }
+
+    fn media_folder_of(&self, path: &Path) -> Option<&str> {
+        self.media_folder_map.get(&path_key(path)).map(String::as_str)
+    }
+
+    fn media_count_in_folder(&self, folder_name: &str) -> usize {
+        self.media
+            .iter()
+            .filter(|m| self.media_folder_of(&m.path) == Some(folder_name))
+            .count()
     }
 
     fn maybe_autosave(&mut self, pointer_down: bool) {
@@ -1026,6 +1213,14 @@ impl Viewer {
         self.tracking_curve.clear();
 
         self.timeline = saved.timeline;
+        self.media_folders = saved.media_folders;
+        self.media_folder_map.clear();
+        for (p, folder) in saved.media_folder_map {
+            self.media_folder_map.insert(path_key(&p), folder);
+        }
+        self.active_media_folder = None;
+        self.creating_media_folder = false;
+        self.renaming_media_folder = None;
         self.playhead_sec = saved.playhead_sec.max(0.0);
         let min_zoom = min_timeline_zoom(self.timeline_duration());
         self.timeline_zoom = saved.timeline_zoom.clamp(min_zoom, MAX_TIMELINE_ZOOM);
@@ -1622,6 +1817,11 @@ impl Viewer {
                         frames: timing.frames,
                         fps,
                     });
+                    if let Some(active_folder) = &self.active_media_folder {
+                        self.media_folder_map
+                            .entry(path_key(&document.path))
+                            .or_insert_with(|| active_folder.clone());
+                    }
                 }
                 if document.source.has_audio {
                     self.start_waveform(ctx, document.path.clone());
@@ -3908,6 +4108,36 @@ fn timecode_hundredths(seconds: f64) -> String {
     format!("{:02}:{:02}.{:02}", cs / 6000, cs / 100 % 60, cs % 100)
 }
 
+pub(super) fn reveal_in_file_explorer(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("explorer")
+                .arg(format!("/select,{}", path.display()))
+                .spawn();
+        } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+            let _ = std::process::Command::new("explorer").arg(parent).spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if path.exists() {
+            let _ = std::process::Command::new("open")
+                .arg("-R")
+                .arg(path)
+                .spawn();
+        } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+            let _ = std::process::Command::new("open").arg(parent).spawn();
+        }
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent().filter(|p| p.exists()) {
+            let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+        }
+    }
+}
+
 fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
@@ -5289,5 +5519,64 @@ mod tests {
         assert!(!viewer.timeline_snap_enabled);
         press_key(&ctx, &mut viewer, egui::Key::N);
         assert!(viewer.timeline_snap_enabled);
+    }
+
+    #[test]
+    fn media_folders_create_move_rename_delete_and_remove_media() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let poster = ctx.load_texture(
+            "folder-test-poster",
+            egui::ColorImage::new([16, 9], Color32::DARK_GRAY),
+            egui::TextureOptions::LINEAR,
+        );
+        let p1 = PathBuf::from("C:\\clips\\a.osv");
+        let p2 = PathBuf::from("C:\\clips\\b.osv");
+        viewer.media.push(MediaItem {
+            path: p1.clone(),
+            kind: MediaKind::Video,
+            poster: poster.clone(),
+            seconds: 8.0,
+            frames: 240,
+            fps: 30.0,
+        });
+        viewer.media.push(MediaItem {
+            path: p2.clone(),
+            kind: MediaKind::Video,
+            poster,
+            seconds: 6.0,
+            frames: 180,
+            fps: 30.0,
+        });
+        let _ = viewer.timeline.add_clip(0, p1.clone(), 8.0, 240, 30.0, Some(0.0));
+
+        // Create unique folders
+        let f1 = viewer.create_media_folder("B-Roll");
+        let f2 = viewer.create_media_folder("b-roll");
+        assert_eq!(f1, "B-Roll");
+        assert_eq!(f2, "b-roll 2");
+
+        // Move media 0 into B-Roll
+        viewer.move_media_to_folder(0, Some(&f1));
+        assert_eq!(viewer.media_folder_of(&p1), Some("B-Roll"));
+        assert_eq!(viewer.media_count_in_folder(&f1), 1);
+
+        // Rename folder updates assignment & active_media_folder
+        viewer.active_media_folder = Some(f1.clone());
+        assert!(viewer.rename_media_folder(&f1, "Aéreos"));
+        assert_eq!(viewer.media_folder_of(&p1), Some("Aéreos"));
+        assert_eq!(viewer.active_media_folder.as_deref(), Some("Aéreos"));
+
+        // Deleting folder keeps media intact and returns it to root (Todos)
+        viewer.delete_media_folder("Aéreos");
+        assert_eq!(viewer.media_folder_of(&p1), None);
+        assert_eq!(viewer.active_media_folder, None);
+        assert_eq!(viewer.media.len(), 2);
+
+        // Removing media 0 with also_remove_from_timeline removes from both bin and timeline
+        viewer.remove_media_item(0, true, &ctx);
+        assert_eq!(viewer.media.len(), 1);
+        assert_eq!(viewer.media[0].path, p2);
+        assert!(viewer.timeline.is_empty());
     }
 }

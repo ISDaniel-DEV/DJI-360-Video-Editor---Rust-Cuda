@@ -7,7 +7,7 @@ use eframe::egui::{
 
 use super::{
     ACCENT_BLUE, ALERT, ClipDragMode, EDGE, INK, MUTED, MediaKind, SHELL, SIGNAL, VIEWPORT, Viewer,
-    draw_axis, name, path_key, same_path, timecode, timecode_hundredths,
+    draw_axis, name, path_key, reveal_in_file_explorer, same_path, timecode, timecode_hundredths,
 };
 use crate::{discover::format_size, projection::Camera};
 
@@ -283,12 +283,27 @@ impl Viewer {
         let mut selected_open: Option<PathBuf> = None;
         let mut quick_add: Option<usize> = None;
         let mut open_modal = false;
+        let mut reveal_path: Option<PathBuf> = None;
+        let mut copy_path: Option<PathBuf> = None;
+        let mut remove_media_req: Option<(usize, bool)> = None;
+        let mut move_media_req: Option<(usize, Option<String>)> = None;
+        let mut create_folder_and_move: Option<usize> = None;
+        let mut open_folder_req: Option<Option<String>> = None;
+        let mut delete_folder_req: Option<String> = None;
+        let mut start_rename_folder: Option<String> = None;
+        let mut commit_new_folder: Option<String> = None;
+        let mut cancel_new_folder = false;
+        let mut commit_rename: Option<(String, String)> = None;
+        let mut cancel_rename = false;
+        let mut start_new_folder = false;
+
         let available_count = self
             .discovered
             .iter()
             .filter(|d| !self.is_media_loaded(&d.path))
             .count();
         let max_w = (ctx.screen_rect().width() * 0.45).max(180.0);
+        let pointer_released = ctx.input(|i| i.pointer.any_released());
 
         let panel_resp = egui::SidePanel::left("editor-media")
             .default_width(default_width.clamp(140.0, max_w))
@@ -309,7 +324,7 @@ impl Viewer {
                                 egui::Button::new(
                                     RichText::new(label).size(11.5).color(VIEWPORT).strong(),
                                 )
-                                .corner_radius(5.0)
+                                .corner_radius(4.0)
                                 .fill(SIGNAL)
                                 .stroke(Stroke::NONE),
                             )
@@ -317,11 +332,14 @@ impl Viewer {
                         amber_glow_rect(
                             ui.painter(),
                             imp_resp.rect,
-                            5.0,
+                            4.0,
                             if imp_resp.hovered() { 1.45 } else { 1.0 },
                         );
                         if imp_resp.clicked() {
                             open_modal = true;
+                        }
+                        if new_folder_icon_button(ui).clicked() {
+                            start_new_folder = true;
                         }
                     });
                 });
@@ -329,11 +347,79 @@ impl Viewer {
                 ui.separator();
                 ui.add_space(6.0);
 
-                if self.media.is_empty() {
+                // Inline creation bar for a new folder
+                if self.creating_media_folder {
                     Frame::new()
                         .fill(SUBTLE)
+                        .stroke(Stroke::new(
+                            0.9_f32,
+                            Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 120),
+                        ))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let edit_w = (ui.available_width() - 62.0).max(60.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_folder_name)
+                                        .hint_text("Nombre de carpeta…")
+                                        .desired_width(edit_w),
+                                );
+                                if resp.gained_focus() || !resp.has_focus() {
+                                    resp.request_focus();
+                                }
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if ui.small_button("Crear").clicked() || enter {
+                                    commit_new_folder = Some(self.new_folder_name.clone());
+                                }
+                                if ui.small_button("×").clicked() || esc {
+                                    cancel_new_folder = true;
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
+                // Inline rename bar when renaming an existing folder
+                if let Some((old_name, draft)) = &mut self.renaming_media_folder {
+                    Frame::new()
+                        .fill(SUBTLE)
+                        .stroke(Stroke::new(
+                            0.9_f32,
+                            Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 120),
+                        ))
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::symmetric(6, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let edit_w = (ui.available_width() - 56.0).max(60.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(draft)
+                                        .hint_text("Nuevo nombre…")
+                                        .desired_width(edit_w),
+                                );
+                                if !resp.has_focus() {
+                                    resp.request_focus();
+                                }
+                                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                if ui.small_button("OK").clicked() || enter {
+                                    commit_rename = Some((old_name.clone(), draft.clone()));
+                                }
+                                if ui.small_button("×").clicked() || esc {
+                                    cancel_rename = true;
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
+                if self.media.is_empty() && self.media_folders.is_empty() {
+                    let empty_resp = Frame::new()
+                        .fill(SUBTLE)
                         .stroke(Stroke::new(1.0_f32, EDGE))
-                        .corner_radius(8.0)
+                        .corner_radius(6.0)
                         .inner_margin(Margin::symmetric(12, 16))
                         .show(ui, |ui| {
                             ui.vertical_centered(|ui| {
@@ -357,19 +443,161 @@ impl Viewer {
                                     ui.spinner();
                                 }
                             });
-                        });
+                        })
+                        .response;
+                    empty_resp.context_menu(|ui| {
+                        if ui.button("Nueva carpeta…").clicked() {
+                            start_new_folder = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Importar vídeos…").clicked() {
+                            open_modal = true;
+                            ui.close_menu();
+                        }
+                    });
                 } else {
-                    ui.label(
-                        RichText::new("Todos")
-                            .size(13.0)
-                            .color(Color32::from_rgb(220, 224, 232)),
-                    );
+                    // Breadcrumb bar ("Todos" or "← Todos › Carpeta") with drag-out drop target
+                    ui.horizontal(|ui| {
+                        if let Some(active_folder) = self.active_media_folder.clone() {
+                            let (back_rect, back_resp) = ui.allocate_exact_size(
+                                egui::vec2(66.0, 22.0),
+                                Sense::click(),
+                            );
+                            let drag_over_back = self.dragging_media.is_some()
+                                && ui
+                                    .ctx()
+                                    .pointer_hover_pos()
+                                    .is_some_and(|pos| back_rect.contains(pos));
+                            if back_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let bp = ui.painter();
+                            if drag_over_back {
+                                amber_glow_rect(bp, back_rect, 4.0, 1.3);
+                                bp.rect_filled(
+                                    back_rect,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(
+                                        SIGNAL.r(),
+                                        SIGNAL.g(),
+                                        SIGNAL.b(),
+                                        34,
+                                    ),
+                                );
+                                bp.rect_stroke(
+                                    back_rect,
+                                    4.0,
+                                    Stroke::new(1.2_f32, SIGNAL),
+                                    StrokeKind::Inside,
+                                );
+                            } else if back_resp.hovered() {
+                                bp.rect_filled(
+                                    back_rect,
+                                    4.0,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 12),
+                                );
+                            }
+                            bp.text(
+                                back_rect.center(),
+                                Align2::CENTER_CENTER,
+                                "← Todos",
+                                FontId::proportional(11.5),
+                                if drag_over_back {
+                                    SIGNAL
+                                } else if back_resp.hovered() {
+                                    INK
+                                } else {
+                                    MUTED
+                                },
+                            );
+                            if back_resp.clicked() {
+                                open_folder_req = Some(None);
+                            }
+                            if drag_over_back && pointer_released {
+                                if let Some(idx) = self.dragging_media.take() {
+                                    move_media_req = Some((idx, None));
+                                }
+                            }
+                            ui.label(RichText::new("›").size(12.0).color(MUTED));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&active_folder)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(INK),
+                                )
+                                .truncate(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Todos")
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(220, 224, 232)),
+                            );
+                        }
+                    });
                     ui.add_space(6.0);
+
+                    let active_folder = self.active_media_folder.clone();
+                    let visible_folders: Vec<String> = if active_folder.is_none() {
+                        self.media_folders.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let visible_media_indices: Vec<usize> = self
+                        .media
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, m)| {
+                            self.media_folder_of(&m.path) == active_folder.as_deref()
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+
+                    enum BinTile {
+                        Folder(String),
+                        Media(usize),
+                    }
+                    let mut tiles: Vec<BinTile> =
+                        Vec::with_capacity(visible_folders.len() + visible_media_indices.len());
+                    for f in visible_folders {
+                        tiles.push(BinTile::Folder(f));
+                    }
+                    for idx in visible_media_indices {
+                        tiles.push(BinTile::Media(idx));
+                    }
+
                     egui::ScrollArea::vertical()
                         .id_salt("media-imported-scroll")
                         .drag_to_scroll(false)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
+                            if tiles.is_empty() {
+                                ui.add_space(8.0);
+                                let empty_msg = if active_folder.is_some() {
+                                    "Carpeta vacía.\nArrastra archivos desde Todos o usa clic derecho → Mover a carpeta."
+                                } else {
+                                    "Todos tus archivos están dentro de carpetas."
+                                };
+                                let resp = ui.add(
+                                    egui::Label::new(
+                                        RichText::new(empty_msg).size(11.5).color(MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                                resp.context_menu(|ui| {
+                                    if ui.button("Nueva carpeta…").clicked() {
+                                        start_new_folder = true;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Importar vídeos…").clicked() {
+                                        open_modal = true;
+                                        ui.close_menu();
+                                    }
+                                });
+                                return;
+                            }
+
                             let spacing = 8.0_f32;
                             let row_gap = 10.0_f32;
                             let avail_w = ui.available_width().max(1.0);
@@ -381,265 +609,582 @@ impl Viewer {
                             let thumb_h = (tile_w * 9.0 / 16.0).round().max(38.0);
                             let label_h = 16.0_f32;
                             let max_chars = ((tile_w / 6.0).floor() as usize).clamp(10, 28);
-                            let total_items = self.media.len();
+                            let folders_snapshot = self.media_folders.clone();
 
-                            for row_start in (0..total_items).step_by(cols) {
-                                let row_end = (row_start + cols).min(total_items);
+                            for row_start in (0..tiles.len()).step_by(cols) {
+                                let row_end = (row_start + cols).min(tiles.len());
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = egui::vec2(spacing, 0.0);
-                                    for idx in row_start..row_end {
-                                        let item = &self.media[idx];
-                                        let active = self
-                                            .document
-                                            .as_ref()
-                                            .is_some_and(|doc| same_path(&doc.path, &item.path));
-                                        let in_timeline = self.is_media_in_timeline(&item.path);
-                                        let full_name = name(&item.path);
-                                        let short_name = middle_truncate(&full_name, max_chars);
-
-                                        let (card_rect, _) = ui.allocate_exact_size(
-                                            egui::vec2(tile_w, thumb_h + 3.0 + label_h),
-                                            Sense::hover(),
-                                        );
-                                        let img_rect = Rect::from_min_size(
-                                            card_rect.min,
-                                            egui::vec2(tile_w, thumb_h),
-                                        );
-                                        let label_rect = Rect::from_min_size(
-                                            egui::pos2(card_rect.left(), img_rect.bottom() + 3.0),
-                                            egui::vec2(tile_w, label_h),
-                                        );
-                                        let plus_rect = Rect::from_min_size(
-                                            img_rect.right_bottom() - egui::vec2(22.0, 22.0),
-                                            egui::vec2(18.0, 18.0),
-                                        );
-
-                                        let pointer_pos = ui.ctx().pointer_hover_pos();
-                                        let card_hovered = pointer_pos
-                                            .is_some_and(|pos| card_rect.contains(pos));
-                                        let plus_hovered = pointer_pos
-                                            .is_some_and(|pos| plus_rect.contains(pos));
-
-                                        let mut clicked_plus = false;
-                                        if card_hovered {
-                                            let plus_resp = ui
-                                                .interact(
-                                                    plus_rect,
-                                                    egui::Id::new(("media-plus", idx)),
-                                                    Sense::click(),
-                                                )
-                                                .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Añadir al final de V1");
-                                            if plus_resp.clicked() {
-                                                quick_add = Some(idx);
-                                                clicked_plus = true;
-                                            }
-                                        }
-
-                                        let img_resp = ui
-                                            .interact(
-                                                img_rect,
-                                                egui::Id::new(("media-card", idx)),
-                                                Sense::click_and_drag(),
-                                            )
-                                            .on_hover_cursor(CursorIcon::Grab)
-                                            .on_hover_text(format!(
-                                                "{full_name}\nDuración: {} · Arrastra a una pista o doble clic para añadir",
-                                                timecode(item.seconds)
-                                            ));
-                                        img_resp.widget_info(|| {
-                                            WidgetInfo::labeled(
-                                                egui::WidgetType::Button,
-                                                self.loading.is_none(),
-                                                &full_name,
-                                            )
-                                        });
-                                        if img_resp.drag_started() {
-                                            self.dragging_media = Some(idx);
-                                        }
-                                        if !clicked_plus {
-                                            if img_resp.double_clicked() {
-                                                quick_add = Some(idx);
-                                            } else if img_resp.clicked()
-                                                && !active
-                                                && self.loading.is_none()
-                                            {
-                                                selected_open = Some(item.path.clone());
-                                            }
-                                        }
-
-                                        let p = ui.painter();
-                                        let radius = 6.0_f32;
-                                        match item.kind {
-                                            MediaKind::Video | MediaKind::Image => {
-                                                p.rect_filled(
-                                                    img_rect,
-                                                    radius,
-                                                    Color32::from_rgb(16, 18, 22),
+                                    for tile in &tiles[row_start..row_end] {
+                                        match tile {
+                                            BinTile::Folder(folder_name) => {
+                                                let count = self.media_count_in_folder(folder_name);
+                                                let short_name =
+                                                    middle_truncate(folder_name, max_chars);
+                                                let (card_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(tile_w, thumb_h + 3.0 + label_h),
+                                                    Sense::hover(),
                                                 );
-                                                egui::Image::from_texture((
-                                                    item.poster.id(),
-                                                    img_rect.size(),
-                                                ))
-                                                .corner_radius(radius)
-                                                .paint_at(ui, img_rect);
-                                                if item.kind == MediaKind::Video {
-                                                    // Soft top-edge darkening for crisp duration/badge contrast
-                                                    let top_strip = Rect::from_min_max(
-                                                        img_rect.left_top(),
-                                                        egui::pos2(
-                                                            img_rect.right(),
-                                                            (img_rect.top() + 18.0)
-                                                                .min(img_rect.bottom()),
-                                                        ),
-                                                    );
-                                                    p.rect_filled(
-                                                        top_strip,
-                                                        egui::CornerRadius {
-                                                            nw: radius as u8,
-                                                            ne: radius as u8,
-                                                            sw: 0,
-                                                            se: 0,
-                                                        },
-                                                        Color32::from_rgba_unmultiplied(
-                                                            10, 12, 16, 82,
-                                                        ),
-                                                    );
+                                                let img_rect = Rect::from_min_size(
+                                                    card_rect.min,
+                                                    egui::vec2(tile_w, thumb_h),
+                                                );
+                                                let label_rect = Rect::from_min_size(
+                                                    egui::pos2(
+                                                        card_rect.left(),
+                                                        img_rect.bottom() + 3.0,
+                                                    ),
+                                                    egui::vec2(tile_w, label_h),
+                                                );
+                                                let resp = ui
+                                                    .interact(
+                                                        card_rect,
+                                                        egui::Id::new(("media-folder-tile", folder_name)),
+                                                        Sense::click(),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .on_hover_text(format!(
+                                                        "Carpeta «{folder_name}» ({count} archivos)\nClic para abrir · Arrastra vídeos aquí · Clic derecho para opciones"
+                                                    ));
+                                                let pointer_pos = ui.ctx().pointer_hover_pos();
+                                                let drag_over = self.dragging_media.is_some()
+                                                    && pointer_pos
+                                                        .is_some_and(|pos| card_rect.contains(pos));
+                                                let hovered = resp.hovered() || drag_over;
+
+                                                if drag_over && pointer_released {
+                                                    if let Some(drag_idx) = self.dragging_media.take() {
+                                                        move_media_req =
+                                                            Some((drag_idx, Some(folder_name.clone())));
+                                                    }
+                                                } else if resp.clicked() || resp.double_clicked() {
+                                                    open_folder_req = Some(Some(folder_name.clone()));
                                                 }
-                                            }
-                                            MediaKind::Audio => {
-                                                let wf = self
-                                                    .waveforms
-                                                    .get(&path_key(&item.path))
-                                                    .and_then(|w| w.as_deref());
-                                                draw_audio_media_card(
+
+                                                let fname_for_menu = folder_name.clone();
+                                                resp.context_menu(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("Carpeta: {fname_for_menu}"))
+                                                            .size(11.0)
+                                                            .color(MUTED),
+                                                    );
+                                                    ui.separator();
+                                                    if ui.button("Abrir carpeta").clicked() {
+                                                        open_folder_req =
+                                                            Some(Some(fname_for_menu.clone()));
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("Renombrar…").clicked() {
+                                                        start_rename_folder =
+                                                            Some(fname_for_menu.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                    ui.separator();
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Eliminar carpeta")
+                                                                .color(ALERT),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Borra la carpeta y devuelve sus archivos a Todos",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        delete_folder_req =
+                                                            Some(fname_for_menu.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                });
+
+                                                let p = ui.painter();
+                                                draw_folder_media_card(
                                                     p,
                                                     img_rect,
-                                                    radius,
-                                                    wf,
-                                                    &item.path,
+                                                    5.0,
+                                                    count,
+                                                    hovered,
+                                                    drag_over,
+                                                );
+                                                p.text(
+                                                    label_rect.left_center(),
+                                                    Align2::LEFT_CENTER,
+                                                    short_name,
+                                                    FontId::proportional(10.5),
+                                                    if hovered {
+                                                        INK
+                                                    } else {
+                                                        Color32::from_rgb(176, 182, 194)
+                                                    },
                                                 );
                                             }
-                                        }
+                                            BinTile::Media(idx_val) => {
+                                                let idx = *idx_val;
+                                                let item = &self.media[idx];
+                                                let active = self.document.as_ref().is_some_and(
+                                                    |doc| same_path(&doc.path, &item.path),
+                                                );
+                                                let in_timeline =
+                                                    self.is_media_in_timeline(&item.path);
+                                                let full_name = name(&item.path);
+                                                let short_name =
+                                                    middle_truncate(&full_name, max_chars);
+                                                let item_path = item.path.clone();
+                                                let item_secs = item.seconds;
+                                                let item_fps = item.fps;
+                                                let cur_folder = self
+                                                    .media_folder_of(&item.path)
+                                                    .map(str::to_owned);
 
-                                        // Top-left "Añadido" badge when clip is on the timeline
-                                        if in_timeline {
-                                            let badge = Rect::from_min_size(
-                                                img_rect.left_top() + egui::vec2(4.0, 4.0),
-                                                egui::vec2(44.0, 14.0),
-                                            );
-                                            p.rect_filled(
-                                                badge,
-                                                3.5,
-                                                Color32::from_rgba_unmultiplied(12, 14, 18, 205),
-                                            );
-                                            p.text(
-                                                badge.center(),
-                                                Align2::CENTER_CENTER,
-                                                "Añadido",
-                                                FontId::proportional(9.5),
-                                                Color32::from_rgb(238, 241, 246),
-                                            );
-                                        }
+                                                let (card_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(tile_w, thumb_h + 3.0 + label_h),
+                                                    Sense::hover(),
+                                                );
+                                                let img_rect = Rect::from_min_size(
+                                                    card_rect.min,
+                                                    egui::vec2(tile_w, thumb_h),
+                                                );
+                                                let label_rect = Rect::from_min_size(
+                                                    egui::pos2(
+                                                        card_rect.left(),
+                                                        img_rect.bottom() + 3.0,
+                                                    ),
+                                                    egui::vec2(tile_w, label_h),
+                                                );
+                                                let plus_rect = Rect::from_min_size(
+                                                    img_rect.right_bottom() - egui::vec2(22.0, 22.0),
+                                                    egui::vec2(18.0, 18.0),
+                                                );
 
-                                        // Top-right clean MM:SS duration (video & audio only)
-                                        if item.kind != MediaKind::Image {
-                                            let dur = timecode(item.seconds);
-                                            let pos =
-                                                img_rect.right_top() + egui::vec2(-5.0, 3.5);
-                                            p.text(
-                                                pos + egui::vec2(0.8, 0.8),
-                                                Align2::RIGHT_TOP,
-                                                &dur,
-                                                FontId::proportional(10.5),
-                                                Color32::from_black_alpha(185),
-                                            );
-                                            p.text(
-                                                pos,
-                                                Align2::RIGHT_TOP,
-                                                dur,
-                                                FontId::proportional(10.5),
-                                                Color32::from_rgb(242, 245, 250),
-                                            );
-                                        }
+                                                let pointer_pos = ui.ctx().pointer_hover_pos();
+                                                let card_hovered = pointer_pos
+                                                    .is_some_and(|pos| card_rect.contains(pos));
+                                                let plus_hovered = pointer_pos
+                                                    .is_some_and(|pos| plus_rect.contains(pos));
 
-                                        // Subtle rounded border
-                                        let border = if active {
-                                            Stroke::new(1.5_f32, SIGNAL)
-                                        } else if card_hovered {
-                                            Stroke::new(
-                                                1.1_f32,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 115),
-                                            )
-                                        } else if item.kind == MediaKind::Audio {
-                                            Stroke::new(1.0_f32, Color32::from_rgb(24, 66, 112))
-                                        } else {
-                                            Stroke::new(
-                                                0.8_f32,
-                                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-                                            )
-                                        };
-                                        p.rect_stroke(img_rect, radius, border, StrokeKind::Inside);
-                                        if active {
-                                            amber_glow_rect(p, img_rect, radius, 0.85);
-                                        }
+                                                let mut clicked_plus = false;
+                                                if card_hovered {
+                                                    let plus_resp = ui
+                                                        .interact(
+                                                            plus_rect,
+                                                            egui::Id::new(("media-plus", idx)),
+                                                            Sense::click(),
+                                                        )
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text("Añadir al final de V1");
+                                                    if plus_resp.clicked() {
+                                                        quick_add = Some(idx);
+                                                        clicked_plus = true;
+                                                    }
+                                                }
 
-                                        // Hover quick-add '+' pill at bottom-right
-                                        if card_hovered {
-                                            let fill = if plus_hovered {
-                                                SIGNAL
-                                            } else {
-                                                Color32::from_rgba_unmultiplied(18, 21, 27, 225)
-                                            };
-                                            let plus_col = if plus_hovered { VIEWPORT } else { INK };
-                                            if plus_hovered {
-                                                amber_glow_rect(p, plus_rect, 4.5, 1.35);
-                                            }
-                                            p.rect_filled(plus_rect, 4.5, fill);
-                                            if !plus_hovered {
-                                                p.rect_stroke(
-                                                    plus_rect,
-                                                    4.5,
+                                                let img_resp = ui
+                                                    .interact(
+                                                        img_rect,
+                                                        egui::Id::new(("media-card", idx)),
+                                                        Sense::click_and_drag(),
+                                                    )
+                                                    .on_hover_cursor(CursorIcon::Grab)
+                                                    .on_hover_text(format!(
+                                                        "{full_name}\nDuración: {} · Arrastra a una pista o carpeta · Clic derecho para más opciones",
+                                                        timecode(item.seconds)
+                                                    ));
+                                                img_resp.widget_info(|| {
+                                                    WidgetInfo::labeled(
+                                                        egui::WidgetType::Button,
+                                                        self.loading.is_none(),
+                                                        &full_name,
+                                                    )
+                                                });
+                                                if img_resp.drag_started() {
+                                                    self.dragging_media = Some(idx);
+                                                }
+                                                if !clicked_plus {
+                                                    if img_resp.double_clicked() {
+                                                        quick_add = Some(idx);
+                                                    } else if img_resp.clicked()
+                                                        && !active
+                                                        && self.loading.is_none()
+                                                    {
+                                                        selected_open = Some(item.path.clone());
+                                                    }
+                                                }
+
+                                                // Right-click context menu on imported media file
+                                                img_resp.context_menu(|ui| {
+                                                    ui.set_min_width(196.0);
+                                                    ui.label(
+                                                        RichText::new(middle_truncate(&full_name, 28))
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(INK),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} · {:.0} fps",
+                                                            timecode(item_secs),
+                                                            item_fps
+                                                        ))
+                                                        .size(10.0)
+                                                        .color(MUTED),
+                                                    );
+                                                    ui.separator();
+                                                    if ui
+                                                        .button("Añadir a la línea de tiempo")
+                                                        .clicked()
+                                                    {
+                                                        quick_add = Some(idx);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .button("Abrir ubicación del archivo")
+                                                        .clicked()
+                                                    {
+                                                        reveal_path = Some(item_path.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.button("Copiar ruta del archivo").clicked() {
+                                                        copy_path = Some(item_path.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                    ui.menu_button("Mover a carpeta", |ui| {
+                                                        let in_root = cur_folder.is_none();
+                                                        if ui
+                                                            .add_enabled(
+                                                                !in_root,
+                                                                egui::Button::new(if in_root {
+                                                                    "✓ Todos (Raíz)"
+                                                                } else {
+                                                                    "Todos (Raíz)"
+                                                                }),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            move_media_req = Some((idx, None));
+                                                            ui.close_menu();
+                                                        }
+                                                        if !folders_snapshot.is_empty() {
+                                                            ui.separator();
+                                                            for fname in &folders_snapshot {
+                                                                let is_here =
+                                                                    cur_folder.as_deref()
+                                                                        == Some(fname.as_str());
+                                                                let lbl = if is_here {
+                                                                    format!("✓ {fname}")
+                                                                } else {
+                                                                    fname.clone()
+                                                                };
+                                                                if ui
+                                                                    .add_enabled(
+                                                                        !is_here,
+                                                                        egui::Button::new(lbl),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    move_media_req = Some((
+                                                                        idx,
+                                                                        Some(fname.clone()),
+                                                                    ));
+                                                                    ui.close_menu();
+                                                                }
+                                                            }
+                                                        }
+                                                        ui.separator();
+                                                        if ui
+                                                            .button("+ Nueva carpeta y mover")
+                                                            .clicked()
+                                                        {
+                                                            create_folder_and_move = Some(idx);
+                                                            ui.close_menu();
+                                                        }
+                                                    });
+                                                    ui.separator();
+                                                    if ui
+                                                        .button(
+                                                            RichText::new("Eliminar de Medios")
+                                                                .color(ALERT),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        remove_media_req = Some((idx, false));
+                                                        ui.close_menu();
+                                                    }
+                                                    if in_timeline
+                                                        && ui
+                                                            .button(
+                                                                RichText::new(
+                                                                    "Eliminar de Medios y línea de tiempo",
+                                                                )
+                                                                .color(ALERT),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        remove_media_req = Some((idx, true));
+                                                        ui.close_menu();
+                                                    }
+                                                });
+
+                                                let p = ui.painter();
+                                                let radius = 5.0_f32;
+                                                match item.kind {
+                                                    MediaKind::Video | MediaKind::Image => {
+                                                        p.rect_filled(
+                                                            img_rect,
+                                                            radius,
+                                                            Color32::from_rgb(16, 18, 22),
+                                                        );
+                                                        egui::Image::from_texture((
+                                                            item.poster.id(),
+                                                            img_rect.size(),
+                                                        ))
+                                                        .corner_radius(radius)
+                                                        .paint_at(ui, img_rect);
+                                                        if item.kind == MediaKind::Video {
+                                                            let top_strip = Rect::from_min_max(
+                                                                img_rect.left_top(),
+                                                                egui::pos2(
+                                                                    img_rect.right(),
+                                                                    (img_rect.top() + 18.0)
+                                                                        .min(img_rect.bottom()),
+                                                                ),
+                                                            );
+                                                            p.rect_filled(
+                                                                top_strip,
+                                                                egui::CornerRadius {
+                                                                    nw: radius as u8,
+                                                                    ne: radius as u8,
+                                                                    sw: 0,
+                                                                    se: 0,
+                                                                },
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    10, 12, 16, 82,
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                    MediaKind::Audio => {
+                                                        let wf = self
+                                                            .waveforms
+                                                            .get(&path_key(&item.path))
+                                                            .and_then(|w| w.as_deref());
+                                                        draw_audio_media_card(
+                                                            p,
+                                                            img_rect,
+                                                            radius,
+                                                            wf,
+                                                            &item.path,
+                                                        );
+                                                    }
+                                                }
+
+                                                if in_timeline {
+                                                    let badge = Rect::from_min_size(
+                                                        img_rect.left_top()
+                                                            + egui::vec2(4.0, 4.0),
+                                                        egui::vec2(44.0, 14.0),
+                                                    );
+                                                    p.rect_filled(
+                                                        badge,
+                                                        3.0,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            12, 14, 18, 205,
+                                                        ),
+                                                    );
+                                                    p.text(
+                                                        badge.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        "Añadido",
+                                                        FontId::proportional(9.5),
+                                                        Color32::from_rgb(238, 241, 246),
+                                                    );
+                                                }
+
+                                                if item.kind != MediaKind::Image {
+                                                    let dur = timecode(item.seconds);
+                                                    let pos = img_rect.right_top()
+                                                        + egui::vec2(-5.0, 3.5);
+                                                    p.text(
+                                                        pos + egui::vec2(0.8, 0.8),
+                                                        Align2::RIGHT_TOP,
+                                                        &dur,
+                                                        FontId::proportional(10.5),
+                                                        Color32::from_black_alpha(185),
+                                                    );
+                                                    p.text(
+                                                        pos,
+                                                        Align2::RIGHT_TOP,
+                                                        dur,
+                                                        FontId::proportional(10.5),
+                                                        Color32::from_rgb(242, 245, 250),
+                                                    );
+                                                }
+
+                                                let border = if active {
+                                                    Stroke::new(1.5_f32, SIGNAL)
+                                                } else if card_hovered {
+                                                    Stroke::new(
+                                                        1.1_f32,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 115,
+                                                        ),
+                                                    )
+                                                } else if item.kind == MediaKind::Audio {
+                                                    Stroke::new(
+                                                        1.0_f32,
+                                                        Color32::from_rgb(24, 66, 112),
+                                                    )
+                                                } else {
                                                     Stroke::new(
                                                         0.8_f32,
                                                         Color32::from_rgba_unmultiplied(
-                                                            255, 255, 255, 70,
+                                                            255, 255, 255, 18,
                                                         ),
-                                                    ),
+                                                    )
+                                                };
+                                                p.rect_stroke(
+                                                    img_rect,
+                                                    radius,
+                                                    border,
                                                     StrokeKind::Inside,
                                                 );
-                                            }
-                                            let c = plus_rect.center();
-                                            let arm = 3.6_f32;
-                                            p.line_segment(
-                                                [c - egui::vec2(arm, 0.0), c + egui::vec2(arm, 0.0)],
-                                                Stroke::new(1.5_f32, plus_col),
-                                            );
-                                            p.line_segment(
-                                                [c - egui::vec2(0.0, arm), c + egui::vec2(0.0, arm)],
-                                                Stroke::new(1.5_f32, plus_col),
-                                            );
-                                        }
+                                                if active {
+                                                    amber_glow_rect(p, img_rect, radius, 0.85);
+                                                }
 
-                                        // Middle-truncated filename directly under the card
-                                        p.text(
-                                            label_rect.left_center(),
-                                            Align2::LEFT_CENTER,
-                                            short_name,
-                                            FontId::proportional(10.5),
-                                            if active || card_hovered {
-                                                INK
-                                            } else {
-                                                Color32::from_rgb(164, 170, 182)
-                                            },
-                                        );
+                                                if card_hovered {
+                                                    let fill = if plus_hovered {
+                                                        SIGNAL
+                                                    } else {
+                                                        Color32::from_rgba_unmultiplied(
+                                                            18, 21, 27, 225,
+                                                        )
+                                                    };
+                                                    let plus_col = if plus_hovered {
+                                                        VIEWPORT
+                                                    } else {
+                                                        INK
+                                                    };
+                                                    if plus_hovered {
+                                                        amber_glow_rect(p, plus_rect, 4.0, 1.35);
+                                                    }
+                                                    p.rect_filled(plus_rect, 4.0, fill);
+                                                    if !plus_hovered {
+                                                        p.rect_stroke(
+                                                            plus_rect,
+                                                            4.0,
+                                                            Stroke::new(
+                                                                0.8_f32,
+                                                                Color32::from_rgba_unmultiplied(
+                                                                    255, 255, 255, 70,
+                                                                ),
+                                                            ),
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    let c = plus_rect.center();
+                                                    let arm = 3.6_f32;
+                                                    p.line_segment(
+                                                        [
+                                                            c - egui::vec2(arm, 0.0),
+                                                            c + egui::vec2(arm, 0.0),
+                                                        ],
+                                                        Stroke::new(1.5_f32, plus_col),
+                                                    );
+                                                    p.line_segment(
+                                                        [
+                                                            c - egui::vec2(0.0, arm),
+                                                            c + egui::vec2(0.0, arm),
+                                                        ],
+                                                        Stroke::new(1.5_f32, plus_col),
+                                                    );
+                                                }
+
+                                                p.text(
+                                                    label_rect.left_center(),
+                                                    Align2::LEFT_CENTER,
+                                                    short_name,
+                                                    FontId::proportional(10.5),
+                                                    if active || card_hovered {
+                                                        INK
+                                                    } else {
+                                                        Color32::from_rgb(164, 170, 182)
+                                                    },
+                                                );
+                                            }
+                                        }
                                     }
                                 });
                                 ui.add_space(row_gap);
                             }
+
+                            // Empty filler below grid so right-clicking blank space also offers folder creation
+                            let rem_h = ui.available_height().max(24.0);
+                            let (_, bg_resp) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width().max(1.0), rem_h),
+                                Sense::click(),
+                            );
+                            bg_resp.context_menu(|ui| {
+                                if ui.button("Nueva carpeta…").clicked() {
+                                    start_new_folder = true;
+                                    ui.close_menu();
+                                }
+                                if ui.button("Importar vídeos…").clicked() {
+                                    open_modal = true;
+                                    ui.close_menu();
+                                }
+                            });
                         });
                 }
             }));
+
+        if start_new_folder {
+            self.creating_media_folder = true;
+            self.new_folder_name.clear();
+            self.renaming_media_folder = None;
+        }
+        if cancel_new_folder {
+            self.creating_media_folder = false;
+            self.new_folder_name.clear();
+        }
+        if let Some(raw_name) = commit_new_folder {
+            let _ = self.create_media_folder(&raw_name);
+            self.creating_media_folder = false;
+            self.new_folder_name.clear();
+        }
+        if let Some(old_name) = start_rename_folder {
+            self.creating_media_folder = false;
+            self.renaming_media_folder = Some((old_name.clone(), old_name));
+        }
+        if cancel_rename {
+            self.renaming_media_folder = None;
+        }
+        if let Some((old_name, new_name)) = commit_rename {
+            self.rename_media_folder(&old_name, &new_name);
+            self.renaming_media_folder = None;
+        }
+        if let Some(folder_name) = delete_folder_req {
+            self.delete_media_folder(&folder_name);
+        }
+        if let Some(target_folder) = open_folder_req {
+            self.active_media_folder = target_folder;
+        }
+        if let Some((idx, folder)) = move_media_req {
+            self.move_media_to_folder(idx, folder.as_deref());
+        }
+        if let Some(idx) = create_folder_and_move {
+            let created = self.create_media_folder("");
+            self.move_media_to_folder(idx, Some(&created));
+            self.renaming_media_folder = Some((created.clone(), created));
+        }
+        if let Some(path) = reveal_path {
+            reveal_in_file_explorer(&path);
+        }
+        if let Some(path) = copy_path {
+            ctx.copy_text(path.display().to_string());
+            self.export_message = Some("Ruta copiada al portapapeles".to_owned());
+        }
+        if let Some((idx, also_timeline)) = remove_media_req {
+            self.remove_media_item(idx, also_timeline, ctx);
+        }
         if open_modal {
             self.open_import_modal(ctx);
         }
@@ -7174,6 +7719,142 @@ fn middle_truncate(text: &str, max_chars: usize) -> String {
         out.push(*ch);
     }
     out
+}
+
+fn new_folder_icon_button(ui: &mut Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 22.0), Sense::click());
+    let resp = resp.on_hover_text("Crear nueva carpeta en Medios");
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.rect_filled(
+        rect,
+        4.0,
+        if resp.hovered() {
+            Color32::from_rgb(42, 46, 56)
+        } else {
+            SUBTLE
+        },
+    );
+    p.rect_stroke(
+        rect,
+        4.0,
+        Stroke::new(
+            0.8_f32,
+            if resp.hovered() {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+            } else {
+                EDGE
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let c = rect.center();
+    let fg = if resp.hovered() { INK } else { Color32::from_rgb(196, 202, 214) };
+    let st = Stroke::new(1.3_f32, fg);
+    // Crisp folder outline
+    p.add(Shape::line(
+        vec![
+            c + egui::vec2(-6.5, -4.5),
+            c + egui::vec2(-2.2, -4.5),
+            c + egui::vec2(-0.8, -2.8),
+            c + egui::vec2(6.5, -2.8),
+            c + egui::vec2(6.5, 4.8),
+            c + egui::vec2(-6.5, 4.8),
+            c + egui::vec2(-6.5, -4.5),
+        ],
+        st,
+    ));
+    // Small '+' inside folder
+    let pc = c + egui::vec2(0.0, 1.1);
+    p.line_segment([pc - egui::vec2(2.3, 0.0), pc + egui::vec2(2.3, 0.0)], st);
+    p.line_segment([pc - egui::vec2(0.0, 2.3), pc + egui::vec2(0.0, 2.3)], st);
+    resp
+}
+
+fn draw_folder_media_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    count: usize,
+    hovered: bool,
+    drag_over: bool,
+) {
+    let bg = if drag_over {
+        Color32::from_rgb(44, 38, 24)
+    } else if hovered {
+        Color32::from_rgb(33, 37, 46)
+    } else {
+        Color32::from_rgb(25, 28, 35)
+    };
+    painter.rect_filled(rect, radius, bg);
+
+    // Clean vector folder silhouette centered in the card
+    let c = rect.center() + egui::vec2(0.0, 1.5);
+    let fw = (rect.width() * 0.36).clamp(20.0, 34.0);
+    let fh = (rect.height() * 0.44).clamp(14.0, 24.0);
+    let x0 = c.x - fw * 0.5;
+    let x1 = c.x + fw * 0.5;
+    let y0 = c.y - fh * 0.5;
+    let y1 = c.y + fh * 0.5;
+    let tab_x = x0 + fw * 0.42;
+    let tab_y = y0 + fh * 0.22;
+    let folder_col = if drag_over {
+        SIGNAL
+    } else if hovered {
+        Color32::from_rgb(232, 178, 66)
+    } else {
+        Color32::from_rgb(196, 152, 62)
+    };
+    let tab_rect = Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(tab_x, tab_y + 2.0));
+    painter.rect_filled(tab_rect, 2.0, folder_col.gamma_multiply(0.82));
+    let body_rect = Rect::from_min_max(egui::pos2(x0, tab_y), egui::pos2(x1, y1));
+    painter.rect_filled(body_rect, 2.5, folder_col);
+
+    // Subtle item count badge at top-right
+    let badge_txt = if drag_over {
+        "Soltar".to_owned()
+    } else {
+        count.to_string()
+    };
+    let badge_w = if drag_over { 36.0 } else { 20.0 };
+    let badge = Rect::from_min_size(
+        rect.right_top() + egui::vec2(-(badge_w + 4.0), 4.0),
+        egui::vec2(badge_w, 14.0),
+    );
+    painter.rect_filled(
+        badge,
+        3.0,
+        if drag_over {
+            SIGNAL
+        } else {
+            Color32::from_rgba_unmultiplied(12, 14, 18, 195)
+        },
+    );
+    painter.text(
+        badge.center(),
+        Align2::CENTER_CENTER,
+        badge_txt,
+        FontId::proportional(9.5),
+        if drag_over {
+            VIEWPORT
+        } else {
+            Color32::from_rgb(220, 224, 232)
+        },
+    );
+
+    let border = if drag_over {
+        Stroke::new(1.5_f32, SIGNAL)
+    } else if hovered {
+        Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 105))
+    } else {
+        Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 20))
+    };
+    painter.rect_stroke(rect, radius, border, StrokeKind::Inside);
+    if drag_over {
+        amber_glow_rect(painter, rect, radius, 1.35);
+    }
 }
 
 fn draw_audio_media_card(

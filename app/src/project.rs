@@ -24,6 +24,8 @@ const MAX_RECENTS: usize = 10;
 
 pub struct SavedProject {
     pub media_paths: Vec<PathBuf>,
+    pub media_folders: Vec<String>,
+    pub media_folder_map: Vec<(PathBuf, String)>,
     pub timeline: TimelineProject,
     pub playhead_sec: f64,
     pub timeline_zoom: f32,
@@ -170,6 +172,16 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
     for media in &project.media_paths {
         buf.push_str(&format!("MEDIA|{}\n", escape(&media.to_string_lossy())));
     }
+    for folder in &project.media_folders {
+        buf.push_str(&format!("FOLDER|{}\n", escape(folder)));
+    }
+    for (media_path, folder) in &project.media_folder_map {
+        buf.push_str(&format!(
+            "MEDIA_FOLDER|{}|{}\n",
+            escape(&media_path.to_string_lossy()),
+            escape(folder),
+        ));
+    }
 
     for track in &project.timeline.tracks {
         buf.push_str(&format!(
@@ -301,6 +313,8 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
     ensure!(first.trim() == MAGIC, "Formato de proyecto .rdji incompatible");
 
     let mut media_paths = Vec::new();
+    let mut media_folders = Vec::new();
+    let mut media_folder_map = Vec::new();
     let mut tracks: Vec<TimelineTrack> = Vec::new();
     let mut playhead_sec = 0.0_f64;
     let mut timeline_zoom = 1.0_f32;
@@ -337,6 +351,22 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
             }
             Some("MEDIA") if parts.len() >= 2 => {
                 media_paths.push(PathBuf::from(unescape(parts[1])));
+            }
+            Some("FOLDER") if parts.len() >= 2 => {
+                let name = unescape(parts[1]);
+                if !name.trim().is_empty() && !media_folders.iter().any(|f| f == &name) {
+                    media_folders.push(name);
+                }
+            }
+            Some("MEDIA_FOLDER") if parts.len() >= 3 => {
+                let path = PathBuf::from(unescape(parts[1]));
+                let folder = unescape(parts[2]);
+                if !folder.trim().is_empty() {
+                    if !media_folders.iter().any(|f| f == &folder) {
+                        media_folders.push(folder.clone());
+                    }
+                    media_folder_map.push((path, folder));
+                }
             }
             Some("TRACK") if parts.len() >= 4 => {
                 tracks.push(TimelineTrack {
@@ -562,6 +592,8 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
 
     Ok(SavedProject {
         media_paths,
+        media_folders,
+        media_folder_map,
         timeline,
         playhead_sec,
         timeline_zoom,
@@ -849,6 +881,11 @@ mod tests {
 
         let proj = SavedProject {
             media_paths: vec![PathBuf::from("D:\\CAM\\clip | 1.OSV")],
+            media_folders: vec!["B-Roll | Aéreo".to_owned(), "Audio".to_owned()],
+            media_folder_map: vec![(
+                PathBuf::from("D:\\CAM\\clip | 1.OSV"),
+                "B-Roll | Aéreo".to_owned(),
+            )],
             timeline: tl,
             playhead_sec: 3.25,
             timeline_zoom: 2.5,
@@ -871,6 +908,8 @@ mod tests {
         let _ = fs::remove_file(&tmp);
 
         assert_eq!(loaded.media_paths, proj.media_paths);
+        assert_eq!(loaded.media_folders, proj.media_folders);
+        assert_eq!(loaded.media_folder_map, proj.media_folder_map);
         assert!((loaded.playhead_sec - 3.25).abs() < 1e-4);
         assert!((loaded.timeline_zoom - 2.5).abs() < 1e-3);
         assert!(loaded.preview_quality == PreviewQuality::Original);
