@@ -23,6 +23,10 @@ const INSPECTOR_MIN_WIDTH: f32 = 350.0;
 
 impl Viewer {
     pub(super) fn workspace(&mut self, ctx: &egui::Context) {
+        if self.preview_fullscreen {
+            self.fullscreen_preview_workspace(ctx);
+            return;
+        }
         self.toolbar(ctx);
         let avail_rect = ctx.available_rect();
         let width = avail_rect.width();
@@ -4136,6 +4140,99 @@ impl Viewer {
         });
     }
 
+    fn fullscreen_preview_workspace(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(VIEWPORT).inner_margin(Margin::symmetric(12, 8)))
+            .show(ctx, |ui| {
+                let hud_h = 56.0_f32;
+                let canvas = egui::vec2(
+                    ui.available_width().max(8.0),
+                    (ui.available_height() - hud_h).max(8.0),
+                );
+                ui.allocate_ui_with_layout(canvas, Layout::top_down(Align::Center), |ui| {
+                    let stage = Rect::from_min_size(ui.max_rect().min, canvas);
+                    ui.painter().rect_filled(stage, 0.0, VIEWPORT);
+                    if self.document.is_some()
+                        || (self.scrub_time.is_some() && !self.timeline.is_empty())
+                    {
+                        let aspect = self.ratio();
+                        let width = canvas.x.min(canvas.y * aspect).max(4.0);
+                        let height = width / aspect;
+                        ui.add_space(((canvas.y - height) * 0.5).max(0.0));
+                        self.display_view(ui, egui::vec2(width, height));
+                    } else {
+                        ui.add_space((canvas.y * 0.42).max(4.0));
+                        ui.label(
+                            RichText::new("Sin vídeo cargado · Pulsa Esc o F para salir")
+                                .size(14.0)
+                                .color(MUTED),
+                        );
+                    }
+                    ui.allocate_space(egui::vec2(
+                        1.0,
+                        (stage.bottom() - ui.next_widget_position().y).max(0.0),
+                    ));
+                });
+
+                // Compact live-scrub bar spanning full width above fullscreen transport controls
+                let duration = self.timeline_duration();
+                let cur_t = self.scrub_time.unwrap_or(self.playhead_sec);
+                let (bar_rect, bar_resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width().max(40.0), 14.0),
+                    if duration > 0.0 {
+                        Sense::click_and_drag()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                if duration > 0.0 && (bar_resp.hovered() || bar_resp.dragged()) {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let cy = bar_rect.center().y;
+                let x0 = bar_rect.left() + 4.0;
+                let x1 = (bar_rect.right() - 4.0).max(x0 + 1.0);
+                let frac = if duration > 1e-4 {
+                    (cur_t / duration).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                let hx = egui::lerp(x0..=x1, frac);
+                let p = ui.painter();
+                p.rect_filled(
+                    Rect::from_min_max(egui::pos2(x0, cy - 1.5), egui::pos2(x1, cy + 1.5)),
+                    1.5,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+                );
+                if hx > x0 + 0.5 {
+                    p.rect_filled(
+                        Rect::from_min_max(egui::pos2(x0, cy - 1.5), egui::pos2(hx, cy + 1.5)),
+                        1.5,
+                        SIGNAL,
+                    );
+                }
+                let knob_active = bar_resp.hovered() || bar_resp.dragged();
+                let kr = if knob_active { 5.2 } else { 4.0 };
+                amber_glow_circle(p, egui::pos2(hx, cy), kr, if knob_active { 1.4 } else { 0.9 });
+                p.circle_filled(egui::pos2(hx, cy), kr, SIGNAL);
+                if duration > 0.0 {
+                    if let Some(pos) = bar_resp.interact_pointer_pos() {
+                        let f = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0) as f64;
+                        let target_t = f * duration;
+                        if bar_resp.dragged() {
+                            let ctx_clone = ui.ctx().clone();
+                            self.request_live_scrub(target_t, &ctx_clone);
+                        }
+                        if bar_resp.clicked() || bar_resp.drag_stopped() {
+                            let ctx_clone = ui.ctx().clone();
+                            self.seek_timeline(target_t, &ctx_clone);
+                        }
+                    }
+                }
+                ui.add_space(2.0);
+                self.transport(ui);
+            });
+    }
+
     fn player(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -4427,6 +4524,11 @@ impl Viewer {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Fullscreen preview button sits immediately to the right of the diamond Add Keyframe button
+                if fullscreen_preview_button(ui, self.preview_fullscreen).clicked() {
+                    let next = !self.preview_fullscreen;
+                    self.set_preview_fullscreen(next, &context);
+                }
                 let active_kf = self
                     .playhead_clip()
                     .and_then(|c| self.active_keyframe_for_clip(c));
@@ -7482,6 +7584,84 @@ fn icon_button(ui: &mut Ui, enabled: bool, label: &str, control: Control) -> egu
                     Stroke::new(1.4_f32, color),
                 );
             }
+        }
+    }
+    response
+}
+
+/// Expand/collapse corners button to toggle fullscreen cinema preview.
+fn fullscreen_preview_button(ui: &mut Ui, active: bool) -> egui::Response {
+    let tip = if active {
+        "Salir de pantalla completa (Esc o F)"
+    } else {
+        "Pantalla completa del visor (F)"
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(30.0, 28.0), Sense::click());
+    let response = response.on_hover_text(tip);
+    response.widget_info(|| WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let hovered = response.hovered();
+    let p = ui.painter();
+    if active {
+        amber_glow_rect(p, rect, 5.0, if hovered { 1.3 } else { 0.85 });
+        p.rect_filled(
+            rect,
+            5.0,
+            Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 28),
+        );
+        p.rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(
+                0.9_f32,
+                Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 110),
+            ),
+            StrokeKind::Inside,
+        );
+    } else if hovered {
+        p.rect_filled(
+            rect,
+            5.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+        );
+    }
+    let fg = if active {
+        SIGNAL
+    } else if hovered {
+        Color32::from_rgb(245, 247, 252)
+    } else {
+        Color32::from_rgb(210, 215, 224)
+    };
+    let st = Stroke::new(1.55_f32, fg);
+    let c = rect.center();
+    let dx = 5.4_f32;
+    let dy = 4.4_f32;
+    let arm = 3.2_f32;
+    for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        if active {
+            // Inward corner brackets (exit fullscreen)
+            let corner = c + egui::vec2(sx * (dx - arm), sy * (dy - arm));
+            p.add(Shape::line(
+                vec![
+                    corner + egui::vec2(sx * arm, 0.0),
+                    corner,
+                    corner + egui::vec2(0.0, sy * arm),
+                ],
+                st,
+            ));
+        } else {
+            // Outward corner brackets (enter fullscreen)
+            let corner = c + egui::vec2(sx * dx, sy * dy);
+            p.add(Shape::line(
+                vec![
+                    corner + egui::vec2(-sx * arm, 0.0),
+                    corner,
+                    corner + egui::vec2(0.0, -sy * arm),
+                ],
+                st,
+            ));
         }
     }
     response

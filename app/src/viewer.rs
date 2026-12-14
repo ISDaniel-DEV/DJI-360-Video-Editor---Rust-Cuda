@@ -630,6 +630,7 @@ pub struct Viewer {
     waveform_tx: Sender<(PathBuf, Option<Arc<AudioWaveform>>)>,
     waveform_rx: Receiver<(PathBuf, Option<Arc<AudioWaveform>>)>,
     inspector_open: bool,
+    preview_fullscreen: bool,
     library_width: Option<f32>,
     inspector_width: Option<f32>,
     timeline_height: Option<f32>,
@@ -780,6 +781,7 @@ impl Viewer {
             waveform_tx,
             waveform_rx,
             inspector_open: true,
+            preview_fullscreen: false,
             library_width: saved_layout.map(|l| l.library_width),
             inspector_width: saved_layout.map(|l| l.inspector_width),
             timeline_height: saved_layout.map(|l| l.timeline_height),
@@ -2589,6 +2591,16 @@ impl Viewer {
         }
     }
 
+    pub(super) fn set_preview_fullscreen(&mut self, enabled: bool, ctx: &egui::Context) {
+        if self.preview_fullscreen == enabled {
+            return;
+        }
+        self.preview_fullscreen = enabled;
+        self.rendered = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(enabled));
+        ctx.request_repaint();
+    }
+
     fn toggle_playback(&mut self, ctx: &egui::Context) {
         if self.loading.is_some() {
             return;
@@ -4171,6 +4183,18 @@ impl Viewer {
         let clip_before_ui = self.selected_clip_id;
         let kf_before_ui = self.selected_keyframe;
         self.camera_user_edited = false;
+
+        if !modal_open && !ctx.wants_keyboard_input() {
+            let toggle_fs = ctx.input(|input| {
+                let plain = !input.modifiers.command && !input.modifiers.ctrl && !input.modifiers.alt;
+                (plain && input.key_pressed(Key::F))
+                    || (self.preview_fullscreen && input.key_pressed(Key::Escape))
+            });
+            if toggle_fs {
+                let next = !self.preview_fullscreen;
+                self.set_preview_fullscreen(next, ctx);
+            }
+        }
 
         if !modal_open
             && (self.document.is_some() || !self.timeline.is_empty())
@@ -6171,5 +6195,51 @@ mod tests {
         assert!((clip1.edits.opacity - 0.8).abs() < 1e-5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preview_fullscreen_toggles_with_f_and_esc_preserving_panel_layout() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        viewer.library_width = Some(210.0);
+        viewer.inspector_width = Some(370.0);
+        viewer.timeline_height = Some(240.0);
+        assert!(!viewer.preview_fullscreen);
+
+        let run_key = |ctx: &egui::Context, viewer: &mut Viewer, key: Option<egui::Key>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            ));
+            if let Some(k) = key {
+                raw.events.push(egui::Event::Key {
+                    key: k,
+                    physical_key: Some(k),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        };
+
+        run_key(&ctx, &mut viewer, None);
+        // F enters fullscreen preview
+        run_key(&ctx, &mut viewer, Some(egui::Key::F));
+        assert!(viewer.preview_fullscreen);
+        // Renders cleanly in fullscreen without clobbering saved panel sizes
+        run_key(&ctx, &mut viewer, None);
+        assert!((viewer.library_width.unwrap() - 210.0).abs() <= 1.0);
+        assert!((viewer.inspector_width.unwrap() - 370.0).abs() <= 1.0);
+        assert!((viewer.timeline_height.unwrap() - 240.0).abs() <= 1.0);
+
+        // Esc exits fullscreen preview cleanly
+        run_key(&ctx, &mut viewer, Some(egui::Key::Escape));
+        assert!(!viewer.preview_fullscreen);
+        run_key(&ctx, &mut viewer, None);
+        assert!((viewer.library_width.unwrap() - 210.0).abs() <= 1.0);
+        assert!((viewer.inspector_width.unwrap() - 370.0).abs() <= 1.0);
+        assert!((viewer.timeline_height.unwrap() - 240.0).abs() <= 1.0);
     }
 }
