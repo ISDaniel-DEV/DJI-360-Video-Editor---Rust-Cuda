@@ -3928,9 +3928,9 @@ mod tests {
     fn panels_stay_stable_on_pointer_move() {
         for ppp in [1.0_f32, 1.25, 1.5] {
             for (init_lib, init_insp, init_tl, with_media, n_tracks) in [
-                (160.0_f32, 405.0_f32, 160.0_f32, false, 1_usize),
-                (200.0, 420.0, 240.0, true, 1),
-                (280.0, 435.0, 360.0, true, 2),
+                (160.0_f32, 355.0_f32, 160.0_f32, false, 1_usize),
+                (200.0, 375.0, 240.0, true, 1),
+                (280.0, 395.0, 360.0, true, 2),
             ] {
                 let ctx = egui::Context::default();
                 ctx.set_pixels_per_point(ppp);
@@ -4764,7 +4764,7 @@ mod tests {
         let _ = viewer
             .timeline
             .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0));
-        // Even if a tiny saved width is provided, Inspector enforces the 400px floor
+        // Even if a tiny saved width is provided, Inspector enforces the 350px floor
         viewer.inspector_width = Some(140.0);
 
         let run_at = |ctx: &egui::Context, viewer: &mut Viewer, w: f32, h: f32| {
@@ -4777,8 +4777,8 @@ mod tests {
         run_at(&ctx, &mut viewer, 1200.0, 720.0);
         let w_1200 = viewer.inspector_width.unwrap();
         assert!(
-            w_1200 >= 399.5,
-            "Inspector shrank below 400px floor: {w_1200}"
+            w_1200 >= 349.5,
+            "Inspector shrank below 350px floor: {w_1200}"
         );
 
         // Growing the window adapts Inspector proportionally wider
@@ -4790,13 +4790,13 @@ mod tests {
             "Inspector did not expand proportionally when window grew: 1200->{w_1200}, 1800->{w_1800}"
         );
 
-        // Shrinking the window adapts Inspector narrower while never crossing below 400px floor
-        run_at(&ctx, &mut viewer, 860.0, 600.0);
-        run_at(&ctx, &mut viewer, 860.0, 600.0);
-        let w_860 = viewer.inspector_width.unwrap();
+        // Shrinking the window adapts Inspector narrower while never crossing below 350px floor
+        run_at(&ctx, &mut viewer, 800.0, 600.0);
+        run_at(&ctx, &mut viewer, 800.0, 600.0);
+        let w_800 = viewer.inspector_width.unwrap();
         assert!(
-            w_860 >= 399.5 && w_860 < w_1800 - 40.0,
-            "Inspector did not adapt cleanly with 400px floor: 1800->{w_1800}, 860->{w_860}"
+            w_800 >= 349.5 && w_800 < w_1800 - 40.0,
+            "Inspector did not adapt cleanly with 350px floor: 1800->{w_1800}, 800->{w_800}"
         );
     }
 }
