@@ -635,6 +635,69 @@ pub fn apply_image_adjustments(
     } else {
         slice.chunks_exact_mut(row_bytes).enumerate().for_each(process_row);
     }
+
+    // Optional Contrast-Adaptive Sharpening (CAS-style edge-aware 5-tap unsharp mask)
+    if adj.sharpness > 1e-4 && width >= 3 && height >= 3 {
+        let strength = adj.sharpness * 1.15;
+        let src = slice.to_vec();
+        let sharpen_row = |(y, row): (usize, &mut [u8])| {
+            if y == 0 || y + 1 >= height {
+                return;
+            }
+            let ny = (y as f32 + 0.5) * inv_h - 1.0;
+            let up_off = (y - 1) * row_bytes;
+            let mid_off = y * row_bytes;
+            let dn_off = (y + 1) * row_bytes;
+            for x in 1..(width - 1) {
+                let mask_w = if let Some(mask) = color_mask {
+                    let nx = (x as f32 + 0.5) * inv_w - 1.0;
+                    let m = mask.eval_at(nx, ny, cos_r, sin_r);
+                    if m <= 1e-4 {
+                        continue;
+                    }
+                    m
+                } else {
+                    1.0
+                };
+                let o = x * channels;
+                let l_off = o - channels;
+                let r_off = o + channels;
+                // Compute luma delta with local min/max anti-halo clamping
+                let luma_at = |base: usize, idx: usize| -> f32 {
+                    0.2126 * f32::from(src[base + idx])
+                        + 0.7152 * f32::from(src[base + idx + 1])
+                        + 0.0722 * f32::from(src[base + idx + 2])
+                };
+                let c_l = luma_at(mid_off, o);
+                let u_l = luma_at(up_off, o);
+                let d_l = luma_at(dn_off, o);
+                let l_l = luma_at(mid_off, l_off);
+                let r_l = luma_at(mid_off, r_off);
+                let avg = 0.25 * (u_l + d_l + l_l + r_l);
+                let min_l = c_l.min(u_l).min(d_l).min(l_l).min(r_l);
+                let max_l = c_l.max(u_l).max(d_l).max(l_l).max(r_l);
+                // Contrast-adaptive weight suppresses ringing/halos on harsh edges and noise on flat sky
+                let local_span = (max_l - min_l) * (1.0 / 255.0);
+                let cas_gain = strength * mask_w * (1.0 - local_span * 0.55).clamp(0.25, 1.0);
+                let delta = ((c_l - avg) * cas_gain).clamp(-36.0, 36.0);
+                let dst_px = &mut row[o..o + channels];
+                dst_px[0] = (f32::from(src[mid_off + o]) + delta).clamp(0.0, 255.0) as u8;
+                dst_px[1] = (f32::from(src[mid_off + o + 1]) + delta).clamp(0.0, 255.0) as u8;
+                dst_px[2] = (f32::from(src[mid_off + o + 2]) + delta).clamp(0.0, 255.0) as u8;
+            }
+        };
+        if slice.len() >= 128 * 1024 {
+            slice
+                .par_chunks_exact_mut(row_bytes)
+                .enumerate()
+                .for_each(sharpen_row);
+        } else {
+            slice
+                .chunks_exact_mut(row_bytes)
+                .enumerate()
+                .for_each(sharpen_row);
+        }
+    }
 }
 
 /// Alpha-composites `src` (`src_w x src_h`) onto `dst` (`dst_w x dst_h`) for RGB (`3`) or RGBA (`4`) buffers,
@@ -1039,5 +1102,29 @@ mod tests {
         composite_layer_over(&mut base, 16, 16, &ov, 16, 16, 0.0, 0.0, 1.0, 3, Some(cut));
         assert_eq!(&base[0..3], &[30, 30, 30]);
         assert!(base[(8 * 16 + 8) * 3] > 210);
+
+        // 6. Contrast-adaptive sharpening enhances an edge without disturbing flat areas
+        let mut sharp_buf = vec![100_u8; 7 * 7 * 3];
+        for y in 0..7 {
+            for x in 4..7 {
+                let o = (y * 7 + x) * 3;
+                sharp_buf[o] = 160;
+                sharp_buf[o + 1] = 160;
+                sharp_buf[o + 2] = 160;
+            }
+        }
+        let sharp_adj = ImageAdjustments {
+            sharpness: 0.7,
+            ..ImageAdjustments::default()
+        };
+        apply_image_adjustments(&mut sharp_buf, 7, 7, 3, &sharp_adj);
+        let flat_px = sharp_buf[(3 * 7 + 1) * 3];
+        let dark_edge = sharp_buf[(3 * 7 + 3) * 3];
+        let bright_edge = sharp_buf[(3 * 7 + 4) * 3];
+        assert_eq!(flat_px, 100, "Sharpening must not alter flat regions");
+        assert!(
+            dark_edge < 100 && bright_edge > 160,
+            "Sharpening must boost edge contrast (dark={dark_edge}, bright={bright_edge})"
+        );
     }
 }

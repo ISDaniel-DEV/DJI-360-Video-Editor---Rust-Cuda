@@ -22,7 +22,7 @@ use crate::{
         composite_layer_over, overlay_dimensions,
     },
     motion::Rotation,
-    osv::{Clip, Decoder, Source, VideoFrame, find_ffmpeg},
+    osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame, find_ffmpeg},
     projection::{Camera, StitchOptions},
     timeline::{TimelineProject, TimelineSegment},
 };
@@ -298,26 +298,33 @@ impl ExportCodec {
             }
             other => other,
         };
-        let (h264_crf, hevc_crf, nv_cq) = match quality {
-            VideoQuality::Low => ("26", "28", "27"),
-            VideoQuality::Medium => ("21", "23", "22"),
-            VideoQuality::High => ("18", "20", "19"),
-            VideoQuality::Ultra => ("14", "16", "15"),
+        let (h264_crf, hevc_crf, nv_cq, cpu_preset, nv_preset) = match quality {
+            VideoQuality::Low => ("25", "27", "26", "fast", "p4"),
+            VideoQuality::Medium => ("20", "22", "21", "medium", "p5"),
+            VideoQuality::High => ("17", "19", "18", "medium", "p6"),
+            VideoQuality::Ultra => ("13", "15", "14", "slow", "p7"),
         };
         let list: &[&str] = match resolved {
             Self::H264Nvenc => &[
-                "-c:v", "h264_nvenc", "-preset", "p4", "-cq", nv_cq, "-pix_fmt", "yuv420p",
+                "-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", nv_cq, "-b:v",
+                "0", "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-color_range", "tv",
             ],
             Self::HevcNvenc => &[
-                "-c:v", "hevc_nvenc", "-preset", "p4", "-cq", nv_cq, "-pix_fmt", "yuv420p",
-                "-tag:v", "hvc1",
+                "-c:v", "hevc_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", nv_cq, "-b:v",
+                "0", "-spatial-aq", "1", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-colorspace",
+                "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
             ],
             Self::HevcCpu => &[
-                "-c:v", "libx265", "-preset", "fast", "-crf", hevc_crf, "-pix_fmt", "yuv420p",
-                "-tag:v", "hvc1",
+                "-c:v", "libx265", "-preset", cpu_preset, "-crf", hevc_crf, "-pix_fmt", "yuv420p",
+                "-tag:v", "hvc1", "-colorspace", "bt709", "-color_primaries", "bt709",
+                "-color_trc", "bt709", "-color_range", "tv",
             ],
             Self::H264Cpu | Self::Auto => &[
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", h264_crf, "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", cpu_preset, "-crf", h264_crf, "-pix_fmt", "yuv420p",
+                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                "-color_range", "tv",
             ],
         };
         list.iter().map(|s| (*s).to_owned()).collect()
@@ -646,7 +653,9 @@ pub fn write_timeline_mp4(
         }
         for clip in &track.clips {
             if !sources.contains_key(&clip.path) {
-                let src = Source::open(&clip.path)?;
+                // Decode at full native sensor resolution (3840x3840 / 3000x3000 per lens)
+                // so exports never lose detail to preview downscaling.
+                let src = Source::open_with_quality(&clip.path, PreviewQuality::Original)?;
                 if base_fps_str.is_none() && !track.hidden {
                     base_fps = 1.0 / src.timing.seconds(1);
                     base_fps_str = Some(src.timing.fps());
@@ -713,9 +722,12 @@ pub fn write_timeline_mp4(
         "-i",
         "pipe:0",
     ]);
+    let bt709_vf =
+        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p";
     if options.include_audio {
-        let (unique_audio_paths, filter_complex) =
+        let (unique_audio_paths, audio_filter) =
             build_timeline_audio_filter(timeline, &sources, total_dur_sec, 2, 1, sr);
+        let filter_complex = format!("[0:v:0]{bt709_vf}[vout];{audio_filter}");
         command.args(["-f", "lavfi", "-i", &format!("anullsrc=r={sr}:cl=stereo")]);
         for p in &unique_audio_paths {
             command.arg("-i").arg(p);
@@ -724,7 +736,7 @@ pub fn write_timeline_mp4(
             "-filter_complex",
             &filter_complex,
             "-map",
-            "0:v:0",
+            "[vout]",
             "-map",
             "[aout]",
             "-c:a",
@@ -733,7 +745,7 @@ pub fn write_timeline_mp4(
             options.audio_bitrate.ffmpeg_arg(),
         ]);
     } else {
-        command.args(["-map", "0:v:0", "-an"]);
+        command.args(["-vf", bt709_vf, "-map", "0:v:0", "-an"]);
     }
     command
         .args(&codec_args)
@@ -943,7 +955,7 @@ pub fn write_mp4(
     mut progress: impl FnMut(u32, u32) -> Result<()>,
 ) -> Result<()> {
     ensure!(!output.exists(), "El archivo de destino ya existe");
-    let source = Source::open(input)?;
+    let source = Source::open_with_quality(input, PreviewQuality::Original)?;
     let first = *options.frames.start();
     let last = *options.frames.end();
     ensure!(
@@ -980,7 +992,12 @@ pub fn write_mp4(
             .args(["-ss", &format!("{:.6}", source.timing.seconds(first)), "-i"])
             .arg(input);
     }
-    command.args(["-map", "0:v:0"]);
+    command.args([
+        "-vf",
+        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p",
+        "-map",
+        "0:v:0",
+    ]);
     if source.has_audio {
         command.args(["-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]);
     }

@@ -2146,9 +2146,12 @@ impl Viewer {
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ui.label(
-                                                        RichText::new(self.engine.status_label())
-                                                            .size(11.0)
-                                                            .color(MUTED),
+                                                        RichText::new(format!(
+                                                            "Nativa 100% · BT.709 · {}",
+                                                            self.engine.status_label()
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(MUTED),
                                                     );
                                                 },
                                             );
@@ -3630,6 +3633,20 @@ impl Viewer {
                         1.0,
                         "Levanta o profundiza las zonas oscuras",
                     );
+                    ui.label(RichText::new("Nitidez").size(11.5).color(MUTED));
+                    let mut sharp_pct = (img.sharpness * 100.0).round() as i32;
+                    if thin_glow_slider_i32(
+                        ui,
+                        "img-sharpness",
+                        &mut sharp_pct,
+                        0..=100,
+                        "%",
+                        Some(0),
+                        true,
+                        "Enfoque adaptativo de bordes sin halos (vista previa y exportación)",
+                    ) {
+                        img.sharpness = (sharp_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    }
                 });
 
                 let op_badge = format!("{}%", (opacity * 100.0).round() as i32);
@@ -3682,6 +3699,7 @@ impl Viewer {
                         img.tint = 0.0;
                         img.highlights = 0.0;
                         img.shadows = 0.0;
+                        img.sharpness = 0.0;
                     }
                     if ui
                         .add_enabled(

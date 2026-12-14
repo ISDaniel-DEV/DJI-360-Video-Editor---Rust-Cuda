@@ -195,7 +195,7 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
     for (track_idx, track) in project.timeline.tracks.iter().enumerate() {
         for clip in &track.clips {
             buf.push_str(&format!(
-                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
+                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
                 clip.timeline_start,
                 clip.in_time,
                 clip.out_time,
@@ -222,6 +222,7 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
                 clip.edits.image.highlights,
                 clip.edits.image.shadows,
                 clip.edits.image.tint,
+                clip.edits.image.sharpness,
             ));
             if !clip.edits.image.hsl_is_identity() {
                 let bands: Vec<String> = clip
@@ -468,6 +469,10 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                                 .unwrap_or(0.0),
                             tint: parts
                                 .get(27)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            sharpness: parts
+                                .get(28)
                                 .and_then(|s| s.parse::<f32>().ok())
                                 .unwrap_or(0.0),
                             ..ImageAdjustments::default()
