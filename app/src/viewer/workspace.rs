@@ -4859,30 +4859,30 @@ fn thin_glow_slider(
             );
         }
 
-        // Apple-clean pearl knob with soft radial diffused background glow
+        // Apple-clean SIGNAL amber-orange knob with subtle diffused background glow
         let center = egui::pos2(hx, cy);
         if enabled {
             let r = if active { 4.8_f32 } else { 4.2_f32 };
             let glow_scale = if active { 1.35_f32 } else { 1.0_f32 };
             for (extra_r, base_a) in [
-                (8.5_f32, 3.0_f32),
-                (6.8, 6.0),
-                (5.2, 10.0),
-                (3.6, 16.0),
-                (2.0, 24.0),
+                (7.5_f32, 2.0_f32),
+                (5.8, 4.0),
+                (4.2, 6.0),
+                (2.8, 9.0),
+                (1.5, 13.0),
             ] {
                 let a = (base_a * glow_scale).round().clamp(0.0, 255.0) as u8;
                 p.circle_filled(
                     center,
                     r + extra_r,
-                    Color32::from_rgba_unmultiplied(220, 232, 255, a),
+                    Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), a),
                 );
             }
-            p.circle_filled(center, r, Color32::from_rgb(247, 249, 253));
+            p.circle_filled(center, r, SIGNAL);
             p.circle_stroke(
                 center,
                 r,
-                Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                Stroke::new(0.6_f32, Color32::from_rgba_unmultiplied(255, 232, 168, 160)),
             );
         } else {
             p.circle_filled(center, 3.6, Color32::from_rgb(94, 100, 112));
