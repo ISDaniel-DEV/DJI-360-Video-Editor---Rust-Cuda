@@ -48,9 +48,32 @@ const SIGNAL: Color32 = Color32::from_rgb(255, 194, 48);
 const ACCENT_BLUE: Color32 = Color32::from_rgb(76, 158, 255);
 const ALERT: Color32 = Color32::from_rgb(255, 128, 114);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MediaKind {
+    Video,
+    Audio,
+    Image,
+}
+
+impl MediaKind {
+    pub(super) fn from_path(path: &Path) -> Self {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        match ext.as_str() {
+            "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac" | "opus" | "wma" => Self::Audio,
+            "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Self::Image,
+            _ => Self::Video,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct MediaItem {
     path: PathBuf,
+    kind: MediaKind,
     poster: TextureHandle,
     seconds: f64,
     frames: u32,
@@ -97,7 +120,6 @@ impl BgLayer {
         &mut self,
         target: u32,
         quality: PreviewQuality,
-        next_token: &mut u64,
         ctx: &egui::Context,
     ) -> anyhow::Result<bool> {
         let clamped = target.min(self.source.timing.frames.saturating_sub(1));
@@ -141,8 +163,7 @@ impl BgLayer {
             };
             let idx = self.decoder_next_frame;
             self.decoder_next_frame += 1;
-            *next_token += 1;
-            let tok = *next_token;
+            let tok = crate::playback::next_frame_token();
             if self.history.len() >= 6 {
                 self.history.pop_front();
             }
@@ -391,7 +412,6 @@ pub struct Viewer {
     bg_layers: HashMap<u64, BgLayer>,
     extra_audio: HashMap<u64, ExtraAudio>,
     no_audio_paths: HashSet<String>,
-    next_bg_token: u64,
     scrub_time: Option<f64>,
     playhead_sec: f64,
     timeline_playing: bool,
@@ -516,7 +536,6 @@ impl Viewer {
             bg_layers: HashMap::new(),
             extra_audio: HashMap::new(),
             no_audio_paths: HashSet::new(),
-            next_bg_token: 1_u64 << 60,
             scrub_time: None,
             playhead_sec: 0.0,
             timeline_playing: false,
@@ -998,6 +1017,13 @@ impl Viewer {
             || self.import_queue.iter().any(|queued| same_path(queued, path))
     }
 
+    fn is_media_in_timeline(&self, path: &Path) -> bool {
+        self.timeline
+            .tracks
+            .iter()
+            .any(|track| track.clips.iter().any(|clip| same_path(&clip.path, path)))
+    }
+
     fn enqueue_path_or_dir(&mut self, ctx: &egui::Context, path: PathBuf) {
         if is_project_file(&path) {
             self.open_project(ctx, path);
@@ -1093,7 +1119,7 @@ impl Viewer {
                 let timing = document.source.timing;
                 let fps = (1.0 / timing.seconds(1)).max(1.0);
                 let seconds = timing.seconds(timing.frames);
-                if !self.media.iter().any(|item| item.path == document.path) {
+                if !self.media.iter().any(|item| same_path(&item.path, &document.path)) {
                     let size = [192, 108];
                     let pixels = self.engine.render_rgba(
                         &document.clip,
@@ -1104,10 +1130,13 @@ impl Viewer {
                         size[0],
                         size[1],
                     );
+                    let tex_name = format!("clip-poster-{}", path_key(&document.path));
+                    let kind = MediaKind::from_path(&document.path);
                     self.media.push(MediaItem {
                         path: document.path.clone(),
+                        kind,
                         poster: ctx.load_texture(
-                            "clip-poster",
+                            tex_name,
                             egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
                             TextureOptions::LINEAR,
                         ),
@@ -2211,7 +2240,7 @@ impl Viewer {
                 continue;
             };
             let target_f = layer_clip.source_frame_at(sample_t);
-            let _ = entry.sync_to(target_f, quality, &mut self.next_bg_token, ctx_ref);
+            let _ = entry.sync_to(target_f, quality, ctx_ref);
             let bg_cam = interpolate_camera(
                 &layer_clip.edits.keyframes,
                 target_f,
@@ -3270,6 +3299,7 @@ mod tests {
                     );
                     viewer.media.push(MediaItem {
                         path: PathBuf::from("CAM_20260725181741_0035_D.OSV"),
+                        kind: MediaKind::Video,
                         poster,
                         seconds: 10.0,
                         frames: 300,

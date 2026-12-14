@@ -1498,4 +1498,59 @@ mod tests {
         println!("  7. CUDA 1080p nuevo frame tot:    {cuda_1080_ms:.2} ms");
         Ok(())
     }
+
+    #[test]
+    fn distinct_frame_tokens_refresh_gpu_posters_for_multiple_videos() {
+        let mut clip_red = synthetic_clip();
+        let mut red_img = RgbImage::new(256, 128);
+        for px in red_img.pixels_mut() {
+            *px = image::Rgb([230, 30, 30]);
+        }
+        clip_red.frame = VideoFrame::Rgb24(red_img);
+
+        let mut clip_blue = synthetic_clip();
+        let mut blue_img = RgbImage::new(256, 128);
+        for px in blue_img.pixels_mut() {
+            *px = image::Rgb([30, 40, 235]);
+        }
+        clip_blue.frame = VideoFrame::Rgb24(blue_img);
+
+        let mut engine = crate::backend::BackendEngine::new(crate::backend::ComputeBackend::Auto);
+        for mode in [
+            crate::backend::ComputeBackend::Auto,
+            crate::backend::ComputeBackend::Wgpu,
+            crate::backend::ComputeBackend::Cpu,
+        ] {
+            engine.select(mode);
+            let t1 = crate::playback::next_frame_token();
+            let t2 = crate::playback::next_frame_token();
+            assert_ne!(t1, t2);
+            let p1 = engine.render_rgba(
+                &clip_red,
+                t1,
+                Camera::default(),
+                Rotation::IDENTITY,
+                StitchOptions::default(),
+                64,
+                36,
+            );
+            let p2 = engine.render_rgba(
+                &clip_blue,
+                t2,
+                Camera::default(),
+                Rotation::IDENTITY,
+                StitchOptions::default(),
+                64,
+                36,
+            );
+            let label = mode.label();
+            assert_ne!(
+                p1, p2,
+                "Second video poster reused first video's cached GPU frame on {label}"
+            );
+            let center = (18 * 64 + 32) * 4;
+            assert!(p1[center] > p1[center + 2], "p1 should be red on {label}");
+            assert!(p2[center + 2] > p2[center], "p2 should be blue on {label}");
+        }
+    }
 }

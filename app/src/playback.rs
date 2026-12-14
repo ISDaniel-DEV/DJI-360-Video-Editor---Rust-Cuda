@@ -1,6 +1,7 @@
 use std::{
     collections::VecDeque,
     path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -13,6 +14,13 @@ use crate::{
 };
 
 const HISTORY_BUDGET_BYTES: usize = 96 * 1024 * 1024;
+static NEXT_FRAME_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-wide unique token for each decoded video frame so GPU upload
+/// caches and seam caches never collide across different opened videos or layers.
+pub fn next_frame_token() -> u64 {
+    NEXT_FRAME_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
 
 pub struct Document {
     pub path: PathBuf,
@@ -185,7 +193,7 @@ impl Document {
             clip,
             source,
             frame: 0,
-            frame_token: 1,
+            frame_token: next_frame_token(),
             playing: false,
             seek_to: None,
             audio_error: None,
@@ -277,7 +285,7 @@ impl Document {
             self.clip.lenses = self.source.lenses;
             self.clip.frame = cached;
             self.frame = frame;
-            self.frame_token = self.frame_token.wrapping_add(1);
+            self.frame_token = next_frame_token();
             self.seek_to = None;
             if self.playing && self.decoder_next_frame != frame.saturating_add(1) {
                 let next = frame.saturating_add(1).min(self.source.timing.frames);
@@ -443,7 +451,7 @@ impl Document {
                     self.clip.lenses = self.decoder_lenses;
                     self.clip.frame = frame;
                     self.frame = f_idx;
-                    self.frame_token = self.frame_token.wrapping_add(1);
+                    self.frame_token = next_frame_token();
                     changed = true;
                     if let Some(goal) = self.seek_to {
                         if f_idx >= goal {

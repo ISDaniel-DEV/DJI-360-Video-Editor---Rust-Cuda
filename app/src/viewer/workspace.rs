@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use super::{
-    ACCENT_BLUE, ALERT, ClipDragMode, EDGE, INK, MUTED, SHELL, SIGNAL, VIEWPORT, Viewer,
+    ACCENT_BLUE, ALERT, ClipDragMode, EDGE, INK, MUTED, MediaKind, SHELL, SIGNAL, VIEWPORT, Viewer,
     draw_axis, name, path_key, same_path, timecode, timecode_hundredths,
 };
 use crate::{discover::format_size, projection::Camera};
@@ -320,95 +320,275 @@ impl Viewer {
                         });
                 } else {
                     ui.label(
-                        RichText::new("Arrastra un clip a la línea de tiempo")
-                            .size(11.0)
-                            .color(MUTED),
+                        RichText::new("Todos")
+                            .size(13.0)
+                            .color(Color32::from_rgb(220, 224, 232)),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                     egui::ScrollArea::vertical()
                         .id_salt("media-imported-scroll")
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for (idx, item) in self.media.iter().enumerate() {
-                                let active = self
-                                    .document
-                                    .as_ref()
-                                    .is_some_and(|doc| same_path(&doc.path, &item.path));
-                                let card_frame = Frame::new()
-                                    .fill(if active { Color32::from_rgb(35, 39, 48) } else { SUBTLE })
-                                    .stroke(Stroke::new(
-                                        if active { 1.5_f32 } else { 1.0_f32 },
-                                        if active { SIGNAL } else { EDGE },
-                                    ))
-                                    .corner_radius(6.0)
-                                    .inner_margin(Margin::same(6));
-                                card_frame.show(ui, |ui| {
-                                    let tile = ui.available_width().max(1.0);
-                                    let (img_rect, img_resp) = ui.allocate_exact_size(
-                                        egui::vec2(tile, tile * 9.0 / 16.0),
-                                        Sense::click_and_drag(),
-                                    );
-                                    let p = ui.painter();
-                                    p.rect_filled(img_rect, 4.0, VIEWPORT);
-                                    p.image(item.poster.id(), img_rect, UV, Color32::WHITE);
+                            let spacing = 8.0_f32;
+                            let row_gap = 10.0_f32;
+                            let avail_w = ui.available_width().max(1.0);
+                            let cols = ((avail_w + spacing) / 96.0).floor().max(1.0) as usize;
+                            let tile_w = ((avail_w - spacing * (cols.saturating_sub(1)) as f32)
+                                / cols as f32)
+                                .floor()
+                                .max(64.0);
+                            let thumb_h = (tile_w * 9.0 / 16.0).round().max(38.0);
+                            let label_h = 16.0_f32;
+                            let max_chars = ((tile_w / 6.0).floor() as usize).clamp(10, 28);
+                            let total_items = self.media.len();
 
-                                    // Bottom-right timecode pill overlay
-                                    let pill = Rect::from_min_max(
-                                        img_rect.right_bottom() - egui::vec2(48.0, 18.0),
-                                        img_rect.right_bottom() - egui::vec2(4.0, 4.0),
-                                    );
-                                    p.rect_filled(pill, 3.0, Color32::from_black_alpha(190));
-                                    p.text(
-                                        pill.center(),
-                                        Align2::CENTER_CENTER,
-                                        timecode(item.seconds),
-                                        FontId::monospace(10.0),
-                                        INK,
-                                    );
+                            for row_start in (0..total_items).step_by(cols) {
+                                let row_end = (row_start + cols).min(total_items);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(spacing, 0.0);
+                                    for idx in row_start..row_end {
+                                        let item = &self.media[idx];
+                                        let active = self
+                                            .document
+                                            .as_ref()
+                                            .is_some_and(|doc| same_path(&doc.path, &item.path));
+                                        let in_timeline = self.is_media_in_timeline(&item.path);
+                                        let full_name = name(&item.path);
+                                        let short_name = middle_truncate(&full_name, max_chars);
 
-                                    let resp = img_resp
-                                        .on_hover_cursor(CursorIcon::Grab)
-                                        .on_hover_text("Clic para previsualizar · Arrastra a una pista (o más arriba/abajo)");
-                                    resp.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            egui::WidgetType::Button,
-                                            self.loading.is_none(),
-                                            name(&item.path),
-                                        )
-                                    });
-                                    if resp.drag_started() {
-                                        self.dragging_media = Some(idx);
-                                    }
-                                    if resp.clicked() && !active && self.loading.is_none() {
-                                        selected_open = Some(item.path.clone());
-                                    }
-
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(name(&item.path))
-                                                    .size(11.5)
-                                                    .color(if active { INK } else { MUTED }),
-                                            )
-                                            .truncate(),
+                                        let (card_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(tile_w, thumb_h + 3.0 + label_h),
+                                            Sense::hover(),
                                         );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(RichText::new("+").size(12.0))
-                                                        .min_size(egui::vec2(22.0, 20.0))
-                                                        .corner_radius(4.0),
+                                        let img_rect = Rect::from_min_size(
+                                            card_rect.min,
+                                            egui::vec2(tile_w, thumb_h),
+                                        );
+                                        let label_rect = Rect::from_min_size(
+                                            egui::pos2(card_rect.left(), img_rect.bottom() + 3.0),
+                                            egui::vec2(tile_w, label_h),
+                                        );
+                                        let plus_rect = Rect::from_min_size(
+                                            img_rect.right_bottom() - egui::vec2(22.0, 22.0),
+                                            egui::vec2(18.0, 18.0),
+                                        );
+
+                                        let pointer_pos = ui.ctx().pointer_hover_pos();
+                                        let card_hovered = pointer_pos
+                                            .is_some_and(|pos| card_rect.contains(pos));
+                                        let plus_hovered = pointer_pos
+                                            .is_some_and(|pos| plus_rect.contains(pos));
+
+                                        let mut clicked_plus = false;
+                                        if card_hovered {
+                                            let plus_resp = ui
+                                                .interact(
+                                                    plus_rect,
+                                                    egui::Id::new(("media-plus", idx)),
+                                                    Sense::click(),
                                                 )
-                                                .on_hover_text("Añadir al final de V1")
-                                                .clicked()
-                                            {
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Añadir al final de V1");
+                                            if plus_resp.clicked() {
                                                 quick_add = Some(idx);
+                                                clicked_plus = true;
                                             }
+                                        }
+
+                                        let img_resp = ui
+                                            .interact(
+                                                img_rect,
+                                                egui::Id::new(("media-card", idx)),
+                                                Sense::click_and_drag(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::Grab)
+                                            .on_hover_text(format!(
+                                                "{full_name}\nDuración: {} · Arrastra a una pista o doble clic para añadir",
+                                                timecode(item.seconds)
+                                            ));
+                                        img_resp.widget_info(|| {
+                                            WidgetInfo::labeled(
+                                                egui::WidgetType::Button,
+                                                self.loading.is_none(),
+                                                &full_name,
+                                            )
                                         });
-                                    });
+                                        if img_resp.drag_started() {
+                                            self.dragging_media = Some(idx);
+                                        }
+                                        if !clicked_plus {
+                                            if img_resp.double_clicked() {
+                                                quick_add = Some(idx);
+                                            } else if img_resp.clicked()
+                                                && !active
+                                                && self.loading.is_none()
+                                            {
+                                                selected_open = Some(item.path.clone());
+                                            }
+                                        }
+
+                                        let p = ui.painter();
+                                        let radius = 6.0_f32;
+                                        match item.kind {
+                                            MediaKind::Video | MediaKind::Image => {
+                                                p.rect_filled(
+                                                    img_rect,
+                                                    radius,
+                                                    Color32::from_rgb(16, 18, 22),
+                                                );
+                                                egui::Image::from_texture((
+                                                    item.poster.id(),
+                                                    img_rect.size(),
+                                                ))
+                                                .corner_radius(radius)
+                                                .paint_at(ui, img_rect);
+                                                if item.kind == MediaKind::Video {
+                                                    // Soft top-edge darkening for crisp duration/badge contrast
+                                                    let top_strip = Rect::from_min_max(
+                                                        img_rect.left_top(),
+                                                        egui::pos2(
+                                                            img_rect.right(),
+                                                            (img_rect.top() + 18.0)
+                                                                .min(img_rect.bottom()),
+                                                        ),
+                                                    );
+                                                    p.rect_filled(
+                                                        top_strip,
+                                                        egui::CornerRadius {
+                                                            nw: radius as u8,
+                                                            ne: radius as u8,
+                                                            sw: 0,
+                                                            se: 0,
+                                                        },
+                                                        Color32::from_rgba_unmultiplied(
+                                                            10, 12, 16, 82,
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            MediaKind::Audio => {
+                                                let wf = self
+                                                    .waveforms
+                                                    .get(&path_key(&item.path))
+                                                    .and_then(|w| w.as_deref());
+                                                draw_audio_media_card(
+                                                    p,
+                                                    img_rect,
+                                                    radius,
+                                                    wf,
+                                                    &item.path,
+                                                );
+                                            }
+                                        }
+
+                                        // Top-left "Añadido" badge when clip is on the timeline
+                                        if in_timeline {
+                                            let badge = Rect::from_min_size(
+                                                img_rect.left_top() + egui::vec2(4.0, 4.0),
+                                                egui::vec2(44.0, 14.0),
+                                            );
+                                            p.rect_filled(
+                                                badge,
+                                                3.5,
+                                                Color32::from_rgba_unmultiplied(12, 14, 18, 205),
+                                            );
+                                            p.text(
+                                                badge.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Añadido",
+                                                FontId::proportional(9.5),
+                                                Color32::from_rgb(238, 241, 246),
+                                            );
+                                        }
+
+                                        // Top-right clean MM:SS duration (video & audio only)
+                                        if item.kind != MediaKind::Image {
+                                            let dur = timecode(item.seconds);
+                                            let pos =
+                                                img_rect.right_top() + egui::vec2(-5.0, 3.5);
+                                            p.text(
+                                                pos + egui::vec2(0.8, 0.8),
+                                                Align2::RIGHT_TOP,
+                                                &dur,
+                                                FontId::proportional(10.5),
+                                                Color32::from_black_alpha(185),
+                                            );
+                                            p.text(
+                                                pos,
+                                                Align2::RIGHT_TOP,
+                                                dur,
+                                                FontId::proportional(10.5),
+                                                Color32::from_rgb(242, 245, 250),
+                                            );
+                                        }
+
+                                        // Subtle rounded border
+                                        let border = if active {
+                                            Stroke::new(1.5_f32, SIGNAL)
+                                        } else if card_hovered {
+                                            Stroke::new(
+                                                1.1_f32,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 115),
+                                            )
+                                        } else if item.kind == MediaKind::Audio {
+                                            Stroke::new(1.0_f32, Color32::from_rgb(24, 66, 112))
+                                        } else {
+                                            Stroke::new(
+                                                0.8_f32,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+                                            )
+                                        };
+                                        p.rect_stroke(img_rect, radius, border, StrokeKind::Inside);
+
+                                        // Hover quick-add '+' pill at bottom-right
+                                        if card_hovered {
+                                            let fill = if plus_hovered {
+                                                SIGNAL
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(18, 21, 27, 225)
+                                            };
+                                            let plus_col = if plus_hovered { VIEWPORT } else { INK };
+                                            p.rect_filled(plus_rect, 4.5, fill);
+                                            if !plus_hovered {
+                                                p.rect_stroke(
+                                                    plus_rect,
+                                                    4.5,
+                                                    Stroke::new(
+                                                        0.8_f32,
+                                                        Color32::from_rgba_unmultiplied(
+                                                            255, 255, 255, 70,
+                                                        ),
+                                                    ),
+                                                    StrokeKind::Inside,
+                                                );
+                                            }
+                                            let c = plus_rect.center();
+                                            let arm = 3.6_f32;
+                                            p.line_segment(
+                                                [c - egui::vec2(arm, 0.0), c + egui::vec2(arm, 0.0)],
+                                                Stroke::new(1.5_f32, plus_col),
+                                            );
+                                            p.line_segment(
+                                                [c - egui::vec2(0.0, arm), c + egui::vec2(0.0, arm)],
+                                                Stroke::new(1.5_f32, plus_col),
+                                            );
+                                        }
+
+                                        // Middle-truncated filename directly under the card
+                                        p.text(
+                                            label_rect.left_center(),
+                                            Align2::LEFT_CENTER,
+                                            short_name,
+                                            FontId::proportional(10.5),
+                                            if active || card_hovered {
+                                                INK
+                                            } else {
+                                                Color32::from_rgb(164, 170, 182)
+                                            },
+                                        );
+                                    }
                                 });
-                                ui.add_space(6.0);
+                                ui.add_space(row_gap);
                             }
                         });
                 }
@@ -4843,4 +5023,91 @@ fn timeline_tool_button(
     }
 
     response
+}
+
+fn middle_truncate(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let tail = (keep / 2).max(4).min(keep.saturating_sub(2));
+    let head = keep.saturating_sub(tail);
+    let mut out = String::with_capacity(max_chars + 2);
+    for ch in &chars[..head] {
+        out.push(*ch);
+    }
+    out.push_str("...");
+    for ch in &chars[chars.len() - tail..] {
+        out.push(*ch);
+    }
+    out
+}
+
+fn draw_audio_media_card(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    waveform: Option<&crate::waveform::AudioWaveform>,
+    path: &std::path::Path,
+) {
+    painter.rect_filled(rect, radius, Color32::from_rgb(12, 42, 78));
+    let inner = rect.shrink2(egui::vec2(3.0, 3.0));
+    if inner.width() < 6.0 || inner.height() < 6.0 {
+        return;
+    }
+    let step = 3.0_f32;
+    let bar_w = 2.0_f32;
+    let bars = ((inner.width() / step).floor() as usize).max(1);
+    let base_col = Color32::from_rgb(24, 134, 202);
+    let warn_col = Color32::from_rgb(242, 158, 52);
+    let peak_col = Color32::from_rgb(232, 86, 56);
+    let warn_y = inner.bottom() - inner.height() * 0.82;
+    let peak_y = inner.bottom() - inner.height() * 0.92;
+    let seed = path_key(path)
+        .bytes()
+        .fold(0x9e37_79b9_u32, |acc, b| acc.wrapping_mul(31).wrapping_add(u32::from(b)));
+
+    for i in 0..bars {
+        let frac0 = i as f32 / bars as f32;
+        let frac1 = (i + 1) as f32 / bars as f32;
+        let wf_dur = waveform
+            .filter(|w| !w.peaks.is_empty() && w.bins_per_sec > 0.0)
+            .map(|w| w.peaks.len() as f64 / w.bins_per_sec);
+        let amp = if let (Some(wf), Some(dur)) = (waveform, wf_dur) {
+            wf.peak_range(f64::from(frac0) * dur, f64::from(frac1) * dur)
+                .clamp(0.06, 1.0)
+        } else {
+            let t = frac0 * std::f32::consts::TAU;
+            let h1 = ((t * 2.3 + (seed % 17) as f32).sin() * 0.5 + 0.5) * 0.65;
+            let h2 = ((t * 7.1 + (seed % 31) as f32).cos() * 0.5 + 0.5) * 0.35;
+            (0.18 + h1 + h2).clamp(0.12, 0.96)
+        };
+        let x0 = inner.left() + i as f32 * step;
+        let x1 = (x0 + bar_w).min(inner.right());
+        let top_y = inner.bottom() - amp * inner.height();
+        let blue_top = top_y.max(warn_y);
+        if inner.bottom() > blue_top {
+            painter.rect_filled(
+                Rect::from_min_max(egui::pos2(x0, blue_top), egui::pos2(x1, inner.bottom())),
+                0.5,
+                base_col,
+            );
+        }
+        if top_y < warn_y {
+            let orange_top = top_y.max(peak_y);
+            painter.rect_filled(
+                Rect::from_min_max(egui::pos2(x0, orange_top), egui::pos2(x1, warn_y)),
+                0.5,
+                warn_col,
+            );
+        }
+        if top_y < peak_y {
+            painter.rect_filled(
+                Rect::from_min_max(egui::pos2(x0, top_y), egui::pos2(x1, peak_y)),
+                0.5,
+                peak_col,
+            );
+        }
+    }
 }
