@@ -19,7 +19,7 @@ const CLIP_ALT: Color32 = Color32::from_rgb(52, 42, 74);
 const CLIP_ALT_STRIPE: Color32 = Color32::from_rgb(165, 126, 255);
 const KF_ACTIVE: Color32 = Color32::from_rgb(48, 232, 196);
 const UV: Rect = Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-const INSPECTOR_MIN_WIDTH: f32 = 240.0;
+const INSPECTOR_MIN_WIDTH: f32 = 310.0;
 
 impl Viewer {
     pub(super) fn workspace(&mut self, ctx: &egui::Context) {
@@ -29,8 +29,8 @@ impl Viewer {
         let height = avail_rect.height();
         let screen_w = ctx.screen_rect().width().max(1.0);
         let ppp = ctx.pixels_per_point();
-        let insp_min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.45).max(180.0));
-        let insp_max_w = (screen_w * 0.45).max(insp_min_w);
+        let insp_min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.48).max(260.0));
+        let insp_max_w = (screen_w * 0.48).max(insp_min_w);
         let adapted_insp = if ctx.cumulative_pass_nr() >= 1 {
             match self.last_screen_width {
                 Some((prev_sw, prev_ppp))
@@ -38,8 +38,8 @@ impl Viewer {
                 {
                     let prev_w = self
                         .inspector_width
-                        .unwrap_or_else(|| (prev_sw * 0.22).clamp(insp_min_w, 320.0));
-                    let ratio = (prev_w / prev_sw.max(1.0)).clamp(0.18, 0.45);
+                        .unwrap_or_else(|| (prev_sw * 0.24).clamp(insp_min_w, 380.0));
+                    let ratio = (prev_w / prev_sw.max(1.0)).clamp(0.20, 0.48);
                     Some((screen_w * ratio).clamp(insp_min_w, insp_max_w))
                 }
                 _ => None,
@@ -56,7 +56,7 @@ impl Viewer {
             .unwrap_or_else(|| (width * 0.174).clamp(150.0, 238.0));
         let default_insp = adapted_insp
             .or(self.inspector_width)
-            .unwrap_or_else(|| (width * 0.22).clamp(insp_min_w, 320.0))
+            .unwrap_or_else(|| (width * 0.24).clamp(insp_min_w, 380.0))
             .clamp(insp_min_w, insp_max_w);
         let default_tl = self
             .timeline_height
@@ -1813,8 +1813,8 @@ impl Viewer {
 
     fn inspector(&mut self, ctx: &egui::Context, default_width: f32, adapted_width: Option<f32>) -> f32 {
         let screen_w = ctx.screen_rect().width().max(1.0);
-        let min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.45).max(180.0));
-        let max_w = (screen_w * 0.45).max(min_w);
+        let min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.48).max(260.0));
+        let max_w = (screen_w * 0.48).max(min_w);
         let mut panel = egui::SidePanel::right("editor-inspector")
             .default_width(default_width.clamp(min_w, max_w))
             .width_range(min_w..=max_w)
