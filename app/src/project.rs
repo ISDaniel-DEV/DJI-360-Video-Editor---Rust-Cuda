@@ -13,7 +13,10 @@ use crate::{
     motion::Stabilization,
     osv::PreviewQuality,
     projection::{Camera, StitchOptions},
-    timeline::{ClipEdits, TimelineClip, TimelineProject, TimelineTrack},
+    timeline::{
+        ClipEdits, ColorCurves, ColorWheel, ColorWheels, HslBand, ImageAdjustments, ImageMask,
+        MaskMode, MaskShape, TimelineClip, TimelineProject, TimelineTrack,
+    },
 };
 
 const MAGIC: &str = "RDJI-PROJECT-V1";
@@ -180,7 +183,7 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
     for (track_idx, track) in project.timeline.tracks.iter().enumerate() {
         for clip in &track.clips {
             buf.push_str(&format!(
-                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
+                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
                 clip.timeline_start,
                 clip.in_time,
                 clip.out_time,
@@ -206,7 +209,63 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
                 clip.edits.image.temperature,
                 clip.edits.image.highlights,
                 clip.edits.image.shadows,
+                clip.edits.image.tint,
             ));
+            if !clip.edits.image.hsl_is_identity() {
+                let bands: Vec<String> = clip
+                    .edits
+                    .image
+                    .hsl
+                    .iter()
+                    .map(|b| format!("{:.4},{:.4},{:.4}", b.hue, b.saturation, b.luminance))
+                    .collect();
+                buf.push_str(&format!("GRADE_HSL|{}\n", bands.join(";")));
+            }
+            if !clip.edits.image.curves.is_identity() {
+                let enc_pts = |pts: &[[f32; 2]]| -> String {
+                    pts.iter()
+                        .map(|p| format!("{:.4},{:.4}", p[0], p[1]))
+                        .collect::<Vec<_>>()
+                        .join(";")
+                };
+                buf.push_str(&format!(
+                    "GRADE_CURVES|{}|{}|{}|{}\n",
+                    enc_pts(&clip.edits.image.curves.luma),
+                    enc_pts(&clip.edits.image.curves.red),
+                    enc_pts(&clip.edits.image.curves.green),
+                    enc_pts(&clip.edits.image.curves.blue),
+                ));
+            }
+            if !clip.edits.image.wheels.is_identity() {
+                let w = clip.edits.image.wheels;
+                buf.push_str(&format!(
+                    "GRADE_WHEELS|{:.4},{:.4},{:.4}|{:.4},{:.4},{:.4}|{:.4},{:.4},{:.4}\n",
+                    w.shadows.x,
+                    w.shadows.y,
+                    w.shadows.luma,
+                    w.midtones.x,
+                    w.midtones.y,
+                    w.midtones.luma,
+                    w.highlights.x,
+                    w.highlights.y,
+                    w.highlights.luma,
+                ));
+            }
+            if clip.edits.image.mask.is_active() {
+                let m = clip.edits.image.mask;
+                buf.push_str(&format!(
+                    "GRADE_MASK|{}|{}|{:.4}|{:.4}|{:.4}|{:.4}|{:.2}|{:.4}|{}\n",
+                    m.shape.to_id(),
+                    m.mode.to_id(),
+                    m.center_x,
+                    m.center_y,
+                    m.width,
+                    m.height,
+                    m.rotation,
+                    m.feather,
+                    u8::from(m.invert),
+                ));
+            }
             for (&frame, cam) in &clip.edits.keyframes {
                 buf.push_str(&format!(
                     "KEYFRAME|{frame}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{}\n",
@@ -348,7 +407,7 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                             .and_then(|s| s.parse::<f32>().ok())
                             .unwrap_or(0.0)
                             .clamp(-1.0, 1.0),
-                        image: crate::timeline::ImageAdjustments {
+                        image: ImageAdjustments {
                             brightness: parts
                                 .get(20)
                                 .and_then(|s| s.parse::<f32>().ok())
@@ -377,6 +436,11 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                                 .get(26)
                                 .and_then(|s| s.parse::<f32>().ok())
                                 .unwrap_or(0.0),
+                            tint: parts
+                                .get(27)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            ..ImageAdjustments::default()
                         }
                         .clamped(),
                     },
@@ -384,6 +448,87 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                 next_id += 1;
                 tracks[ti].clips.push(clip);
                 last_clip_loc = Some((ti, tracks[ti].clips.len() - 1));
+            }
+            Some("GRADE_HSL") if parts.len() >= 2 => {
+                if let Some((ti, ci)) = last_clip_loc {
+                    let mut hsl = [HslBand::default(); 8];
+                    for (bi, entry) in parts[1].split(';').take(8).enumerate() {
+                        let vals: Vec<f32> =
+                            entry.split(',').filter_map(|v| v.parse::<f32>().ok()).collect();
+                        if vals.len() >= 3 {
+                            hsl[bi] = HslBand {
+                                hue: vals[0],
+                                saturation: vals[1],
+                                luminance: vals[2],
+                            }
+                            .clamped();
+                        }
+                    }
+                    tracks[ti].clips[ci].edits.image.hsl = hsl;
+                }
+            }
+            Some("GRADE_CURVES") if parts.len() >= 5 => {
+                if let Some((ti, ci)) = last_clip_loc {
+                    let dec_pts = |raw: &str| -> Vec<[f32; 2]> {
+                        let pts: Vec<[f32; 2]> = raw
+                            .split(';')
+                            .filter_map(|p| {
+                                let mut it = p.split(',');
+                                let x = it.next()?.parse::<f32>().ok()?;
+                                let y = it.next()?.parse::<f32>().ok()?;
+                                Some([x, y])
+                            })
+                            .collect();
+                        ColorCurves::sanitize_channel(&pts)
+                    };
+                    tracks[ti].clips[ci].edits.image.curves = ColorCurves {
+                        luma: dec_pts(parts[1]),
+                        red: dec_pts(parts[2]),
+                        green: dec_pts(parts[3]),
+                        blue: dec_pts(parts[4]),
+                    };
+                }
+            }
+            Some("GRADE_WHEELS") if parts.len() >= 4 => {
+                if let Some((ti, ci)) = last_clip_loc {
+                    let dec_w = |raw: &str| -> ColorWheel {
+                        let vals: Vec<f32> =
+                            raw.split(',').filter_map(|v| v.parse::<f32>().ok()).collect();
+                        if vals.len() >= 3 {
+                            ColorWheel {
+                                x: vals[0],
+                                y: vals[1],
+                                luma: vals[2],
+                            }
+                            .clamped()
+                        } else {
+                            ColorWheel::default()
+                        }
+                    };
+                    tracks[ti].clips[ci].edits.image.wheels = ColorWheels {
+                        shadows: dec_w(parts[1]),
+                        midtones: dec_w(parts[2]),
+                        highlights: dec_w(parts[3]),
+                    };
+                }
+            }
+            Some("GRADE_MASK") if parts.len() >= 10 => {
+                if let Some((ti, ci)) = last_clip_loc {
+                    let shape = MaskShape::from_id(parts[1].parse::<u8>().unwrap_or(0));
+                    let mode = MaskMode::from_id(parts[2].parse::<u8>().unwrap_or(0));
+                    tracks[ti].clips[ci].edits.image.mask = ImageMask {
+                        shape,
+                        mode,
+                        center_x: parts[3].parse::<f32>().unwrap_or(0.0),
+                        center_y: parts[4].parse::<f32>().unwrap_or(0.0),
+                        width: parts[5].parse::<f32>().unwrap_or(0.55),
+                        height: parts[6].parse::<f32>().unwrap_or(0.55),
+                        rotation: parts[7].parse::<f32>().unwrap_or(0.0),
+                        feather: parts[8].parse::<f32>().unwrap_or(0.12),
+                        invert: parts[9] != "0",
+                    }
+                    .clamped();
+                }
             }
             Some("KEYFRAME") if parts.len() >= 8 => {
                 if let Some((ti, ci)) = last_clip_loc {
@@ -655,15 +800,40 @@ mod tests {
             clip.edits.scale = 0.4;
             clip.edits.pos_x = 0.8;
             clip.edits.pos_y = -0.65;
-            clip.edits.image = crate::timeline::ImageAdjustments {
+            let mut img = ImageAdjustments {
                 brightness: 0.25,
                 contrast: 0.4,
                 saturation: -0.3,
                 exposure: 0.5,
                 temperature: 0.2,
+                tint: -0.25,
                 highlights: -0.15,
                 shadows: 0.35,
+                ..ImageAdjustments::default()
             };
+            img.hsl[2] = HslBand {
+                hue: 0.3,
+                saturation: 0.45,
+                luminance: -0.2,
+            };
+            img.curves.luma = vec![[0.0, 0.0], [0.45, 0.62], [1.0, 1.0]];
+            img.wheels.shadows = ColorWheel {
+                x: -0.25,
+                y: 0.35,
+                luma: -0.15,
+            };
+            img.mask = ImageMask {
+                shape: MaskShape::Circle,
+                mode: MaskMode::OpacityCut,
+                center_x: 0.15,
+                center_y: -0.1,
+                width: 0.6,
+                height: 0.45,
+                rotation: 22.5,
+                feather: 0.2,
+                invert: true,
+            };
+            clip.edits.image = img;
             clip.edits.keyframes.insert(
                 90,
                 Camera {
@@ -726,8 +896,17 @@ mod tests {
         assert!((clip.edits.image.saturation + 0.3).abs() < 1e-3);
         assert!((clip.edits.image.exposure - 0.5).abs() < 1e-3);
         assert!((clip.edits.image.temperature - 0.2).abs() < 1e-3);
+        assert!((clip.edits.image.tint + 0.25).abs() < 1e-3);
         assert!((clip.edits.image.highlights + 0.15).abs() < 1e-3);
         assert!((clip.edits.image.shadows - 0.35).abs() < 1e-3);
+        assert!((clip.edits.image.hsl[2].saturation - 0.45).abs() < 1e-3);
+        assert_eq!(clip.edits.image.curves.luma.len(), 3);
+        assert!((clip.edits.image.curves.luma[1][1] - 0.62).abs() < 1e-3);
+        assert!((clip.edits.image.wheels.shadows.y - 0.35).abs() < 1e-3);
+        assert!(clip.edits.image.mask.shape == MaskShape::Circle);
+        assert!(clip.edits.image.mask.mode == MaskMode::OpacityCut);
+        assert!(clip.edits.image.mask.invert);
+        assert!((clip.edits.image.mask.rotation - 22.5).abs() < 1e-2);
         let kf = clip.edits.keyframes.get(&90).unwrap();
         assert!((kf.yaw - 45.0).abs() < 1e-3);
         assert!(kf.panorama);

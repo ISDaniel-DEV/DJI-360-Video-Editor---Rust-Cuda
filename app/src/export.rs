@@ -850,7 +850,7 @@ pub fn write_timeline_mp4(
                         width,
                         height,
                     );
-                    apply_image_adjustments(&mut rgb, 3, clip_info.edits.image);
+                    apply_image_adjustments(&mut rgb, width, height, 3, &clip_info.edits.image);
                     frame_token += 1;
                     rgb
                 } else {
@@ -881,7 +881,7 @@ pub fn write_timeline_mp4(
                             ow,
                             oh,
                         );
-                        apply_image_adjustments(&mut layer_rgb, 3, clip_info.edits.image);
+                        apply_image_adjustments(&mut layer_rgb, ow, oh, 3, &clip_info.edits.image);
                         frame_token += 1;
                         composite_layer_over(
                             &mut canvas,
@@ -894,6 +894,7 @@ pub fn write_timeline_mp4(
                             clip_info.edits.pos_y,
                             clip_info.edits.opacity,
                             3,
+                            Some(clip_info.edits.image.mask),
                         );
                     }
                     canvas

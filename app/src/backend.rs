@@ -8,7 +8,7 @@ use crate::{
     motion::Rotation,
     osv::Clip,
     projection::{Camera, GpuParams, StitchOptions, ViewMap, compute_seam_gain},
-    timeline::ImageAdjustments,
+    timeline::{ColorCurves, ImageAdjustments, ImageMask},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -318,9 +318,126 @@ pub fn overlay_dimensions(dst_w: usize, dst_h: usize, scale: f32) -> (usize, usi
     (w.max(2), h.max(2))
 }
 
-/// Applies per-clip color & light adjustments in place on RGB (`3`) or RGBA (`4`) buffers.
-pub fn apply_image_adjustments(buf: &mut [u8], channels: usize, adj: ImageAdjustments) {
-    if (channels != 3 && channels != 4) || adj.is_identity() || buf.len() < channels {
+/// Canonical 8-band HSL centers in degrees (Red, Orange, Yellow, Green, Cyan, Blue, Purple, Magenta).
+pub const HSL_BAND_CENTERS: [f32; 8] = [0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 280.0, 320.0];
+
+#[inline]
+pub fn hsv_to_rgb(h_deg: f32, s: f32, v: f32) -> [f32; 3] {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [r1 + m, g1 + m, b1 + m]
+}
+
+/// Maps a color-wheel offset `(x, y)` in the unit disk (`+y` down) to a zero-mean RGB chroma vector.
+#[inline]
+pub fn wheel_xy_to_chroma(x: f32, y: f32) -> [f32; 3] {
+    let mag = (x * x + y * y).sqrt().min(1.0);
+    if mag < 1e-4 {
+        return [0.0, 0.0, 0.0];
+    }
+    let hue_deg = (-y).atan2(x).to_degrees().rem_euclid(360.0);
+    let [r, g, b] = hsv_to_rgb(hue_deg, 1.0, 1.0);
+    let mean = (r + g + b) * (1.0 / 3.0);
+    [(r - mean) * mag, (g - mean) * mag, (b - mean) * mag]
+}
+
+#[inline]
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = 0.5 * (max + min);
+    let d = max - min;
+    if d < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5);
+    let mut h = if (max - r).abs() < 1e-6 {
+        ((g - b) / d) % 6.0
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    if h < 0.0 {
+        h += 360.0;
+    }
+    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
+}
+
+#[inline]
+fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
+    if s < 1e-5 {
+        return (l, l, l);
+    }
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let m = l - 0.5 * c;
+    let (r1, g1, b1) = match h as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    (r1 + m, g1 + m, b1 + m)
+}
+
+#[inline]
+fn sample_lut(lut: &[f32; 256], v: f32) -> f32 {
+    let f = v.clamp(0.0, 1.0) * 255.0;
+    let idx = (f as usize).min(254);
+    let frac = f - idx as f32;
+    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+}
+
+#[inline]
+fn hsl_band_weight(h_deg: f32, band_idx: usize) -> f32 {
+    let center = HSL_BAND_CENTERS[band_idx];
+    let prev = HSL_BAND_CENTERS[(band_idx + 7) % 8];
+    let next = HSL_BAND_CENTERS[(band_idx + 1) % 8];
+    let left_span = (center - prev).rem_euclid(360.0).max(1.0);
+    let right_span = (next - center).rem_euclid(360.0).max(1.0);
+    let mut diff = (h_deg - center + 180.0).rem_euclid(360.0) - 180.0;
+    if diff == -180.0 {
+        diff = 180.0;
+    }
+    let span = if diff < 0.0 { left_span } else { right_span };
+    let t = (diff.abs() / span).min(1.0);
+    if t >= 1.0 {
+        0.0
+    } else {
+        0.5 * (1.0 + (t * std::f32::consts::PI).cos())
+    }
+}
+
+/// Applies per-clip color & light adjustments (basic, tint, 8-band HSL, curves, color wheels, and color mask)
+/// in place on RGB (`3`) or RGBA (`4`) buffers.
+pub fn apply_image_adjustments(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+    adj: &ImageAdjustments,
+) {
+    if (channels != 3 && channels != 4)
+        || width == 0
+        || height == 0
+        || adj.color_grading_is_identity()
+        || buf.len() < width * height * channels
+    {
         return;
     }
     let adj = adj.clamped();
@@ -332,56 +449,196 @@ pub fn apply_image_adjustments(buf: &mut [u8], channels: usize, adj: ImageAdjust
         (1.0 + adj.contrast * 0.85).max(0.15)
     };
     let sat = 1.0 + adj.saturation;
-    let temp_r = adj.temperature * 0.14;
-    let temp_g = adj.temperature * 0.02;
-    let temp_b = -adj.temperature * 0.14;
+    let temp_r = adj.temperature * 0.16;
+    let temp_g = adj.temperature * 0.06;
+    let temp_b = -adj.temperature * 0.18;
+    let tint_r = adj.tint * 0.12;
+    let tint_g = -adj.tint * 0.14;
+    let tint_b = adj.tint * 0.12;
     let hi = adj.highlights * 0.35;
     let sh = adj.shadows * 0.35;
+    let do_basic = !adj.basic_is_identity();
     let do_tone = hi.abs() > 1e-4 || sh.abs() > 1e-4;
     let do_sat = (sat - 1.0).abs() > 1e-4;
+    let do_hsl = !adj.hsl_is_identity();
+    let do_wheels = !adj.wheels.is_identity();
 
-    let grade_pixel = |px: &mut [u8]| {
-        let mut r = f32::from(px[0]) * (1.0 / 255.0);
-        let mut g = f32::from(px[1]) * (1.0 / 255.0);
-        let mut b = f32::from(px[2]) * (1.0 / 255.0);
+    let sh_rgb = wheel_xy_to_chroma(adj.wheels.shadows.x, adj.wheels.shadows.y);
+    let mid_rgb = wheel_xy_to_chroma(adj.wheels.midtones.x, adj.wheels.midtones.y);
+    let hi_rgb = wheel_xy_to_chroma(adj.wheels.highlights.x, adj.wheels.highlights.y);
+    let sh_luma = adj.wheels.shadows.luma * 0.25;
+    let mid_luma = adj.wheels.midtones.luma * 0.22;
+    let hi_luma = adj.wheels.highlights.luma * 0.28;
 
-        r = (r * exp_mul + bright - 0.5) * contrast + 0.5;
-        g = (g * exp_mul + bright - 0.5) * contrast + 0.5;
-        b = (b * exp_mul + bright - 0.5) * contrast + 0.5;
-
-        if do_tone {
-            let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-            let inv = 1.0 - luma;
-            let delta = sh * inv * inv + hi * luma * luma;
-            r += delta;
-            g += delta;
-            b += delta;
-        }
-
-        r += temp_r;
-        g += temp_g;
-        b += temp_b;
-
-        if do_sat {
-            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            r = luma + (r - luma) * sat;
-            g = luma + (g - luma) * sat;
-            b = luma + (b - luma) * sat;
-        }
-
-        px[0] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        px[1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        px[2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    let do_curve_l = !ColorCurves::channel_is_identity(&adj.curves.luma);
+    let do_curve_r = !ColorCurves::channel_is_identity(&adj.curves.red);
+    let do_curve_g = !ColorCurves::channel_is_identity(&adj.curves.green);
+    let do_curve_b = !ColorCurves::channel_is_identity(&adj.curves.blue);
+    let do_curves = do_curve_l || do_curve_r || do_curve_g || do_curve_b;
+    let lut_l = if do_curve_l {
+        Some(ColorCurves::build_lut(&adj.curves.luma))
+    } else {
+        None
+    };
+    let lut_r = if do_curve_r {
+        Some(ColorCurves::build_lut(&adj.curves.red))
+    } else {
+        None
+    };
+    let lut_g = if do_curve_g {
+        Some(ColorCurves::build_lut(&adj.curves.green))
+    } else {
+        None
+    };
+    let lut_b = if do_curve_b {
+        Some(ColorCurves::build_lut(&adj.curves.blue))
+    } else {
+        None
     };
 
-    if buf.len() >= 128 * 1024 {
-        buf.par_chunks_exact_mut(channels).for_each(grade_pixel);
+    let color_mask = adj.mask.is_color_mask().then_some(adj.mask);
+    let (cos_r, sin_r) = color_mask.map_or((1.0_f32, 0.0_f32), |m| {
+        let rad = m.rotation.to_radians();
+        (rad.cos(), rad.sin())
+    });
+    let inv_w = 2.0 / width as f32;
+    let inv_h = 2.0 / height as f32;
+
+    let grade_rgb = |mut r: f32, mut g: f32, mut b: f32| -> (f32, f32, f32) {
+        if do_basic {
+            r = (r * exp_mul + bright - 0.5) * contrast + 0.5;
+            g = (g * exp_mul + bright - 0.5) * contrast + 0.5;
+            b = (b * exp_mul + bright - 0.5) * contrast + 0.5;
+
+            if do_tone {
+                let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+                let inv = 1.0 - luma;
+                let delta = sh * inv * inv + hi * luma * luma;
+                r += delta;
+                g += delta;
+                b += delta;
+            }
+
+            r += temp_r + tint_r;
+            g += temp_g + tint_g;
+            b += temp_b + tint_b;
+
+            if do_sat {
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                r = luma + (r - luma) * sat;
+                g = luma + (g - luma) * sat;
+                b = luma + (b - luma) * sat;
+            }
+        }
+
+        if do_wheels {
+            let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+            let w_sh = (1.0 - luma) * (1.0 - luma);
+            let w_mid = 4.0 * luma * (1.0 - luma);
+            let w_hi = luma * luma;
+            let l_shift = w_sh * sh_luma + w_mid * mid_luma + w_hi * hi_luma;
+            r += w_sh * sh_rgb[0] * 0.36 + w_mid * mid_rgb[0] * 0.32 + w_hi * hi_rgb[0] * 0.38 + l_shift;
+            g += w_sh * sh_rgb[1] * 0.36 + w_mid * mid_rgb[1] * 0.32 + w_hi * hi_rgb[1] * 0.38 + l_shift;
+            b += w_sh * sh_rgb[2] * 0.36 + w_mid * mid_rgb[2] * 0.32 + w_hi * hi_rgb[2] * 0.38 + l_shift;
+        }
+
+        if do_hsl {
+            let rc = r.clamp(0.0, 1.0);
+            let gc = g.clamp(0.0, 1.0);
+            let bc = b.clamp(0.0, 1.0);
+            let (h, s, l) = rgb_to_hsl(rc, gc, bc);
+            if s > 0.015 {
+                let sat_ramp = (s / 0.10).min(1.0);
+                let mut dh = 0.0_f32;
+                let mut ds = 0.0_f32;
+                let mut dl = 0.0_f32;
+                for (bi, band) in adj.hsl.iter().enumerate() {
+                    if band.is_identity() {
+                        continue;
+                    }
+                    let w = hsl_band_weight(h, bi);
+                    if w > 0.0 {
+                        dh += w * band.hue;
+                        ds += w * band.saturation;
+                        dl += w * band.luminance;
+                    }
+                }
+                if dh.abs() > 1e-4 || ds.abs() > 1e-4 || dl.abs() > 1e-4 {
+                    let nh = (h + dh * 35.0 * sat_ramp).rem_euclid(360.0);
+                    let ns = (s * (1.0 + ds * sat_ramp)).clamp(0.0, 1.0);
+                    let nl = (l + dl * 0.28 * sat_ramp * s.sqrt()).clamp(0.0, 1.0);
+                    let (nr, ng, nb) = hsl_to_rgb(nh, ns, nl);
+                    r = nr;
+                    g = ng;
+                    b = nb;
+                }
+            }
+        }
+
+        if do_curves {
+            if let Some(lut) = &lut_l {
+                r = sample_lut(lut, r);
+                g = sample_lut(lut, g);
+                b = sample_lut(lut, b);
+            }
+            if let Some(lut) = &lut_r {
+                r = sample_lut(lut, r);
+            }
+            if let Some(lut) = &lut_g {
+                g = sample_lut(lut, g);
+            }
+            if let Some(lut) = &lut_b {
+                b = sample_lut(lut, b);
+            }
+        }
+
+        (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+    };
+
+    let row_bytes = width * channels;
+    let slice = &mut buf[..row_bytes * height];
+    let process_row = |(y, row): (usize, &mut [u8])| {
+        if let Some(mask) = color_mask {
+            let ny = (y as f32 + 0.5) * inv_h - 1.0;
+            for (x, px) in row.chunks_exact_mut(channels).enumerate() {
+                let nx = (x as f32 + 0.5) * inv_w - 1.0;
+                let m = mask.eval_at(nx, ny, cos_r, sin_r);
+                if m <= 1e-4 {
+                    continue;
+                }
+                let r0 = f32::from(px[0]) * (1.0 / 255.0);
+                let g0 = f32::from(px[1]) * (1.0 / 255.0);
+                let b0 = f32::from(px[2]) * (1.0 / 255.0);
+                let (rg, gg, bg) = grade_rgb(r0, g0, b0);
+                let r = r0 + (rg - r0) * m;
+                let g = g0 + (gg - g0) * m;
+                let b = b0 + (bg - b0) * m;
+                px[0] = (r * 255.0 + 0.5) as u8;
+                px[1] = (g * 255.0 + 0.5) as u8;
+                px[2] = (b * 255.0 + 0.5) as u8;
+            }
+        } else {
+            for px in row.chunks_exact_mut(channels) {
+                let r0 = f32::from(px[0]) * (1.0 / 255.0);
+                let g0 = f32::from(px[1]) * (1.0 / 255.0);
+                let b0 = f32::from(px[2]) * (1.0 / 255.0);
+                let (r, g, b) = grade_rgb(r0, g0, b0);
+                px[0] = (r * 255.0 + 0.5) as u8;
+                px[1] = (g * 255.0 + 0.5) as u8;
+                px[2] = (b * 255.0 + 0.5) as u8;
+            }
+        }
+    };
+
+    if slice.len() >= 128 * 1024 {
+        slice.par_chunks_exact_mut(row_bytes).enumerate().for_each(process_row);
     } else {
-        buf.chunks_exact_mut(channels).for_each(grade_pixel);
+        slice.chunks_exact_mut(row_bytes).enumerate().for_each(process_row);
     }
 }
 
-/// Alpha-composites `src` (`src_w x src_h`) onto `dst` (`dst_w x dst_h`) for RGB (`3`) or RGBA (`4`) buffers.
+/// Alpha-composites `src` (`src_w x src_h`) onto `dst` (`dst_w x dst_h`) for RGB (`3`) or RGBA (`4`) buffers,
+/// optionally cutting `src` by an `ImageMask` in `OpacityCut` mode.
 #[allow(clippy::too_many_arguments)]
 pub fn composite_layer_over(
     dst: &mut [u8],
@@ -394,6 +651,7 @@ pub fn composite_layer_over(
     pos_y: f32,
     opacity: f32,
     channels: usize,
+    opacity_mask: Option<ImageMask>,
 ) {
     if (channels != 3 && channels != 4)
         || dst_w == 0
@@ -405,11 +663,19 @@ pub fn composite_layer_over(
     {
         return;
     }
-    let alpha = (opacity.clamp(0.0, 1.0) * 256.0).round() as u16;
+    let op = opacity.clamp(0.0, 1.0);
+    let alpha = (op * 256.0).round() as u16;
     if alpha == 0 {
         return;
     }
-    if src_w == dst_w && src_h == dst_h && pos_x.abs() < 1e-4 && pos_y.abs() < 1e-4 {
+    let cut_mask = opacity_mask.filter(|m| m.is_opacity_cut()).map(ImageMask::clamped);
+
+    if cut_mask.is_none()
+        && src_w == dst_w
+        && src_h == dst_h
+        && pos_x.abs() < 1e-4
+        && pos_y.abs() < 1e-4
+    {
         if alpha >= 256 {
             dst[..dst_w * dst_h * channels].copy_from_slice(&src[..dst_w * dst_h * channels]);
             return;
@@ -440,6 +706,49 @@ pub fn composite_layer_over(
     }
     let copy_w = dst_x_end - dst_x_start;
     let src_x_start = (dst_x_start as isize - x0) as usize;
+
+    if let Some(mask) = cut_mask {
+        let rad = mask.rotation.to_radians();
+        let (cos_r, sin_r) = (rad.cos(), rad.sin());
+        let inv_sw = 2.0 / src_w as f32;
+        let inv_sh = 2.0 / src_h as f32;
+        for dy in dst_y_start..dst_y_end {
+            let sy = (dy as isize - y0) as usize;
+            let ny = (sy as f32 + 0.5) * inv_sh - 1.0;
+            let d_off = (dy * dst_w + dst_x_start) * channels;
+            let s_off = (sy * src_w + src_x_start) * channels;
+            let d_row = &mut dst[d_off..d_off + copy_w * channels];
+            let s_row = &src[s_off..s_off + copy_w * channels];
+            for (i, (d, s)) in d_row
+                .chunks_exact_mut(channels)
+                .zip(s_row.chunks_exact(channels))
+                .enumerate()
+            {
+                let sx = src_x_start + i;
+                let nx = (sx as f32 + 0.5) * inv_sw - 1.0;
+                let m = mask.eval_at(nx, ny, cos_r, sin_r);
+                let a = (op * m * 256.0).round() as u16;
+                if a == 0 {
+                    continue;
+                }
+                if a >= 256 {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                } else {
+                    let inv = 256 - a;
+                    for c in 0..3 {
+                        d[c] = ((u16::from(d[c]) * inv + u16::from(s[c]) * a + 128) >> 8) as u8;
+                    }
+                }
+                if channels == 4 {
+                    d[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+
     let inv = 256 - alpha;
     for dy in dst_y_start..dst_y_end {
         let sy = (dy as isize - y0) as usize;
@@ -573,7 +882,7 @@ mod tests {
         for px in ov.chunks_exact_mut(4) {
             px.copy_from_slice(&[220, 40, 160, 255]);
         }
-        composite_layer_over(&mut base, 40, 20, &ov, ov_w, ov_h, 1.0, -1.0, 0.5, 4);
+        composite_layer_over(&mut base, 40, 20, &ov, ov_w, ov_h, 1.0, -1.0, 0.5, 4, None);
 
         // Top-left (outside top-right PiP) remains base color
         assert_eq!(&base[0..4], &[20, 40, 60, 255]);
@@ -585,7 +894,7 @@ mod tests {
         // RGB full-frame blend
         let mut base_rgb = vec![100_u8; 4 * 4 * 3];
         let ov_rgb = vec![200_u8; 4 * 4 * 3];
-        composite_layer_over(&mut base_rgb, 4, 4, &ov_rgb, 4, 4, 0.0, 0.0, 0.5, 3);
+        composite_layer_over(&mut base_rgb, 4, 4, &ov_rgb, 4, 4, 0.0, 0.0, 0.5, 3, None);
         assert!((i16::from(base_rgb[0]) - 150).abs() <= 1);
     }
 
@@ -595,15 +904,17 @@ mod tests {
 
         // Identity is exact no-op
         let mut id_px = orig;
-        apply_image_adjustments(&mut id_px, 4, ImageAdjustments::default());
+        apply_image_adjustments(&mut id_px, 1, 1, 4, &ImageAdjustments::default());
         assert_eq!(id_px, orig);
 
         // Saturation -1.0 converts to grayscale while preserving alpha
         let mut bw = orig;
         apply_image_adjustments(
             &mut bw,
+            1,
+            1,
             4,
-            ImageAdjustments {
+            &ImageAdjustments {
                 saturation: -1.0,
                 ..ImageAdjustments::default()
             },
@@ -616,8 +927,10 @@ mod tests {
         let mut bright = orig;
         apply_image_adjustments(
             &mut bright,
+            1,
+            1,
             4,
-            ImageAdjustments {
+            &ImageAdjustments {
                 brightness: 0.5,
                 ..ImageAdjustments::default()
             },
@@ -628,12 +941,103 @@ mod tests {
         let mut warm = [120_u8, 120, 120];
         apply_image_adjustments(
             &mut warm,
+            1,
+            1,
             3,
-            ImageAdjustments {
+            &ImageAdjustments {
                 temperature: 0.8,
                 ..ImageAdjustments::default()
             },
         );
         assert!(warm[0] > 120 && warm[2] < 120);
+
+        // Tint shifts green (-) vs magenta (+)
+        let mut magenta = [120_u8, 120, 120];
+        apply_image_adjustments(
+            &mut magenta,
+            1,
+            1,
+            3,
+            &ImageAdjustments {
+                tint: 0.8,
+                ..ImageAdjustments::default()
+            },
+        );
+        assert!(magenta[0] > 120 && magenta[2] > 120 && magenta[1] < 120);
+    }
+
+    #[test]
+    fn color_grading_hsl_curves_wheels_and_masks_work() {
+        use crate::timeline::{ColorCurves, ColorWheel, ColorWheels, HslBand, MaskMode, MaskShape};
+
+        // 1. HSL: boosting saturation on red band leaves blue pixel untouched while desaturating red pixel
+        let mut adj_hsl = ImageAdjustments::default();
+        adj_hsl.hsl[0] = HslBand {
+            hue: 0.0,
+            saturation: -1.0,
+            luminance: 0.0,
+        };
+        let mut red_px = [220_u8, 40, 40];
+        let mut blue_px = [40_u8, 40, 220];
+        apply_image_adjustments(&mut red_px, 1, 1, 3, &adj_hsl);
+        apply_image_adjustments(&mut blue_px, 1, 1, 3, &adj_hsl);
+        assert!((i16::from(red_px[0]) - i16::from(red_px[1])).abs() <= 2);
+        assert_eq!(blue_px, [40, 40, 220]);
+
+        // 2. Curves: lifting midtone on luma raises mid-gray while keeping black/white anchored
+        let mut adj_curve = ImageAdjustments::default();
+        adj_curve.curves = ColorCurves {
+            luma: vec![[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]],
+            ..ColorCurves::default()
+        };
+        let mut mid = [128_u8, 128, 128];
+        apply_image_adjustments(&mut mid, 1, 1, 3, &adj_curve);
+        assert!(mid[0] > 175 && mid[1] > 175 && mid[2] > 175);
+
+        // 3. Color wheels: pushing midtones toward +x (red) shifts gray warmer red
+        let mut adj_wheel = ImageAdjustments::default();
+        adj_wheel.wheels = ColorWheels {
+            midtones: ColorWheel {
+                x: 0.9,
+                y: 0.0,
+                luma: 0.0,
+            },
+            ..ColorWheels::default()
+        };
+        let mut gray = [128_u8, 128, 128];
+        apply_image_adjustments(&mut gray, 1, 1, 3, &adj_wheel);
+        assert!(gray[0] > gray[1] && gray[0] > gray[2]);
+
+        // 4. Color mask: Circle at center only grades center pixel, leaving corner unchanged
+        let mut img = vec![120_u8; 16 * 16 * 3];
+        let mut adj_mask = ImageAdjustments {
+            brightness: 0.8,
+            ..ImageAdjustments::default()
+        };
+        adj_mask.mask = ImageMask {
+            shape: MaskShape::Circle,
+            mode: MaskMode::ColorOnly,
+            center_x: 0.0,
+            center_y: 0.0,
+            width: 0.5,
+            height: 0.5,
+            rotation: 0.0,
+            feather: 0.02,
+            invert: false,
+        };
+        apply_image_adjustments(&mut img, 16, 16, 3, &adj_mask);
+        let corner = &img[0..3];
+        let center = &img[(8 * 16 + 8) * 3..(8 * 16 + 8) * 3 + 3];
+        assert_eq!(corner, &[120, 120, 120]);
+        assert!(center[0] > 180);
+
+        // 5. OpacityCut mask: composites center from overlay while preserving corner of base
+        let mut base = vec![30_u8; 16 * 16 * 3];
+        let ov = vec![230_u8; 16 * 16 * 3];
+        let mut cut = adj_mask.mask;
+        cut.mode = MaskMode::OpacityCut;
+        composite_layer_over(&mut base, 16, 16, &ov, 16, 16, 0.0, 0.0, 1.0, 3, Some(cut));
+        assert_eq!(&base[0..3], &[30, 30, 30]);
+        assert!(base[(8 * 16 + 8) * 3] > 210);
     }
 }

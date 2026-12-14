@@ -4,15 +4,404 @@ use crate::{motion::Stabilization, projection::Camera};
 
 pub const MIN_CLIP_DURATION: f64 = 0.1;
 
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct HslBand {
+    pub hue: f32,
+    pub saturation: f32,
+    pub luminance: f32,
+}
+
+impl HslBand {
+    pub fn is_identity(self) -> bool {
+        self.hue.abs() < 1e-4 && self.saturation.abs() < 1e-4 && self.luminance.abs() < 1e-4
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            hue: self.hue.clamp(-1.0, 1.0),
+            saturation: self.saturation.clamp(-1.0, 1.0),
+            luminance: self.luminance.clamp(-1.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct ColorWheel {
+    pub x: f32,
+    pub y: f32,
+    pub luma: f32,
+}
+
+impl ColorWheel {
+    pub fn is_identity(self) -> bool {
+        self.x.abs() < 1e-4 && self.y.abs() < 1e-4 && self.luma.abs() < 1e-4
+    }
+
+    pub fn clamped(self) -> Self {
+        let len = (self.x * self.x + self.y * self.y).sqrt();
+        let (x, y) = if len > 1.0 {
+            (self.x / len, self.y / len)
+        } else {
+            (self.x, self.y)
+        };
+        Self {
+            x,
+            y,
+            luma: self.luma.clamp(-1.0, 1.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Default)]
+pub struct ColorWheels {
+    pub shadows: ColorWheel,
+    pub midtones: ColorWheel,
+    pub highlights: ColorWheel,
+}
+
+impl ColorWheels {
+    pub fn is_identity(self) -> bool {
+        self.shadows.is_identity() && self.midtones.is_identity() && self.highlights.is_identity()
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            shadows: self.shadows.clamped(),
+            midtones: self.midtones.clamped(),
+            highlights: self.highlights.clamped(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ColorCurves {
+    pub luma: Vec<[f32; 2]>,
+    pub red: Vec<[f32; 2]>,
+    pub green: Vec<[f32; 2]>,
+    pub blue: Vec<[f32; 2]>,
+}
+
+impl Default for ColorCurves {
+    fn default() -> Self {
+        Self {
+            luma: Self::identity_points(),
+            red: Self::identity_points(),
+            green: Self::identity_points(),
+            blue: Self::identity_points(),
+        }
+    }
+}
+
+impl ColorCurves {
+    pub fn identity_points() -> Vec<[f32; 2]> {
+        vec![[0.0, 0.0], [1.0, 1.0]]
+    }
+
+    pub fn channel_is_identity(pts: &[[f32; 2]]) -> bool {
+        if pts.is_empty() {
+            return true;
+        }
+        pts.iter().all(|&[x, y]| (x - y).abs() < 1e-3)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        Self::channel_is_identity(&self.luma)
+            && Self::channel_is_identity(&self.red)
+            && Self::channel_is_identity(&self.green)
+            && Self::channel_is_identity(&self.blue)
+    }
+
+    pub fn sanitize_channel(pts: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut out: Vec<[f32; 2]> = pts
+            .iter()
+            .filter(|p| p[0].is_finite() && p[1].is_finite())
+            .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+            .collect();
+        out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let mut dedup: Vec<[f32; 2]> = Vec::with_capacity(out.len().max(2));
+        for p in out {
+            if let Some(last) = dedup.last_mut() {
+                if (p[0] - last[0]).abs() < 0.015 {
+                    *last = p;
+                    continue;
+                }
+            }
+            dedup.push(p);
+        }
+        if dedup.len() < 2 {
+            return Self::identity_points();
+        }
+        if dedup.first().is_some_and(|p| p[0] > 0.02) {
+            dedup.insert(0, [0.0, 0.0]);
+        } else if let Some(first) = dedup.first_mut() {
+            first[0] = 0.0;
+        }
+        if dedup.last().is_some_and(|p| p[0] < 0.98) {
+            dedup.push([1.0, 1.0]);
+        } else if let Some(last) = dedup.last_mut() {
+            last[0] = 1.0;
+        }
+        dedup
+    }
+
+    pub fn clamped(&self) -> Self {
+        Self {
+            luma: Self::sanitize_channel(&self.luma),
+            red: Self::sanitize_channel(&self.red),
+            green: Self::sanitize_channel(&self.green),
+            blue: Self::sanitize_channel(&self.blue),
+        }
+    }
+
+    pub fn channel(&self, idx: usize) -> &Vec<[f32; 2]> {
+        match idx {
+            1 => &self.red,
+            2 => &self.green,
+            3 => &self.blue,
+            _ => &self.luma,
+        }
+    }
+
+    pub fn channel_mut(&mut self, idx: usize) -> &mut Vec<[f32; 2]> {
+        match idx {
+            1 => &mut self.red,
+            2 => &mut self.green,
+            3 => &mut self.blue,
+            _ => &mut self.luma,
+        }
+    }
+
+    /// Builds a smooth monotone cubic Hermite (Fritsch-Carlson) 256-entry LUT.
+    pub fn build_lut(pts: &[[f32; 2]]) -> [f32; 256] {
+        let mut lut = [0.0_f32; 256];
+        let clean = Self::sanitize_channel(pts);
+        let n = clean.len();
+        if Self::channel_is_identity(&clean) {
+            for (i, v) in lut.iter_mut().enumerate() {
+                *v = i as f32 / 255.0;
+            }
+            return lut;
+        }
+        let mut h = vec![0.0_f32; n - 1];
+        let mut d = vec![0.0_f32; n - 1];
+        for i in 0..n - 1 {
+            h[i] = (clean[i + 1][0] - clean[i][0]).max(1e-5);
+            d[i] = (clean[i + 1][1] - clean[i][1]) / h[i];
+        }
+        let mut m = vec![0.0_f32; n];
+        m[0] = d[0];
+        m[n - 1] = d[n - 2];
+        for i in 1..n - 1 {
+            if d[i - 1] * d[i] <= 0.0 {
+                m[i] = 0.0;
+            } else {
+                m[i] = 0.5 * (d[i - 1] + d[i]);
+            }
+        }
+        for i in 0..n - 1 {
+            if d[i].abs() < 1e-6 {
+                m[i] = 0.0;
+                m[i + 1] = 0.0;
+            } else {
+                let a = m[i] / d[i];
+                let b = m[i + 1] / d[i];
+                let s = a * a + b * b;
+                if s > 9.0 {
+                    let tau = 3.0 / s.sqrt();
+                    m[i] = tau * a * d[i];
+                    m[i + 1] = tau * b * d[i];
+                }
+            }
+        }
+        let mut seg = 0_usize;
+        for (i, out) in lut.iter_mut().enumerate() {
+            let x = i as f32 / 255.0;
+            while seg + 1 < n - 1 && x > clean[seg + 1][0] {
+                seg += 1;
+            }
+            let x0 = clean[seg][0];
+            let y0 = clean[seg][1];
+            let y1 = clean[seg + 1][1];
+            let span = h[seg];
+            let t = ((x - x0) / span).clamp(0.0, 1.0);
+            let t2 = t * t;
+            let t3 = t2 * t;
+            let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+            let h10 = t3 - 2.0 * t2 + t;
+            let h01 = -2.0 * t3 + 3.0 * t2;
+            let h11 = t3 - t2;
+            *out = (h00 * y0 + h10 * span * m[seg] + h01 * y1 + h11 * span * m[seg + 1])
+                .clamp(0.0, 1.0);
+        }
+        lut
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaskShape {
+    #[default]
+    None,
+    Circle,
+    Rectangle,
+    Linear,
+}
+
+impl MaskShape {
+    pub fn to_id(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Circle => 1,
+            Self::Rectangle => 2,
+            Self::Linear => 3,
+        }
+    }
+
+    pub fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::Circle,
+            2 => Self::Rectangle,
+            3 => Self::Linear,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaskMode {
+    /// Applies color/light/HSL/curves/wheels selectively inside (or outside) the mask.
+    #[default]
+    ColorOnly,
+    /// Masks the clip opacity so lower timeline tracks show through.
+    OpacityCut,
+}
+
+impl MaskMode {
+    pub fn to_id(self) -> u8 {
+        match self {
+            Self::ColorOnly => 0,
+            Self::OpacityCut => 1,
+        }
+    }
+
+    pub fn from_id(id: u8) -> Self {
+        match id {
+            1 => Self::OpacityCut,
+            _ => Self::ColorOnly,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
+pub struct ImageMask {
+    pub shape: MaskShape,
+    pub mode: MaskMode,
+    pub center_x: f32,
+    pub center_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rotation: f32,
+    pub feather: f32,
+    pub invert: bool,
+}
+
+impl Default for ImageMask {
+    fn default() -> Self {
+        Self {
+            shape: MaskShape::None,
+            mode: MaskMode::ColorOnly,
+            center_x: 0.0,
+            center_y: 0.0,
+            width: 0.55,
+            height: 0.55,
+            rotation: 0.0,
+            feather: 0.12,
+            invert: false,
+        }
+    }
+}
+
+impl ImageMask {
+    pub fn is_active(self) -> bool {
+        self.shape != MaskShape::None
+    }
+
+    pub fn is_color_mask(self) -> bool {
+        self.shape != MaskShape::None && self.mode == MaskMode::ColorOnly
+    }
+
+    pub fn is_opacity_cut(self) -> bool {
+        self.shape != MaskShape::None && self.mode == MaskMode::OpacityCut
+    }
+
+    pub fn clamped(self) -> Self {
+        Self {
+            shape: self.shape,
+            mode: self.mode,
+            center_x: self.center_x.clamp(-1.0, 1.0),
+            center_y: self.center_y.clamp(-1.0, 1.0),
+            width: self.width.clamp(0.05, 1.6),
+            height: self.height.clamp(0.05, 1.6),
+            rotation: self.rotation.clamp(-180.0, 180.0),
+            feather: self.feather.clamp(0.0, 1.0),
+            invert: self.invert,
+        }
+    }
+
+    /// Evaluates mask coverage in `[0.0, 1.0]` for normalized frame coordinates `nx, ny in [-1.0, 1.0]`.
+    #[inline]
+    pub fn eval_at(self, nx: f32, ny: f32, cos_r: f32, sin_r: f32) -> f32 {
+        if self.shape == MaskShape::None {
+            return 1.0;
+        }
+        let dx = nx - self.center_x;
+        let dy = ny - self.center_y;
+        let rx = dx * cos_r + dy * sin_r;
+        let ry = -dx * sin_r + dy * cos_r;
+        let half_w = (self.width * 0.5).max(0.025);
+        let half_h = (self.height * 0.5).max(0.025);
+        let f = self.feather.max(0.002);
+
+        let raw = match self.shape {
+            MaskShape::None => 1.0,
+            MaskShape::Circle => {
+                let d = ((rx / half_w).powi(2) + (ry / half_h).powi(2)).sqrt();
+                let edge0 = (1.0 - f).max(0.0);
+                let edge1 = 1.0 + f;
+                let t = ((edge1 - d) / (edge1 - edge0).max(1e-4)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }
+            MaskShape::Rectangle => {
+                let qx = rx.abs() - half_w;
+                let qy = ry.abs() - half_h;
+                let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0);
+                let fw = f * 0.65;
+                let t = ((fw - dist) / (2.0 * fw).max(1e-4)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }
+            MaskShape::Linear => {
+                let fw = (f * 0.85).max(0.003);
+                let t = ((fw - ry) / (2.0 * fw)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            }
+        };
+        if self.invert { 1.0 - raw } else { raw }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ImageAdjustments {
     pub brightness: f32,
     pub contrast: f32,
     pub saturation: f32,
     pub exposure: f32,
     pub temperature: f32,
+    pub tint: f32,
     pub highlights: f32,
     pub shadows: f32,
+    pub hsl: [HslBand; 8],
+    pub curves: ColorCurves,
+    pub wheels: ColorWheels,
+    pub mask: ImageMask,
 }
 
 impl Default for ImageAdjustments {
@@ -23,32 +412,58 @@ impl Default for ImageAdjustments {
             saturation: 0.0,
             exposure: 0.0,
             temperature: 0.0,
+            tint: 0.0,
             highlights: 0.0,
             shadows: 0.0,
+            hsl: [HslBand::default(); 8],
+            curves: ColorCurves::default(),
+            wheels: ColorWheels::default(),
+            mask: ImageMask::default(),
         }
     }
 }
 
 impl ImageAdjustments {
-    pub fn is_identity(self) -> bool {
+    pub fn basic_is_identity(&self) -> bool {
         self.brightness.abs() < 1e-4
             && self.contrast.abs() < 1e-4
             && self.saturation.abs() < 1e-4
             && self.exposure.abs() < 1e-4
             && self.temperature.abs() < 1e-4
+            && self.tint.abs() < 1e-4
             && self.highlights.abs() < 1e-4
             && self.shadows.abs() < 1e-4
     }
 
-    pub fn clamped(self) -> Self {
+    pub fn hsl_is_identity(&self) -> bool {
+        self.hsl.iter().all(|b| b.is_identity())
+    }
+
+    pub fn color_grading_is_identity(&self) -> bool {
+        self.basic_is_identity()
+            && self.hsl_is_identity()
+            && self.curves.is_identity()
+            && self.wheels.is_identity()
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.color_grading_is_identity() && !self.mask.is_active()
+    }
+
+    pub fn clamped(&self) -> Self {
         Self {
             brightness: self.brightness.clamp(-1.0, 1.0),
             contrast: self.contrast.clamp(-1.0, 1.0),
             saturation: self.saturation.clamp(-1.0, 1.0),
             exposure: self.exposure.clamp(-2.0, 2.0),
             temperature: self.temperature.clamp(-1.0, 1.0),
+            tint: self.tint.clamp(-1.0, 1.0),
             highlights: self.highlights.clamp(-1.0, 1.0),
             shadows: self.shadows.clamp(-1.0, 1.0),
+            hsl: self.hsl.map(HslBand::clamped),
+            curves: self.curves.clamped(),
+            wheels: self.wheels.clamped(),
+            mask: self.mask.clamped(),
         }
     }
 }
@@ -131,7 +546,9 @@ impl TimelineClip {
     }
 
     pub fn is_opaque_fullscreen(&self) -> bool {
-        self.edits.opacity >= 0.995 && self.edits.scale >= 0.995
+        self.edits.opacity >= 0.995
+            && self.edits.scale >= 0.995
+            && !self.edits.image.mask.is_opacity_cut()
     }
 
     pub fn trim_left_to(&mut self, new_timeline_start: f64) {

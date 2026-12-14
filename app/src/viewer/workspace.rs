@@ -2220,10 +2220,12 @@ impl Viewer {
     }
 
     fn image_controls(&mut self, ui: &mut Ui) {
+        use crate::timeline::{ColorCurves, ColorWheel, ColorWheels, HslBand, ImageAdjustments, ImageMask, MaskMode, MaskShape};
+
         let Some(cid) = self.current_clip().or_else(|| self.playhead_clip()).map(|c| c.id) else {
             inspector_card(ui, "Imagen", None, |ui| {
                 ui.label(
-                    RichText::new("Selecciona un clip para ajustar opacidad, brillo, contraste y color.")
+                    RichText::new("Selecciona un clip para ajustar color, HSL, curvas, círculo cromático y máscaras.")
                         .size(11.5)
                         .color(MUTED),
                 );
@@ -2234,108 +2236,675 @@ impl Viewer {
             return;
         };
         let mut opacity = clip.edits.opacity;
-        let mut img = clip.edits.image;
+        let mut img = clip.edits.image.clone();
         let orig_opacity = opacity;
-        let orig_img = img;
+        let orig_img = img.clone();
 
-        let op_badge = format!("{}%", (opacity * 100.0).round() as i32);
-        inspector_card(ui, "Opacidad del vídeo", Some(&op_badge), |ui| {
-            let mut op_pct = (opacity * 100.0).round() as i32;
-            if thin_glow_slider_i32(
-                ui,
-                "img-opacity",
-                &mut op_pct,
-                0..=100,
-                "%",
-                None,
-                true,
-                "Transparencia del vídeo (permite mezclar pistas superpuestas)",
-            ) {
-                opacity = (op_pct as f32 / 100.0).clamp(0.0, 1.0);
-            }
-            ui.add_space(4.0);
-            let presets = [100_i32, 75, 50, 25, 0];
-            let active_idx = presets
-                .iter()
-                .position(|&p| (opacity - p as f32 / 100.0).abs() < 0.015)
-                .unwrap_or(usize::MAX);
-            if let Some(chosen) =
-                clean_segmented_row(ui, &["100%", "75%", "50%", "25%", "0%"], active_idx, false)
-            {
-                opacity = presets[chosen] as f32 / 100.0;
-            }
-        });
+        // 3 sub-sections inside Imagen: Básico | Color | Máscara
+        if let Some(sub) = clean_segmented_row(ui, &["Básico", "Color", "Máscara"], self.image_subtab, true) {
+            self.image_subtab = sub;
+        }
+        ui.add_space(6.0);
 
-        inspector_card(ui, "Color y luz", None, |ui| {
-            let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
-                ui.label(RichText::new(label).size(11.5).color(MUTED));
-                let mut pct = (*val / scale * 100.0).round() as i32;
-                if thin_glow_slider_i32(ui, ("img-adj", label), &mut pct, -100..=100, "", Some(0), true, tip) {
-                    *val = (pct as f32 / 100.0 * scale).clamp(-scale, scale);
+        match self.image_subtab {
+            0 => {
+                // ---- BÁSICO ----
+                inspector_card(ui, "Color", None, |ui| {
+                    let mut temp_pct = (img.temperature * 100.0).round() as i32;
+                    if color_gradient_slider(
+                        ui,
+                        "img-grad-temp",
+                        "Temp",
+                        &mut temp_pct,
+                        -100..=100,
+                        &[
+                            (0.0, Color32::from_rgb(0, 74, 255)),
+                            (0.5, Color32::from_rgb(138, 146, 158)),
+                            (1.0, Color32::from_rgb(255, 234, 0)),
+                        ],
+                        "Temperatura de color: frío azul (-100) a cálido amarillo (+100) · Doble clic para restablecer",
+                    ) {
+                        img.temperature = (temp_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                    }
+                    ui.add_space(5.0);
+
+                    let mut tint_pct = (img.tint * 100.0).round() as i32;
+                    if color_gradient_slider(
+                        ui,
+                        "img-grad-tint",
+                        "Tinte",
+                        &mut tint_pct,
+                        -100..=100,
+                        &[
+                            (0.0, Color32::from_rgb(0, 190, 20)),
+                            (0.5, Color32::from_rgb(142, 136, 148)),
+                            (1.0, Color32::from_rgb(228, 0, 255)),
+                        ],
+                        "Tinte verde (-100) a magenta (+100) · Doble clic para restablecer",
+                    ) {
+                        img.tint = (tint_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                    }
+                    ui.add_space(5.0);
+
+                    let mut sat_pct = (img.saturation * 100.0).round() as i32;
+                    if color_gradient_slider(
+                        ui,
+                        "img-grad-sat",
+                        "Saturación",
+                        &mut sat_pct,
+                        -100..=100,
+                        &[
+                            (0.0, Color32::from_rgb(66, 68, 74)),
+                            (0.5, Color32::from_rgb(154, 48, 48)),
+                            (1.0, Color32::from_rgb(255, 18, 18)),
+                        ],
+                        "Intensidad de color (-100 = blanco y negro) · Doble clic para restablecer",
+                    ) {
+                        img.saturation = (sat_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                    }
+                });
+
+                inspector_card(ui, "Luz", None, |ui| {
+                    let pct_slider = |ui: &mut Ui, label: &str, val: &mut f32, scale: f32, tip: &str| {
+                        ui.label(RichText::new(label).size(11.5).color(MUTED));
+                        let mut pct = (*val / scale * 100.0).round() as i32;
+                        if thin_glow_slider_i32(ui, ("img-adj", label), &mut pct, -100..=100, "", Some(0), true, tip) {
+                            *val = (pct as f32 / 100.0 * scale).clamp(-scale, scale);
+                        }
+                        ui.add_space(3.0);
+                    };
+
+                    pct_slider(
+                        ui,
+                        "Exposición",
+                        &mut img.exposure,
+                        2.0,
+                        "Compensación de exposición en pasos de luz (-2 EV a +2 EV)",
+                    );
+                    pct_slider(
+                        ui,
+                        "Brillo",
+                        &mut img.brightness,
+                        1.0,
+                        "Luminosidad general de la imagen",
+                    );
+                    pct_slider(
+                        ui,
+                        "Contraste",
+                        &mut img.contrast,
+                        1.0,
+                        "Diferencia entre tonos claros y oscuros",
+                    );
+                    pct_slider(
+                        ui,
+                        "Luces",
+                        &mut img.highlights,
+                        1.0,
+                        "Recupera o realza las zonas más brillantes",
+                    );
+                    pct_slider(
+                        ui,
+                        "Sombras",
+                        &mut img.shadows,
+                        1.0,
+                        "Levanta o profundiza las zonas oscuras",
+                    );
+                });
+
+                let op_badge = format!("{}%", (opacity * 100.0).round() as i32);
+                inspector_card(ui, "Opacidad del vídeo", Some(&op_badge), |ui| {
+                    let mut op_pct = (opacity * 100.0).round() as i32;
+                    if thin_glow_slider_i32(
+                        ui,
+                        "img-opacity",
+                        &mut op_pct,
+                        0..=100,
+                        "%",
+                        None,
+                        true,
+                        "Transparencia del vídeo (permite mezclar pistas superpuestas)",
+                    ) {
+                        opacity = (op_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    }
+                    ui.add_space(4.0);
+                    let presets = [100_i32, 75, 50, 25, 0];
+                    let active_idx = presets
+                        .iter()
+                        .position(|&p| (opacity - p as f32 / 100.0).abs() < 0.015)
+                        .unwrap_or(usize::MAX);
+                    if let Some(chosen) =
+                        clean_segmented_row(ui, &["100%", "75%", "50%", "25%", "0%"], active_idx, false)
+                    {
+                        opacity = presets[chosen] as f32 / 100.0;
+                    }
+                });
+
+                let basic_mod = !img.basic_is_identity() || (opacity - 1.0).abs() > 1e-3;
+                let any_mod = !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
+                let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add_enabled(
+                            basic_mod,
+                            egui::Button::new(RichText::new("Restablecer básico").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .clicked()
+                    {
+                        opacity = 1.0;
+                        img.brightness = 0.0;
+                        img.contrast = 0.0;
+                        img.saturation = 0.0;
+                        img.exposure = 0.0;
+                        img.temperature = 0.0;
+                        img.tint = 0.0;
+                        img.highlights = 0.0;
+                        img.shadows = 0.0;
+                    }
+                    if ui
+                        .add_enabled(
+                            any_mod,
+                            egui::Button::new(RichText::new("Restablecer todo").size(11.0))
+                                .min_size(egui::vec2(half_w, 25.0)),
+                        )
+                        .on_hover_text("Restablece básico, HSL, curvas, círculo cromático, máscara y opacidad")
+                        .clicked()
+                    {
+                        opacity = 1.0;
+                        img = ImageAdjustments::default();
+                    }
+                });
+            }
+            1 => {
+                // ---- COLOR GRADING PRO: HSL | Curvas | Círculo cromático ----
+                if let Some(tool) =
+                    clean_segmented_row(ui, &["HSL", "Curvas", "Círculo"], self.color_subtool, false)
+                {
+                    self.color_subtool = tool;
                 }
-                ui.add_space(3.0);
-            };
+                ui.add_space(6.0);
 
-            pct_slider(
-                ui,
-                "Exposición",
-                &mut img.exposure,
-                2.0,
-                "Compensación de exposición en pasos de luz (-2 EV a +2 EV)",
-            );
-            pct_slider(
-                ui,
-                "Brillo",
-                &mut img.brightness,
-                1.0,
-                "Luminosidad general de la imagen",
-            );
-            pct_slider(
-                ui,
-                "Contraste",
-                &mut img.contrast,
-                1.0,
-                "Diferencia entre tonos claros y oscuros",
-            );
-            pct_slider(
-                ui,
-                "Saturación",
-                &mut img.saturation,
-                1.0,
-                "Intensidad de color (-100 = blanco y negro)",
-            );
-            pct_slider(
-                ui,
-                "Temperatura",
-                &mut img.temperature,
-                1.0,
-                "Balance frío (negativo) o cálido (positivo)",
-            );
-            pct_slider(
-                ui,
-                "Luces",
-                &mut img.highlights,
-                1.0,
-                "Recupera o realza las zonas más brillantes",
-            );
-            pct_slider(
-                ui,
-                "Sombras",
-                &mut img.shadows,
-                1.0,
-                "Levanta o profundiza las zonas oscuras",
-            );
+                match self.color_subtool {
+                    0 => {
+                        // HSL (8 bandas de color)
+                        const BAND_NAMES: [&str; 8] = [
+                            "Rojo", "Naranja", "Amarillo", "Verde", "Cian", "Azul", "Púrpura", "Magenta",
+                        ];
+                        let bi = self.hsl_band.min(7);
+                        let badge = BAND_NAMES[bi];
+                        inspector_card(ui, "HSL por color", Some(badge), |ui| {
+                            hsl_swatch_row(ui, &mut self.hsl_band, &img.hsl);
+                            ui.add_space(8.0);
+                            let bi = self.hsl_band.min(7);
+                            let center_h = crate::backend::HSL_BAND_CENTERS[bi];
+                            let prev_h = crate::backend::HSL_BAND_CENTERS[(bi + 7) % 8];
+                            let next_h = crate::backend::HSL_BAND_CENTERS[(bi + 1) % 8];
+                            let col_from_h = |h: f32, s: f32, v: f32| -> Color32 {
+                                let [r, g, b] = crate::backend::hsv_to_rgb(h, s, v);
+                                Color32::from_rgb(
+                                    (r * 255.0).round() as u8,
+                                    (g * 255.0).round() as u8,
+                                    (b * 255.0).round() as u8,
+                                )
+                            };
+                            let c_prev = col_from_h(prev_h, 0.92, 0.96);
+                            let c_mid = col_from_h(center_h, 0.95, 0.98);
+                            let c_next = col_from_h(next_h, 0.92, 0.96);
 
-            ui.add_space(3.0);
-            let is_modified = !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
-            if clean_action_button(ui, is_modified, "Restablecer imagen", true)
-                .on_hover_text("Devuelve opacidad (100%) y todos los ajustes de color a 0")
-                .clicked()
-            {
-                opacity = 1.0;
-                img = crate::timeline::ImageAdjustments::default();
+                            let band = &mut img.hsl[bi];
+                            let mut h_pct = (band.hue * 100.0).round() as i32;
+                            if color_gradient_slider(
+                                ui,
+                                ("hsl-h", bi),
+                                "Tono",
+                                &mut h_pct,
+                                -100..=100,
+                                &[(0.0, c_prev), (0.5, c_mid), (1.0, c_next)],
+                                "Desplaza el matiz de la banda de color seleccionada",
+                            ) {
+                                band.hue = (h_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                            }
+                            ui.add_space(5.0);
+
+                            let mut s_pct = (band.saturation * 100.0).round() as i32;
+                            if color_gradient_slider(
+                                ui,
+                                ("hsl-s", bi),
+                                "Saturación",
+                                &mut s_pct,
+                                -100..=100,
+                                &[
+                                    (0.0, Color32::from_rgb(76, 80, 88)),
+                                    (0.5, col_from_h(center_h, 0.50, 0.72)),
+                                    (1.0, c_mid),
+                                ],
+                                "Aumenta o reduce la viveza de esta banda de color",
+                            ) {
+                                band.saturation = (s_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                            }
+                            ui.add_space(5.0);
+
+                            let mut l_pct = (band.luminance * 100.0).round() as i32;
+                            if color_gradient_slider(
+                                ui,
+                                ("hsl-l", bi),
+                                "Luminosidad",
+                                &mut l_pct,
+                                -100..=100,
+                                &[
+                                    (0.0, Color32::from_rgb(24, 26, 30)),
+                                    (0.5, c_mid),
+                                    (1.0, Color32::from_rgb(244, 246, 252)),
+                                ],
+                                "Oscurece o aclara los píxeles de esta banda de color",
+                            ) {
+                                band.luminance = (l_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                            }
+
+                            ui.add_space(8.0);
+                            let band_mod = !img.hsl[bi].is_identity();
+                            let hsl_mod = !img.hsl_is_identity();
+                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_enabled(
+                                        band_mod,
+                                        egui::Button::new(RichText::new("Restablecer color").size(11.0))
+                                            .min_size(egui::vec2(half_w, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    img.hsl[bi] = HslBand::default();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        hsl_mod,
+                                        egui::Button::new(RichText::new("Restablecer HSL").size(11.0))
+                                            .min_size(egui::vec2(half_w, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    img.hsl = [HslBand::default(); 8];
+                                }
+                            });
+                        });
+                    }
+                    1 => {
+                        // Curvas de tono (RGB, Rojo, Verde, Azul)
+                        const CH_LABELS: [&str; 4] = ["RGB", "Rojo", "Verde", "Azul"];
+                        let ch = self.curve_channel.min(3);
+                        let pts_badge = format!("{} pts", img.curves.channel(ch).len());
+                        inspector_card(ui, "Curvas de tono", Some(&pts_badge), |ui| {
+                            if let Some(c) = clean_segmented_row(ui, &CH_LABELS, ch, false) {
+                                self.curve_channel = c;
+                            }
+                            let ch = self.curve_channel.min(3);
+                            ui.add_space(8.0);
+                            tone_curve_editor(ui, &mut img.curves, ch);
+                            ui.add_space(5.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new("Clic para añadir punto · Arrastra para curvar · Clic der. o doble clic para quitar")
+                                        .size(10.0)
+                                        .color(MUTED),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                            let ch_mod = !ColorCurves::channel_is_identity(img.curves.channel(ch));
+                            let all_mod = !img.curves.is_identity();
+                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_enabled(
+                                        ch_mod,
+                                        egui::Button::new(RichText::new("Restablecer canal").size(11.0))
+                                            .min_size(egui::vec2(half_w, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    *img.curves.channel_mut(ch) = ColorCurves::identity_points();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        all_mod,
+                                        egui::Button::new(RichText::new("Restablecer curvas").size(11.0))
+                                            .min_size(egui::vec2(half_w, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    img.curves = ColorCurves::default();
+                                }
+                            });
+                        });
+                    }
+                    _ => {
+                        // Círculo cromático (Sombras / Medios / Luces)
+                        const WHEEL_NAMES: [&str; 3] = ["Sombras", "Medios", "Luces"];
+                        let wi = self.wheel_channel.min(2);
+                        inspector_card(ui, "Círculo cromático", Some(WHEEL_NAMES[wi]), |ui| {
+                            if let Some(chosen) =
+                                clean_segmented_row(ui, &WHEEL_NAMES, wi, false)
+                            {
+                                self.wheel_channel = chosen;
+                            }
+                            let wi = self.wheel_channel.min(2);
+                            ui.add_space(8.0);
+
+                            // Mini overview dots for all 3 wheels
+                            let wheels_preview = [
+                                ("Sombras", img.wheels.shadows),
+                                ("Medios", img.wheels.midtones),
+                                ("Luces", img.wheels.highlights),
+                            ];
+                            ui.horizontal(|ui| {
+                                let w = ((ui.available_width() - 12.0) / 3.0).max(56.0);
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for (idx, (lbl, wh)) in wheels_preview.iter().enumerate() {
+                                    let active = idx == wi;
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    let p = ui.painter();
+                                    p.rect_filled(
+                                        rect,
+                                        5.0,
+                                        if active {
+                                            Color32::from_rgb(32, 36, 45)
+                                        } else {
+                                            Color32::from_rgb(20, 22, 28)
+                                        },
+                                    );
+                                    let mag = (wh.x * wh.x + wh.y * wh.y).sqrt().min(1.0);
+                                    let dot_col = if mag < 0.02 {
+                                        Color32::from_rgb(132, 138, 150)
+                                    } else {
+                                        let hue = (-wh.y).atan2(wh.x).to_degrees().rem_euclid(360.0);
+                                        let [r, g, b] = crate::backend::hsv_to_rgb(hue, mag.powf(0.65), 1.0);
+                                        Color32::from_rgb(
+                                            (r * 255.0).round() as u8,
+                                            (g * 255.0).round() as u8,
+                                            (b * 255.0).round() as u8,
+                                        )
+                                    };
+                                    p.circle_filled(
+                                        egui::pos2(rect.left() + 10.0, rect.center().y),
+                                        4.0,
+                                        dot_col,
+                                    );
+                                    p.text(
+                                        egui::pos2(rect.left() + 19.0, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        *lbl,
+                                        FontId::proportional(10.5),
+                                        if active { INK } else { MUTED },
+                                    );
+                                    if resp.clicked() {
+                                        self.wheel_channel = idx;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            let mut wheel = match wi {
+                                0 => img.wheels.shadows,
+                                1 => img.wheels.midtones,
+                                _ => img.wheels.highlights,
+                            };
+                            chromatic_color_wheel(ui, ("color-wheel", wi), &mut wheel);
+
+                            ui.add_space(8.0);
+                            ui.label(RichText::new("Luminancia").size(11.5).color(MUTED));
+                            let mut luma_pct = (wheel.luma * 100.0).round() as i32;
+                            if thin_glow_slider_i32(
+                                ui,
+                                ("wheel-luma", wi),
+                                &mut luma_pct,
+                                -100..=100,
+                                "",
+                                Some(0),
+                                true,
+                                "Ajuste de nivel tonal de esta zona (Sombras, Medios o Luces)",
+                            ) {
+                                wheel.luma = (luma_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                            }
+
+                            let [dr, dg, db] = crate::backend::wheel_xy_to_chroma(wheel.x, wheel.y);
+                            ui.add_space(4.0);
+                            property(
+                                ui,
+                                "Desplazamiento RGB",
+                                &format!(
+                                    "{:+.0} / {:+.0} / {:+.0}",
+                                    dr * 100.0,
+                                    dg * 100.0,
+                                    db * 100.0
+                                ),
+                            );
+
+                            match wi {
+                                0 => img.wheels.shadows = wheel,
+                                1 => img.wheels.midtones = wheel,
+                                _ => img.wheels.highlights = wheel,
+                            }
+
+                            ui.add_space(6.0);
+                            let w_mod = !wheel.is_identity();
+                            let all_mod = !img.wheels.is_identity();
+                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_enabled(
+                                        w_mod,
+                                        egui::Button::new(RichText::new("Restablecer rueda").size(11.0))
+                                            .min_size(egui::vec2(half_w, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    match wi {
+                                        0 => img.wheels.shadows = ColorWheel::default(),
+                                        1 => img.wheels.midtones = ColorWheel::default(),
+                                        _ => img.wheels.highlights = ColorWheel::default(),
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        all_mod,
+                                        egui::Button::new(RichText::new("Restablecer ruedas").size(11.0))
+                                            .min_size(egui::vec2(half_w, 24.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    img.wheels = ColorWheels::default();
+                                }
+                            });
+                        });
+                    }
+                }
             }
-        });
+            _ => {
+                // ---- MÁSCARA ----
+                let shape_idx = match img.mask.shape {
+                    MaskShape::None => 0,
+                    MaskShape::Circle => 1,
+                    MaskShape::Rectangle => 2,
+                    MaskShape::Linear => 3,
+                };
+                let mode_idx = match img.mask.mode {
+                    MaskMode::ColorOnly => 0,
+                    MaskMode::OpacityCut => 1,
+                };
+                let mask_badge = if img.mask.is_active() {
+                    Some(match img.mask.mode {
+                        MaskMode::ColorOnly => "Color",
+                        MaskMode::OpacityCut => "Recorte",
+                    })
+                } else {
+                    Some("Inactiva")
+                };
+
+                inspector_card(ui, "Máscara", mask_badge, |ui| {
+                    ui.label(RichText::new("Forma").size(11.5).color(MUTED));
+                    if let Some(s) = clean_segmented_row(
+                        ui,
+                        &["Ninguna", "Círculo", "Rect.", "Lineal"],
+                        shape_idx,
+                        false,
+                    ) {
+                        img.mask.shape = MaskShape::from_id(s as u8);
+                    }
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Aplicar a").size(11.5).color(MUTED));
+                    if let Some(m) = clean_segmented_row(
+                        ui,
+                        &["Gradación color", "Recorte (Opacidad)"],
+                        mode_idx,
+                        false,
+                    ) {
+                        img.mask.mode = MaskMode::from_id(m as u8);
+                    }
+                    if !img.mask.is_active() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Elige Círculo, Rectángulo o Lineal para limitar la gradación de color a una zona o recortar la capa sobre pistas inferiores.",
+                                )
+                                .size(10.5)
+                                .color(MUTED),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+
+                if img.mask.is_active() {
+                    inspector_card(ui, "Geometría y borde", None, |ui| {
+                        let mut cx_pct = (img.mask.center_x * 100.0).round() as i32;
+                        ui.label(RichText::new("Posición X").size(11.5).color(MUTED));
+                        if thin_glow_slider_i32(
+                            ui,
+                            "mask-cx",
+                            &mut cx_pct,
+                            -100..=100,
+                            "%",
+                            Some(0),
+                            true,
+                            "Desplazamiento horizontal del centro de la máscara",
+                        ) {
+                            img.mask.center_x = (cx_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                        }
+                        ui.add_space(3.0);
+
+                        let mut cy_pct = (img.mask.center_y * 100.0).round() as i32;
+                        ui.label(RichText::new("Posición Y").size(11.5).color(MUTED));
+                        if thin_glow_slider_i32(
+                            ui,
+                            "mask-cy",
+                            &mut cy_pct,
+                            -100..=100,
+                            "%",
+                            Some(0),
+                            true,
+                            "Desplazamiento vertical del centro de la máscara",
+                        ) {
+                            img.mask.center_y = (cy_pct as f32 / 100.0).clamp(-1.0, 1.0);
+                        }
+                        ui.add_space(3.0);
+
+                        if img.mask.shape != MaskShape::Linear {
+                            let mut w_pct = (img.mask.width * 100.0).round() as i32;
+                            ui.label(RichText::new("Ancho").size(11.5).color(MUTED));
+                            if thin_glow_slider_i32(
+                                ui,
+                                "mask-w",
+                                &mut w_pct,
+                                5..=160,
+                                "%",
+                                None,
+                                true,
+                                "Anchura horizontal de la máscara",
+                            ) {
+                                img.mask.width = (w_pct as f32 / 100.0).clamp(0.05, 1.6);
+                            }
+                            ui.add_space(3.0);
+
+                            let mut h_pct = (img.mask.height * 100.0).round() as i32;
+                            ui.label(RichText::new("Alto").size(11.5).color(MUTED));
+                            if thin_glow_slider_i32(
+                                ui,
+                                "mask-h",
+                                &mut h_pct,
+                                5..=160,
+                                "%",
+                                None,
+                                true,
+                                "Altura vertical de la máscara",
+                            ) {
+                                img.mask.height = (h_pct as f32 / 100.0).clamp(0.05, 1.6);
+                            }
+                            ui.add_space(3.0);
+                        }
+
+                        let mut rot_deg = img.mask.rotation.round() as i32;
+                        ui.label(RichText::new("Rotación").size(11.5).color(MUTED));
+                        if thin_glow_slider_i32(
+                            ui,
+                            "mask-rot",
+                            &mut rot_deg,
+                            -180..=180,
+                            "°",
+                            Some(0),
+                            true,
+                            "Ángulo de rotación de la máscara",
+                        ) {
+                            img.mask.rotation = (rot_deg as f32).clamp(-180.0, 180.0);
+                        }
+                        ui.add_space(3.0);
+
+                        let mut feather_pct = (img.mask.feather * 100.0).round() as i32;
+                        ui.label(RichText::new("Difuminado (Pluma)").size(11.5).color(MUTED));
+                        if thin_glow_slider_i32(
+                            ui,
+                            "mask-feather",
+                            &mut feather_pct,
+                            0..=100,
+                            "%",
+                            None,
+                            true,
+                            "Suavidad del borde de la máscara",
+                        ) {
+                            img.mask.feather = (feather_pct as f32 / 100.0).clamp(0.0, 1.0);
+                        }
+
+                        ui.add_space(6.0);
+                        clean_toggle(
+                            ui,
+                            &mut img.mask.invert,
+                            "Invertir máscara",
+                            "Aplica el efecto fuera de la forma en lugar de dentro",
+                        );
+                        clean_toggle(
+                            ui,
+                            &mut self.mask_show_guide,
+                            "Mostrar guía en visor",
+                            "Muestra el contorno de la máscara sobre el vídeo mientras editas",
+                        );
+
+                        ui.add_space(6.0);
+                        if clean_action_button(ui, true, "Restablecer máscara", true).clicked() {
+                            img.mask = ImageMask::default();
+                        }
+                    });
+                }
+            }
+        }
 
         if (opacity - orig_opacity).abs() > 1e-5 || img != orig_img {
             if let Some((_, _, c)) = self.timeline.find_clip_mut(cid) {
@@ -5209,6 +5778,559 @@ fn amber_glow_line(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, intens
             );
         }
     }
+}
+
+fn sample_gradient(stops: &[(f32, Color32)], t: f32) -> Color32 {
+    if stops.is_empty() {
+        return Color32::WHITE;
+    }
+    if stops.len() == 1 || t <= stops[0].0 {
+        return stops[0].1;
+    }
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let f = ((t - t0) / (t1 - t0).max(1e-5)).clamp(0.0, 1.0);
+            return Color32::from_rgb(
+                (f32::from(c0.r()) + (f32::from(c1.r()) - f32::from(c0.r())) * f).round() as u8,
+                (f32::from(c0.g()) + (f32::from(c1.g()) - f32::from(c0.g())) * f).round() as u8,
+                (f32::from(c0.b()) + (f32::from(c1.b()) - f32::from(c0.b())) * f).round() as u8,
+            );
+        }
+    }
+    stops[stops.len() - 1].1
+}
+
+/// Color-gradient horizontal slider with vertical rounded pill handle, dark numeric box, and up/down stepper.
+#[allow(clippy::too_many_arguments)]
+fn color_gradient_slider(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    value: &mut i32,
+    range: std::ops::RangeInclusive<i32>,
+    stops: &[(f32, Color32)],
+    tooltip: &str,
+) -> bool {
+    let min = *range.start();
+    let max = *range.end();
+    let span = (max - min).max(1) as f32;
+    let mut v = (*value).clamp(min, max);
+    let mut changed = false;
+
+    ui.label(
+        RichText::new(label)
+            .size(11.5)
+            .color(Color32::from_rgb(206, 212, 222)),
+    );
+
+    let avail_w = ui.available_width().max(130.0);
+    let num_w = 40.0_f32;
+    let step_w = 18.0_f32;
+    let gap = 6.0_f32;
+    let track_box_w = (avail_w - num_w - step_w - gap * 2.0).max(60.0);
+    let row_h = 22.0_f32;
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let (track_rect, track_resp) =
+            ui.allocate_exact_size(egui::vec2(track_box_w, row_h), Sense::click_and_drag());
+        let track_resp = track_resp.on_hover_text(tooltip);
+        if track_resp.hovered() || track_resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+
+        let pad = 4.0_f32;
+        let x0 = track_rect.left() + pad;
+        let x1 = (track_rect.right() - pad).max(x0 + 1.0);
+        let cy = track_rect.center().y;
+
+        if track_resp.double_clicked() {
+            v = 0.clamp(min, max);
+            changed = true;
+        } else if track_resp.dragged() || track_resp.clicked() {
+            if let Some(pos) = track_resp.interact_pointer_pos() {
+                let frac = ((pos.x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+                v = (min as f32 + frac * span).round() as i32;
+                v = v.clamp(min, max);
+                changed = true;
+            }
+        }
+
+        let p = ui.painter();
+        let segs = 28_usize;
+        let bar_h = 2.6_f32;
+        let y0 = cy - bar_h * 0.5;
+        let y1 = cy + bar_h * 0.5;
+        let step_x = (x1 - x0) / segs as f32;
+        for i in 0..segs {
+            let t = (i as f32 + 0.5) / segs as f32;
+            let col = sample_gradient(stops, t);
+            let sx0 = x0 + i as f32 * step_x;
+            let sx1 = (sx0 + step_x + 0.6).min(x1);
+            p.rect_filled(
+                Rect::from_min_max(egui::pos2(sx0, y0), egui::pos2(sx1, y1)),
+                if i == 0 || i + 1 == segs { 1.3 } else { 0.0 },
+                col,
+            );
+        }
+
+        let frac = ((v - min) as f32 / span).clamp(0.0, 1.0);
+        let hx = egui::lerp(x0..=x1, frac);
+        let active = track_resp.hovered() || track_resp.dragged();
+        let pill_w = if active { 6.0_f32 } else { 5.4_f32 };
+        let pill_h = if active { 14.0_f32 } else { 12.6_f32 };
+        let pill_rect = Rect::from_center_size(egui::pos2(hx, cy), egui::vec2(pill_w, pill_h));
+        if active {
+            amber_glow_rect(p, pill_rect, 2.8, 1.35);
+        }
+        p.rect_filled(pill_rect, 2.8, Color32::from_rgb(245, 247, 252));
+        p.rect_stroke(
+            pill_rect,
+            2.8,
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(12, 14, 18, 175)),
+            StrokeKind::Outside,
+        );
+
+        // Dark rounded numeric input box
+        let mut dv_val = v;
+        let dv_resp = ui
+            .push_id(id_salt, |ui| {
+                ui.add_sized(
+                    egui::vec2(num_w, 21.0),
+                    egui::DragValue::new(&mut dv_val)
+                        .range(range.clone())
+                        .speed(0.6),
+                )
+            })
+            .inner;
+        if dv_resp.changed() && (dv_resp.dragged() || dv_resp.has_focus() || dv_resp.lost_focus()) {
+            v = dv_val.clamp(min, max);
+            changed = true;
+        }
+
+        // Compact vertical up/down chevron stepper matching reference UI
+        let (st_rect, st_resp) =
+            ui.allocate_exact_size(egui::vec2(step_w, 21.0), Sense::click());
+        if st_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        let sp = ui.painter();
+        sp.rect_filled(
+            st_rect,
+            4.5,
+            if st_resp.hovered() {
+                Color32::from_rgb(42, 46, 56)
+            } else {
+                Color32::from_rgb(28, 31, 38)
+            },
+        );
+        sp.rect_stroke(
+            st_rect,
+            4.5,
+            Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
+            StrokeKind::Inside,
+        );
+        let cx = st_rect.center().x;
+        let top_y = st_rect.center().y - 3.6;
+        let bot_y = st_rect.center().y + 3.6;
+        let chev = Stroke::new(1.3_f32, Color32::from_rgb(206, 212, 224));
+        sp.add(Shape::line(
+            vec![
+                egui::pos2(cx - 3.0, top_y + 1.5),
+                egui::pos2(cx, top_y - 1.5),
+                egui::pos2(cx + 3.0, top_y + 1.5),
+            ],
+            chev,
+        ));
+        sp.add(Shape::line(
+            vec![
+                egui::pos2(cx - 3.0, bot_y - 1.5),
+                egui::pos2(cx, bot_y + 1.5),
+                egui::pos2(cx + 3.0, bot_y - 1.5),
+            ],
+            chev,
+        ));
+        if st_resp.clicked() {
+            if let Some(pos) = st_resp.interact_pointer_pos() {
+                if pos.y < st_rect.center().y {
+                    v = (v + 1).clamp(min, max);
+                } else {
+                    v = (v - 1).clamp(min, max);
+                }
+                changed = true;
+            }
+        }
+    });
+
+    if changed {
+        *value = v;
+    }
+    changed
+}
+
+fn hsl_swatch_row(
+    ui: &mut Ui,
+    selected_band: &mut usize,
+    bands: &[crate::timeline::HslBand; 8],
+) {
+    const NAMES: [&str; 8] = [
+        "Rojo", "Naranja", "Amarillo", "Verde", "Cian", "Azul", "Púrpura", "Magenta",
+    ];
+    let avail_w = ui.available_width().max(180.0);
+    let slot_w = avail_w / 8.0;
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, 28.0), Sense::hover());
+    for (i, &hue) in crate::backend::HSL_BAND_CENTERS.iter().enumerate() {
+        let cx = row_rect.left() + (i as f32 + 0.5) * slot_w;
+        let cy = row_rect.top() + 11.5;
+        let hit = Rect::from_center_size(egui::pos2(cx, cy), egui::vec2(slot_w.min(28.0), 26.0));
+        let resp = ui
+            .interact(hit, egui::Id::new(("hsl-swatch", i)), Sense::click())
+            .on_hover_text(NAMES[i]);
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            *selected_band = i;
+        }
+        let active = *selected_band == i;
+        let modified = !bands[i].is_identity();
+        let [r, g, b] = crate::backend::hsv_to_rgb(hue, 0.90, 0.96);
+        let col = Color32::from_rgb(
+            (r * 255.0).round() as u8,
+            (g * 255.0).round() as u8,
+            (b * 255.0).round() as u8,
+        );
+        let p = ui.painter();
+        let rad = if active { 8.2 } else if resp.hovered() { 7.6 } else { 6.8 };
+        if active {
+            p.circle_stroke(
+                egui::pos2(cx, cy),
+                rad + 2.4,
+                Stroke::new(1.5_f32, Color32::from_rgb(242, 245, 250)),
+            );
+        }
+        p.circle_filled(egui::pos2(cx, cy), rad, col);
+        if modified {
+            p.circle_filled(egui::pos2(cx, row_rect.bottom() - 2.5), 2.1, SIGNAL);
+        }
+    }
+}
+
+fn tone_curve_editor(ui: &mut Ui, curves: &mut crate::timeline::ColorCurves, channel: usize) -> bool {
+    let mut changed = false;
+    let side = ui.available_width().clamp(160.0, 236.0);
+    let pad_l = ((ui.available_width() - side) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        if pad_l > 0.5 {
+            ui.add_space(pad_l);
+        }
+        let (rect, resp) =
+            ui.allocate_exact_size(egui::vec2(side, side), Sense::click_and_drag());
+        let p = ui.painter();
+        p.rect_filled(rect, 7.0, Color32::from_rgb(13, 15, 19));
+        p.rect_stroke(
+            rect,
+            7.0,
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+            StrokeKind::Inside,
+        );
+
+        let inner = rect.shrink(10.0);
+        let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+        for step in 1..4 {
+            let f = step as f32 * 0.25;
+            let gx = egui::lerp(inner.left()..=inner.right(), f);
+            let gy = egui::lerp(inner.bottom()..=inner.top(), f);
+            p.line_segment(
+                [egui::pos2(gx, inner.top()), egui::pos2(gx, inner.bottom())],
+                Stroke::new(0.7_f32, grid_col),
+            );
+            p.line_segment(
+                [egui::pos2(inner.left(), gy), egui::pos2(inner.right(), gy)],
+                Stroke::new(0.7_f32, grid_col),
+            );
+        }
+        // Diagonal identity reference line
+        p.line_segment(
+            [inner.left_bottom(), inner.right_top()],
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        );
+
+        let to_screen = |pt: [f32; 2]| -> egui::Pos2 {
+            egui::pos2(
+                egui::lerp(inner.left()..=inner.right(), pt[0].clamp(0.0, 1.0)),
+                egui::lerp(inner.bottom()..=inner.top(), pt[1].clamp(0.0, 1.0)),
+            )
+        };
+        let from_screen = |pos: egui::Pos2| -> [f32; 2] {
+            let x = ((pos.x - inner.left()) / inner.width().max(1.0)).clamp(0.0, 1.0);
+            let y = ((inner.bottom() - pos.y) / inner.height().max(1.0)).clamp(0.0, 1.0);
+            [x, y]
+        };
+
+        let ch_colors = [
+            Color32::from_rgb(236, 240, 248),
+            Color32::from_rgb(245, 92, 86),
+            Color32::from_rgb(78, 214, 118),
+            Color32::from_rgb(86, 158, 255),
+        ];
+
+        // Ghost preview of inactive modified channels
+        for (ci, &col) in ch_colors.iter().enumerate() {
+            if ci == channel {
+                continue;
+            }
+            let pts_ch = curves.channel(ci);
+            if crate::timeline::ColorCurves::channel_is_identity(pts_ch) {
+                continue;
+            }
+            let lut = crate::timeline::ColorCurves::build_lut(pts_ch);
+            let line: Vec<egui::Pos2> = (0..=64)
+                .map(|i| {
+                    let idx = (i * 255) / 64;
+                    to_screen([idx as f32 / 255.0, lut[idx]])
+                })
+                .collect();
+            p.add(Shape::line(
+                line,
+                Stroke::new(
+                    1.1_f32,
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 65),
+                ),
+            ));
+        }
+
+        // Interaction on active channel
+        let drag_id = egui::Id::new(("curve-drag-idx", channel));
+        let mut active_drag: Option<usize> =
+            ui.ctx().data(|d| d.get_temp::<usize>(drag_id));
+
+        let pts = curves.channel_mut(channel);
+        if pts.len() < 2 {
+            *pts = crate::timeline::ColorCurves::identity_points();
+        }
+
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let find_near = |pts: &[[f32; 2]], radius: f32| -> Option<usize> {
+                pts.iter()
+                    .enumerate()
+                    .min_by(|(_, a), (_, b)| {
+                        to_screen(**a)
+                            .distance(pos)
+                            .total_cmp(&to_screen(**b).distance(pos))
+                    })
+                    .and_then(|(idx, pt)| (to_screen(*pt).distance(pos) <= radius).then_some(idx))
+            };
+
+            if resp.secondary_clicked() || resp.double_clicked() {
+                if let Some(idx) = find_near(pts, 12.0) {
+                    if idx > 0 && idx + 1 < pts.len() {
+                        pts.remove(idx);
+                        active_drag = None;
+                        changed = true;
+                    }
+                }
+            } else if resp.drag_started() || resp.clicked() {
+                if let Some(idx) = find_near(pts, 11.0) {
+                    active_drag = Some(idx);
+                } else if pts.len() < 12 {
+                    let np = from_screen(pos);
+                    let ins = pts
+                        .iter()
+                        .position(|pt| pt[0] > np[0])
+                        .unwrap_or(pts.len().saturating_sub(1))
+                        .clamp(1, pts.len().saturating_sub(1));
+                    let left_x = pts[ins - 1][0] + 0.025;
+                    let right_x = pts[ins][0] - 0.025;
+                    if left_x < right_x {
+                        pts.insert(ins, [np[0].clamp(left_x, right_x), np[1]]);
+                        active_drag = Some(ins);
+                        changed = true;
+                    }
+                }
+            }
+
+            if resp.dragged() {
+                if let Some(idx) = active_drag.filter(|&i| i < pts.len()) {
+                    let np = from_screen(pos);
+                    if idx == 0 {
+                        pts[0] = [0.0, np[1]];
+                    } else if idx + 1 == pts.len() {
+                        pts[idx] = [1.0, np[1]];
+                    } else {
+                        let min_x = pts[idx - 1][0] + 0.02;
+                        let max_x = pts[idx + 1][0] - 0.02;
+                        pts[idx] = [np[0].clamp(min_x, max_x), np[1]];
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if !resp.dragged() && ui.ctx().input(|i| !i.pointer.primary_down()) {
+            active_drag = None;
+        }
+        ui.ctx().data_mut(|d| {
+            if let Some(idx) = active_drag {
+                d.insert_temp(drag_id, idx);
+            } else {
+                d.remove_temp::<usize>(drag_id);
+            }
+        });
+        if resp.hovered() || active_drag.is_some() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+
+        // Draw active curve
+        let active_col = ch_colors[channel.min(3)];
+        let lut = crate::timeline::ColorCurves::build_lut(pts);
+        let curve_pts: Vec<egui::Pos2> = (0..=80)
+            .map(|i| {
+                let idx = (i * 255) / 80;
+                to_screen([idx as f32 / 255.0, lut[idx]])
+            })
+            .collect();
+        p.add(Shape::line(curve_pts, Stroke::new(1.8_f32, active_col)));
+
+        // Draw control points
+        for (idx, &pt) in pts.iter().enumerate() {
+            let sp = to_screen(pt);
+            let is_active = active_drag == Some(idx);
+            let r = if is_active { 5.2 } else { 4.2 };
+            if is_active {
+                amber_glow_circle(p, sp, r, 1.3);
+            }
+            p.circle_filled(sp, r, Color32::from_rgb(16, 18, 22));
+            p.circle_stroke(sp, r, Stroke::new(1.6_f32, active_col));
+            p.circle_filled(sp, 1.8, Color32::from_rgb(245, 247, 252));
+        }
+    });
+    changed
+}
+
+fn chromatic_color_wheel(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    wheel: &mut crate::timeline::ColorWheel,
+) -> bool {
+    let mut changed = false;
+    let diam = ui.available_width().clamp(140.0, 172.0);
+    let pad_l = ((ui.available_width() - diam) * 0.5).max(0.0);
+    ui.horizontal(|ui| {
+        if pad_l > 0.5 {
+            ui.add_space(pad_l);
+        }
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(diam, diam), Sense::click_and_drag());
+        let resp = resp.on_hover_text("Arrastra para teñir esta zona tonal · Doble clic para centrar");
+        let center = rect.center();
+        let radius = diam * 0.5 - 6.0;
+
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+        }
+        if resp.double_clicked() {
+            wheel.x = 0.0;
+            wheel.y = 0.0;
+            changed = true;
+        } else if resp.dragged() || resp.clicked() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let mut dx = (pos.x - center.x) / radius.max(1.0);
+                let mut dy = (pos.y - center.y) / radius.max(1.0);
+                let len = (dx * dx + dy * dy).sqrt();
+                if len > 1.0 {
+                    dx /= len;
+                    dy /= len;
+                }
+                wheel.x = dx;
+                wheel.y = dy;
+                changed = true;
+            }
+        }
+
+        let _ = id_salt;
+        let p = ui.painter();
+        // Smooth radial-angular color wheel mesh
+        let rings = 10_usize;
+        let sectors = 48_usize;
+        let mut mesh = egui::Mesh::default();
+        let center_idx = 0_u32;
+        mesh.colored_vertex(center, Color32::from_rgb(136, 138, 144));
+        for ring in 1..=rings {
+            let s = ring as f32 / rings as f32;
+            let rr = radius * s;
+            for sec in 0..sectors {
+                let a = sec as f32 * std::f32::consts::TAU / sectors as f32;
+                let px = center.x + a.cos() * rr;
+                let py = center.y - a.sin() * rr;
+                let hue = a.to_degrees().rem_euclid(360.0);
+                let [r, g, b] = crate::backend::hsv_to_rgb(hue, s.powf(0.85), 0.92);
+                let col = Color32::from_rgb(
+                    (r * 255.0).round() as u8,
+                    (g * 255.0).round() as u8,
+                    (b * 255.0).round() as u8,
+                );
+                mesh.colored_vertex(egui::pos2(px, py), col);
+            }
+        }
+        let ring_start = |r: usize| -> u32 { 1 + ((r - 1) * sectors) as u32 };
+        for sec in 0..sectors {
+            let next = (sec + 1) % sectors;
+            let r1 = ring_start(1);
+            mesh.add_triangle(center_idx, r1 + sec as u32, r1 + next as u32);
+        }
+        for ring in 1..rings {
+            let i0 = ring_start(ring);
+            let i1 = ring_start(ring + 1);
+            for sec in 0..sectors {
+                let next = (sec + 1) % sectors;
+                let a = i0 + sec as u32;
+                let b = i0 + next as u32;
+                let c = i1 + sec as u32;
+                let d = i1 + next as u32;
+                mesh.add_triangle(a, c, d);
+                mesh.add_triangle(a, d, b);
+            }
+        }
+        p.add(Shape::mesh(mesh));
+
+        // Outer bezel + subtle center crosshair
+        p.circle_stroke(
+            center,
+            radius,
+            Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+        );
+        let cross_col = Color32::from_rgba_unmultiplied(18, 20, 26, 120);
+        p.line_segment(
+            [center - egui::vec2(6.0, 0.0), center + egui::vec2(6.0, 0.0)],
+            Stroke::new(1.0_f32, cross_col),
+        );
+        p.line_segment(
+            [center - egui::vec2(0.0, 6.0), center + egui::vec2(0.0, 6.0)],
+            Stroke::new(1.0_f32, cross_col),
+        );
+
+        let puck = egui::pos2(center.x + wheel.x * radius, center.y + wheel.y * radius);
+        if puck.distance(center) > 2.0 {
+            p.line_segment(
+                [center, puck],
+                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+            );
+        }
+        let active = resp.hovered() || resp.dragged();
+        let puck_r = if active { 6.2 } else { 5.4 };
+        if active {
+            amber_glow_circle(p, puck, puck_r, 1.3);
+        }
+        p.circle_filled(puck, puck_r, Color32::from_rgb(20, 22, 27));
+        p.circle_stroke(
+            puck,
+            puck_r,
+            Stroke::new(1.8_f32, Color32::from_rgb(248, 250, 254)),
+        );
+        p.circle_filled(puck, 2.2, SIGNAL);
+    });
+    changed
 }
 
 #[allow(clippy::too_many_arguments)]

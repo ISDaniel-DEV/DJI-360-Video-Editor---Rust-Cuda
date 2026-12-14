@@ -318,14 +318,46 @@ fn f32_bits(v: f32) -> i32 {
     (v * 1000.0).round() as i32
 }
 
-fn hash_image_adj(adj: ImageAdjustments, h: &mut impl Hasher) {
+fn hash_image_adj(adj: &ImageAdjustments, h: &mut impl Hasher) {
     f32_bits(adj.brightness).hash(h);
     f32_bits(adj.contrast).hash(h);
     f32_bits(adj.saturation).hash(h);
     f32_bits(adj.exposure).hash(h);
     f32_bits(adj.temperature).hash(h);
+    f32_bits(adj.tint).hash(h);
     f32_bits(adj.highlights).hash(h);
     f32_bits(adj.shadows).hash(h);
+    for b in &adj.hsl {
+        f32_bits(b.hue).hash(h);
+        f32_bits(b.saturation).hash(h);
+        f32_bits(b.luminance).hash(h);
+    }
+    for ch in [
+        &adj.curves.luma,
+        &adj.curves.red,
+        &adj.curves.green,
+        &adj.curves.blue,
+    ] {
+        ch.len().hash(h);
+        for p in ch {
+            f32_bits(p[0]).hash(h);
+            f32_bits(p[1]).hash(h);
+        }
+    }
+    for w in [adj.wheels.shadows, adj.wheels.midtones, adj.wheels.highlights] {
+        f32_bits(w.x).hash(h);
+        f32_bits(w.y).hash(h);
+        f32_bits(w.luma).hash(h);
+    }
+    adj.mask.shape.to_id().hash(h);
+    adj.mask.mode.to_id().hash(h);
+    f32_bits(adj.mask.center_x).hash(h);
+    f32_bits(adj.mask.center_y).hash(h);
+    f32_bits(adj.mask.width).hash(h);
+    f32_bits(adj.mask.height).hash(h);
+    f32_bits(adj.mask.rotation).hash(h);
+    f32_bits(adj.mask.feather).hash(h);
+    adj.mask.invert.hash(h);
 }
 
 fn hash_layer_stack(
@@ -339,10 +371,10 @@ fn hash_layer_stack(
         f32_bits(t.edits.scale).hash(&mut h);
         f32_bits(t.edits.pos_x).hash(&mut h);
         f32_bits(t.edits.pos_y).hash(&mut h);
-        hash_image_adj(t.edits.image, &mut h);
+        hash_image_adj(&t.edits.image, &mut h);
     }
     bg_items.len().hash(&mut h);
-    for &(id, tok, cam, rot, op, sc, px, py, img) in bg_items {
+    for (id, tok, cam, rot, op, sc, px, py, img) in bg_items {
         id.hash(&mut h);
         tok.hash(&mut h);
         cam.yaw.to_bits().hash(&mut h);
@@ -354,10 +386,10 @@ fn hash_layer_stack(
         for r in rot.raw() {
             r.to_bits().hash(&mut h);
         }
-        f32_bits(op).hash(&mut h);
-        f32_bits(sc).hash(&mut h);
-        f32_bits(px).hash(&mut h);
-        f32_bits(py).hash(&mut h);
+        f32_bits(*op).hash(&mut h);
+        f32_bits(*sc).hash(&mut h);
+        f32_bits(*px).hash(&mut h);
+        f32_bits(*py).hash(&mut h);
         hash_image_adj(img, &mut h);
     }
     h.finish()
@@ -593,6 +625,12 @@ pub struct Viewer {
     last_saved_layout: Option<crate::project::WorkspaceLayout>,
     volume: f32,
     inspector_tab: usize,
+    image_subtab: usize,
+    color_subtool: usize,
+    hsl_band: usize,
+    curve_channel: usize,
+    wheel_channel: usize,
+    mask_show_guide: bool,
     fallback_edits: ClipEdits,
     tracker: Option<Tracker>,
     selecting: bool,
@@ -728,6 +766,12 @@ impl Viewer {
             last_saved_layout: saved_layout,
             volume: 1.0,
             inspector_tab: 0,
+            image_subtab: 0,
+            color_subtool: 0,
+            hsl_band: 0,
+            curve_channel: 0,
+            wheel_channel: 0,
+            mask_show_guide: true,
             fallback_edits: ClipEdits::default(),
             tracker: None,
             selecting: false,
@@ -2824,7 +2868,27 @@ impl Viewer {
                             size[0],
                             size[1],
                         );
-                        apply_image_adjustments(&mut pixels, 4, clip.edits.image);
+                        apply_image_adjustments(&mut pixels, size[0], size[1], 4, &clip.edits.image);
+                        if clip.edits.image.mask.is_opacity_cut() {
+                            let mut bg = vec![0_u8; size[0] * size[1] * 4];
+                            for px in bg.chunks_exact_mut(4) {
+                                px[3] = 255;
+                            }
+                            composite_layer_over(
+                                &mut bg,
+                                size[0],
+                                size[1],
+                                &pixels,
+                                size[0],
+                                size[1],
+                                0.0,
+                                0.0,
+                                clip.edits.opacity,
+                                4,
+                                Some(clip.edits.image.mask),
+                            );
+                            pixels = bg;
+                        }
                         self.last_render_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
                         let image = egui::ColorImage::from_rgba_unmultiplied(size, &pixels);
                         if let Some(texture) = &mut self.texture {
@@ -2906,7 +2970,7 @@ impl Viewer {
                 layer_clip.edits.scale,
                 layer_clip.edits.pos_x,
                 layer_clip.edits.pos_y,
-                layer_clip.edits.image,
+                layer_clip.edits.image.clone(),
             ));
         }
 
@@ -2917,7 +2981,8 @@ impl Viewer {
         if self.rendered != Some(view) {
             let started = Instant::now();
             let top_full_opaque = top_clip.is_none_or(TimelineClip::is_opaque_fullscreen);
-            let top_img_adj = top_clip.map_or_else(ImageAdjustments::default, |c| c.edits.image);
+            let top_img_adj =
+                top_clip.map_or_else(ImageAdjustments::default, |c| c.edits.image.clone());
             let pixels = if bg_meta.is_empty() && top_full_opaque {
                 let doc = self.document.as_ref().unwrap();
                 let mut rgba = self.engine.render_rgba(
@@ -2929,27 +2994,27 @@ impl Viewer {
                     size[0],
                     size[1],
                 );
-                apply_image_adjustments(&mut rgba, 4, top_img_adj);
+                apply_image_adjustments(&mut rgba, size[0], size[1], 4, &top_img_adj);
                 rgba
             } else {
                 let mut canvas = vec![0_u8; size[0] * size[1] * 4];
                 for px in canvas.chunks_exact_mut(4) {
                     px[3] = 255;
                 }
-                for &(id, tok, bg_cam, bg_rot, opacity, scale, pos_x, pos_y, img_adj) in &bg_meta {
-                    if let Some(bg) = self.bg_layers.get(&id) {
+                for (id, tok, bg_cam, bg_rot, opacity, scale, pos_x, pos_y, img_adj) in &bg_meta {
+                    if let Some(bg) = self.bg_layers.get(id) {
                         if let Some(clip) = &bg.clip {
-                            let (ow, oh) = overlay_dimensions(size[0], size[1], scale);
+                            let (ow, oh) = overlay_dimensions(size[0], size[1], *scale);
                             let mut layer_rgba = self.engine.render_rgba(
                                 clip,
-                                tok,
-                                bg_cam,
-                                bg_rot,
+                                *tok,
+                                *bg_cam,
+                                *bg_rot,
                                 self.stitch,
                                 ow,
                                 oh,
                             );
-                            apply_image_adjustments(&mut layer_rgba, 4, img_adj);
+                            apply_image_adjustments(&mut layer_rgba, ow, oh, 4, img_adj);
                             composite_layer_over(
                                 &mut canvas,
                                 size[0],
@@ -2957,10 +3022,11 @@ impl Viewer {
                                 &layer_rgba,
                                 ow,
                                 oh,
-                                pos_x,
-                                pos_y,
-                                opacity,
+                                *pos_x,
+                                *pos_y,
+                                *opacity,
                                 4,
+                                Some(img_adj.mask),
                             );
                         }
                     }
@@ -2979,7 +3045,7 @@ impl Viewer {
                         ow,
                         oh,
                     );
-                    apply_image_adjustments(&mut top_rgba, 4, top_img_adj);
+                    apply_image_adjustments(&mut top_rgba, ow, oh, 4, &top_img_adj);
                     composite_layer_over(
                         &mut canvas,
                         size[0],
@@ -2991,6 +3057,7 @@ impl Viewer {
                         py,
                         op,
                         4,
+                        Some(top_img_adj.mask),
                     );
                 }
                 canvas
@@ -3015,6 +3082,15 @@ impl Viewer {
                 Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+        }
+        if self.inspector_open && self.inspector_tab == 1 && self.image_subtab == 2 && self.mask_show_guide {
+            if let Some(mask) = self
+                .current_clip()
+                .map(|c| c.edits.image.mask)
+                .filter(|m| m.is_active())
+            {
+                draw_mask_overlay(&ui.painter_at(area), area, mask);
+            }
         }
         if let Some(tracker) = &self.tracker {
             let (point, extent) = tracker.region();
@@ -3684,6 +3760,83 @@ fn path_key(path: &Path) -> String {
     } else {
         path.to_string_lossy().into_owned()
     }
+}
+
+fn draw_mask_overlay(painter: &egui::Painter, area: Rect, mask: crate::timeline::ImageMask) {
+    use crate::timeline::MaskShape;
+    let m = mask.clamped();
+    let rad = m.rotation.to_radians();
+    let (cos_r, sin_r) = (rad.cos(), rad.sin());
+    let to_screen = |rx: f32, ry: f32| -> egui::Pos2 {
+        let nx = m.center_x + rx * cos_r - ry * sin_r;
+        let ny = m.center_y + rx * sin_r + ry * cos_r;
+        egui::pos2(
+            area.left() + (nx + 1.0) * 0.5 * area.width(),
+            area.top() + (ny + 1.0) * 0.5 * area.height(),
+        )
+    };
+    let stroke = Stroke::new(
+        1.4_f32,
+        Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 205),
+    );
+    let feather_stroke = Stroke::new(
+        0.9_f32,
+        Color32::from_rgba_unmultiplied(SIGNAL.r(), SIGNAL.g(), SIGNAL.b(), 85),
+    );
+    let hw = m.width * 0.5;
+    let hh = m.height * 0.5;
+    match m.shape {
+        MaskShape::None => {}
+        MaskShape::Circle => {
+            let pts: Vec<_> = (0..=64)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 64.0;
+                    to_screen(a.cos() * hw, a.sin() * hh)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts, stroke));
+            if m.feather > 0.02 {
+                let outer: Vec<_> = (0..=64)
+                    .map(|i| {
+                        let a = i as f32 * std::f32::consts::TAU / 64.0;
+                        to_screen(a.cos() * hw * (1.0 + m.feather), a.sin() * hh * (1.0 + m.feather))
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(outer, feather_stroke));
+            }
+        }
+        MaskShape::Rectangle => {
+            let pts = vec![
+                to_screen(-hw, -hh),
+                to_screen(hw, -hh),
+                to_screen(hw, hh),
+                to_screen(-hw, hh),
+                to_screen(-hw, -hh),
+            ];
+            painter.add(egui::Shape::line(pts, stroke));
+            if m.feather > 0.02 {
+                let f = m.feather * 0.65;
+                let outer = vec![
+                    to_screen(-hw - f, -hh - f),
+                    to_screen(hw + f, -hh - f),
+                    to_screen(hw + f, hh + f),
+                    to_screen(-hw - f, hh + f),
+                    to_screen(-hw - f, -hh - f),
+                ];
+                painter.add(egui::Shape::line(outer, feather_stroke));
+            }
+        }
+        MaskShape::Linear => {
+            painter.line_segment([to_screen(-2.5, 0.0), to_screen(2.5, 0.0)], stroke);
+            if m.feather > 0.02 {
+                let fw = m.feather * 0.85;
+                painter.line_segment([to_screen(-2.5, -fw), to_screen(2.5, -fw)], feather_stroke);
+                painter.line_segment([to_screen(-2.5, fw), to_screen(2.5, fw)], feather_stroke);
+            }
+        }
+    }
+    let c = to_screen(0.0, 0.0);
+    painter.circle_filled(c, 3.2, SIGNAL);
 }
 
 fn draw_axis(ui: &Ui, center: egui::Pos2, radius: f32, ink: Color32) {
@@ -4798,5 +4951,48 @@ mod tests {
             w_800 >= 349.5 && w_800 < w_1800 - 40.0,
             "Inspector did not adapt cleanly with 350px floor: 1800->{w_1800}, 800->{w_800}"
         );
+    }
+
+    #[test]
+    fn imagen_subtabs_hsl_curves_wheels_and_masks_render_cleanly() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let cid = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("clip.osv"), 10.0, 300, 30.0, Some(0.0))
+            .unwrap();
+        viewer.selected_clip_id = Some(cid);
+        viewer.inspector_tab = 1; // Imagen
+        viewer.inspector_width = Some(350.0);
+
+        let states = [
+            (0_usize, 0_usize, crate::timeline::MaskShape::None),
+            (1, 0, crate::timeline::MaskShape::None), // HSL
+            (1, 1, crate::timeline::MaskShape::None), // Curvas
+            (1, 2, crate::timeline::MaskShape::None), // Círculo cromático
+            (2, 0, crate::timeline::MaskShape::Circle), // Máscara círculo
+            (2, 0, crate::timeline::MaskShape::Rectangle), // Máscara rectángulo
+            (2, 0, crate::timeline::MaskShape::Linear), // Máscara lineal
+        ];
+        let mut base_w: Option<f32> = None;
+        for (subtab, subtool, shape) in states {
+            viewer.image_subtab = subtab;
+            viewer.color_subtool = subtool;
+            if let Some((_, _, c)) = viewer.timeline.find_clip_mut(cid) {
+                c.edits.image.mask.shape = shape;
+            }
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 760.0),
+            ));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            let w = viewer.inspector_width.unwrap();
+            let anchor = *base_w.get_or_insert(w);
+            assert!(
+                w >= 349.5 && (w - anchor).abs() <= 0.5,
+                "Imagen subtab ({subtab}, {subtool}) drifted Inspector width from {anchor} to {w}"
+            );
+        }
     }
 }
