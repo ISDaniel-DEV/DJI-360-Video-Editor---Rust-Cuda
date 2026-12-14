@@ -2881,121 +2881,153 @@ impl Viewer {
         let can_delete = self.selected_clip_id.is_some();
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Línea de tiempo").size(15.0).strong());
-            if ui
-                .add_enabled(!self.undo_stack.is_empty(), egui::Button::new("↶"))
-                .on_hover_text("Deshacer (Ctrl+Z)")
-                .clicked()
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if timeline_tool_button(
+                ui,
+                !self.undo_stack.is_empty(),
+                "Deshacer (Ctrl+Z)",
+                TimelineToolIcon::Undo,
+            )
+            .clicked()
             {
                 let ctx_clone = ui.ctx().clone();
                 self.undo(&ctx_clone);
             }
-            if ui
-                .add_enabled(!self.redo_stack.is_empty(), egui::Button::new("↷"))
-                .on_hover_text("Rehacer (Ctrl+Y / Ctrl+Shift+Z)")
-                .clicked()
+            if timeline_tool_button(
+                ui,
+                !self.redo_stack.is_empty(),
+                "Rehacer (Ctrl+Y / Ctrl+Shift+Z)",
+                TimelineToolIcon::Redo,
+            )
+            .clicked()
             {
                 let ctx_clone = ui.ctx().clone();
                 self.redo(&ctx_clone);
             }
-            if ui.button("+ Pista").on_hover_text("Añadir nueva pista de vídeo").clicked() {
-                self.timeline.add_track();
-            }
-            if ui
-                .add_enabled(can_split, egui::Button::new("Cortar (B)"))
-                .on_hover_text("Dividir el clip activo en el cabezal (B o S)")
-                .clicked()
+            ui.add_space(6.0);
+            if timeline_tool_button(
+                ui,
+                can_split,
+                "Dividir el clip activo en el cabezal (B o S)",
+                TimelineToolIcon::Split,
+            )
+            .clicked()
             {
                 self.split_selected_at_playhead();
             }
-            if ui
-                .add_enabled(can_trim_start, egui::Button::new("◀ Q"))
-                .on_hover_text("Cortar y borrar la parte previa al cabezal (Q)")
-                .clicked()
+            if timeline_tool_button(
+                ui,
+                can_trim_start,
+                "Cortar y borrar la parte previa al cabezal (Q)",
+                TimelineToolIcon::TrimLeft,
+            )
+            .clicked()
             {
                 let ctx_clone = ui.ctx().clone();
                 self.trim_start_to_playhead(&ctx_clone);
             }
-            if ui
-                .add_enabled(can_trim_end, egui::Button::new("W ▶"))
-                .on_hover_text("Cortar y borrar lo restante después del cabezal (W)")
-                .clicked()
+            if timeline_tool_button(
+                ui,
+                can_trim_end,
+                "Cortar y borrar lo restante después del cabezal (W)",
+                TimelineToolIcon::TrimRight,
+            )
+            .clicked()
             {
                 let ctx_clone = ui.ctx().clone();
                 self.trim_end_to_playhead(&ctx_clone);
             }
-            if ui
-                .add_enabled(can_delete, egui::Button::new("Eliminar"))
-                .on_hover_text("Quitar clip seleccionado (Supr)")
-                .clicked()
+            if timeline_tool_button(
+                ui,
+                can_delete,
+                "Eliminar clip seleccionado (Supr)",
+                TimelineToolIcon::Delete,
+            )
+            .clicked()
             {
                 self.delete_selected_clip(ui.ctx());
             }
+            ui.add_space(4.0);
             ui.separator();
-            let min_zoom = super::min_timeline_zoom(self.timeline_duration());
-            let max_zoom = super::MAX_TIMELINE_ZOOM;
-            if ui
-                .small_button("-")
-                .on_hover_text("Alejar zoom en línea de tiempo (Ctrl+- / Ctrl+Rueda)")
-                .clicked()
+            ui.add_space(2.0);
+            if timeline_tool_button(
+                ui,
+                true,
+                "Añadir nueva pista de vídeo",
+                TimelineToolIcon::AddTrack,
+            )
+            .clicked()
             {
-                self.zoom_timeline_anchored_playhead(self.timeline_zoom / 1.4);
-            }
-            let log_span = (max_zoom / min_zoom).ln().max(1.0);
-            let mut zoom_pos = ((self.timeline_zoom.clamp(min_zoom, max_zoom) / min_zoom).ln()
-                / log_span)
-                .clamp(0.0, 1.0);
-            let old_slider_w = ui.spacing().slider_width;
-            ui.spacing_mut().slider_width = 76.0;
-            if ui
-                .add(egui::Slider::new(&mut zoom_pos, 0.0..=1.0).show_value(false))
-                .on_hover_text("Ajustar zoom de la línea de tiempo (Ctrl+Rueda)")
-                .changed()
-            {
-                self.zoom_timeline_anchored_playhead(min_zoom * (zoom_pos * log_span).exp());
-            }
-            ui.spacing_mut().slider_width = old_slider_w;
-            if ui
-                .small_button("+")
-                .on_hover_text("Acercar zoom en línea de tiempo (Ctrl++ / Ctrl+Rueda)")
-                .clicked()
-            {
-                self.zoom_timeline_anchored_playhead(self.timeline_zoom * 1.4);
-            }
-            let zoom_text = if self.timeline_zoom >= 10.0 {
-                format!("{:.0}x", self.timeline_zoom)
-            } else if self.timeline_zoom >= 1.0 {
-                format!("{:.1}x", self.timeline_zoom)
-            } else {
-                format!("{:.2}x", self.timeline_zoom)
-            };
-            if ui
-                .selectable_label((self.timeline_zoom - 1.0).abs() > 0.02, zoom_text)
-                .on_hover_text("Ajustar zoom para ver todo el proyecto (Ctrl+0)")
-                .clicked()
-            {
-                self.fit_timeline_zoom();
+                self.timeline.add_track();
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let min_zoom = super::min_timeline_zoom(self.timeline_duration());
+                let max_zoom = super::MAX_TIMELINE_ZOOM;
+                let zoom_text = if self.timeline_zoom >= 10.0 {
+                    format!("{:.0}x", self.timeline_zoom)
+                } else if self.timeline_zoom >= 1.0 {
+                    format!("{:.1}x", self.timeline_zoom)
+                } else {
+                    format!("{:.2}x", self.timeline_zoom)
+                };
+                if ui
+                    .selectable_label(
+                        (self.timeline_zoom - 1.0).abs() > 0.02,
+                        RichText::new(zoom_text).size(11.5),
+                    )
+                    .on_hover_text("Ajustar zoom para ver todo el proyecto (Ctrl+0)")
+                    .clicked()
+                {
+                    self.fit_timeline_zoom();
+                }
+                if timeline_tool_button(
+                    ui,
+                    true,
+                    "Acercar zoom en línea de tiempo (Ctrl++ / Ctrl+Rueda)",
+                    TimelineToolIcon::ZoomIn,
+                )
+                .clicked()
+                {
+                    self.zoom_timeline_anchored_playhead(self.timeline_zoom * 1.4);
+                }
+                let log_span = (max_zoom / min_zoom).ln().max(1.0);
+                let mut zoom_pos = ((self.timeline_zoom.clamp(min_zoom, max_zoom) / min_zoom).ln()
+                    / log_span)
+                    .clamp(0.0, 1.0);
+                let old_slider_w = ui.spacing().slider_width;
+                ui.spacing_mut().slider_width = 76.0;
+                if ui
+                    .add(egui::Slider::new(&mut zoom_pos, 0.0..=1.0).show_value(false))
+                    .on_hover_text("Ajustar zoom de la línea de tiempo (Ctrl+Rueda)")
+                    .changed()
+                {
+                    self.zoom_timeline_anchored_playhead(min_zoom * (zoom_pos * log_span).exp());
+                }
+                ui.spacing_mut().slider_width = old_slider_w;
+                if timeline_tool_button(
+                    ui,
+                    true,
+                    "Alejar zoom en línea de tiempo (Ctrl+- / Ctrl+Rueda)",
+                    TimelineToolIcon::ZoomOut,
+                )
+                .clicked()
+                {
+                    self.zoom_timeline_anchored_playhead(self.timeline_zoom / 1.4);
+                }
+
                 if let Some((done, total)) = self.export_progress {
+                    ui.add_space(8.0);
                     ui.add(
                         egui::ProgressBar::new(done as f32 / total.max(1) as f32)
-                            .desired_width(160.0)
+                            .desired_width(150.0)
                             .text(format!("Exportando {done}/{total}")),
                     );
                 } else if let Some(message) = &self.export_message {
-                    ui.add(egui::Label::new(RichText::new(message).color(MUTED)).truncate())
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(message).size(11.5).color(MUTED)).truncate())
                         .on_hover_text(message);
-                } else {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Arrastra clips · Ctrl+Rueda zoom · Shift+Rueda mover")
-                                .size(12.0)
-                                .color(MUTED),
-                        )
-                        .truncate(),
-                    );
                 }
             });
         });
@@ -4555,5 +4587,210 @@ fn diamond_keyframe_button(ui: &mut Ui, enabled: bool, active: bool, tooltip: &s
         painter.line_segment([p - egui::vec2(arm, 0.0), p + egui::vec2(arm, 0.0)], Stroke::new(1.5_f32, plus_color));
         painter.line_segment([p - egui::vec2(0.0, arm), p + egui::vec2(0.0, arm)], Stroke::new(1.5_f32, plus_color));
     }
+    response
+}
+
+#[derive(Clone, Copy)]
+enum TimelineToolIcon {
+    Undo,
+    Redo,
+    Split,
+    TrimLeft,
+    TrimRight,
+    Delete,
+    AddTrack,
+    ZoomOut,
+    ZoomIn,
+}
+
+fn timeline_tool_button(
+    ui: &mut Ui,
+    enabled: bool,
+    tooltip: &str,
+    icon: TimelineToolIcon,
+) -> egui::Response {
+    let compact = matches!(icon, TimelineToolIcon::ZoomOut | TimelineToolIcon::ZoomIn);
+    let size = if compact {
+        egui::vec2(24.0, 24.0)
+    } else {
+        egui::vec2(30.0, 26.0)
+    };
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let response = response.on_hover_text(tooltip);
+    response.widget_info(|| WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let painter = ui.painter();
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
+    if pressed {
+        painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 28));
+    } else if hovered {
+        painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 16));
+    } else if matches!(icon, TimelineToolIcon::Undo | TimelineToolIcon::Redo) && !enabled {
+        painter.rect_filled(rect, 6.0, Color32::from_rgba_unmultiplied(255, 255, 255, 4));
+    }
+
+    let fg = if !enabled {
+        Color32::from_rgb(84, 89, 100)
+    } else if hovered || pressed {
+        Color32::from_rgb(245, 247, 252)
+    } else {
+        Color32::from_rgb(214, 219, 228)
+    };
+    let muted_fg = if !enabled {
+        Color32::from_rgb(64, 68, 78)
+    } else if hovered || pressed {
+        Color32::from_rgb(138, 144, 156)
+    } else {
+        Color32::from_rgb(108, 114, 126)
+    };
+    let p = rect.center();
+    let stroke = Stroke::new(1.65_f32, fg);
+    let muted_stroke = Stroke::new(1.65_f32, muted_fg);
+
+    let draw_uturn = |dir: f32| {
+        // dir = -1.0 -> Undo (arrow pointing left), dir = +1.0 -> Redo (arrow pointing right)
+        let pt = |x: f32, y: f32| p + egui::vec2(x * dir, y);
+        let mut loop_pts = Vec::with_capacity(16);
+        loop_pts.push(pt(3.6, 5.0));
+        loop_pts.push(pt(-1.8, 5.0));
+        let cx = -1.8_f32;
+        let cy = 1.5_f32;
+        let r = 3.5_f32;
+        for i in 1..=12 {
+            let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / 12.0);
+            loop_pts.push(pt(cx + r * a.cos(), cy + r * a.sin()));
+        }
+        loop_pts.push(pt(5.1, -2.0));
+        painter.add(Shape::line(loop_pts, stroke));
+        painter.add(Shape::line(
+            vec![pt(2.0, -5.1), pt(5.1, -2.0), pt(2.0, 1.1)],
+            stroke,
+        ));
+    };
+
+    let draw_bracket = |side: f32, dashed: bool, st: Stroke| {
+        // side = -1.0 -> left ']', side = +1.0 -> right '['
+        let sx = 1.9 * side;
+        let ox = 5.6 * side;
+        let h = 5.2_f32;
+        let cr = 0.85_f32;
+        let ix = sx + cr * side;
+        if dashed {
+            painter.add(Shape::line(
+                vec![
+                    p + egui::vec2(ox, -h),
+                    p + egui::vec2(ix, -h),
+                    p + egui::vec2(sx, -h + cr),
+                    p + egui::vec2(sx, -2.7),
+                ],
+                st,
+            ));
+            painter.line_segment(
+                [p + egui::vec2(sx, -1.05), p + egui::vec2(sx, 1.05)],
+                st,
+            );
+            painter.add(Shape::line(
+                vec![
+                    p + egui::vec2(sx, 2.7),
+                    p + egui::vec2(sx, h - cr),
+                    p + egui::vec2(ix, h),
+                    p + egui::vec2(ox, h),
+                ],
+                st,
+            ));
+        } else {
+            painter.add(Shape::line(
+                vec![
+                    p + egui::vec2(ox, -h),
+                    p + egui::vec2(ix, -h),
+                    p + egui::vec2(sx, -h + cr),
+                    p + egui::vec2(sx, h - cr),
+                    p + egui::vec2(ix, h),
+                    p + egui::vec2(ox, h),
+                ],
+                st,
+            ));
+        }
+    };
+
+    match icon {
+        TimelineToolIcon::Undo => draw_uturn(-1.0),
+        TimelineToolIcon::Redo => draw_uturn(1.0),
+        TimelineToolIcon::Split => {
+            draw_bracket(-1.0, false, stroke);
+            draw_bracket(1.0, false, stroke);
+        }
+        TimelineToolIcon::TrimLeft => {
+            draw_bracket(-1.0, true, muted_stroke);
+            draw_bracket(1.0, false, stroke);
+        }
+        TimelineToolIcon::TrimRight => {
+            draw_bracket(-1.0, false, stroke);
+            draw_bracket(1.0, true, muted_stroke);
+        }
+        TimelineToolIcon::Delete => {
+            // Top handle bar
+            painter.line_segment(
+                [p + egui::vec2(-2.0, -5.6), p + egui::vec2(2.0, -5.6)],
+                stroke,
+            );
+            // Horizontal lid bar
+            painter.line_segment(
+                [p + egui::vec2(-5.8, -3.2), p + egui::vec2(5.8, -3.2)],
+                stroke,
+            );
+            // Clean rounded trapezoid bin body
+            painter.add(Shape::line(
+                vec![
+                    p + egui::vec2(-4.2, -3.2),
+                    p + egui::vec2(-3.8, 4.2),
+                    p + egui::vec2(-3.4, 5.1),
+                    p + egui::vec2(-2.5, 5.5),
+                    p + egui::vec2(2.5, 5.5),
+                    p + egui::vec2(3.4, 5.1),
+                    p + egui::vec2(3.8, 4.2),
+                    p + egui::vec2(4.2, -3.2),
+                ],
+                stroke,
+            ));
+        }
+        TimelineToolIcon::AddTrack => {
+            let thin = Stroke::new(1.4_f32, fg);
+            let top_track = Rect::from_min_max(
+                p + egui::vec2(-5.8, -4.6),
+                p + egui::vec2(0.4, -1.2),
+            );
+            let bot_track = Rect::from_min_max(
+                p + egui::vec2(-5.8, 1.0),
+                p + egui::vec2(5.8, 4.4),
+            );
+            painter.rect_stroke(top_track, 1.5, thin, StrokeKind::Middle);
+            painter.rect_stroke(bot_track, 1.5, thin, StrokeKind::Middle);
+            let plus = p + egui::vec2(4.2, -2.9);
+            painter.line_segment(
+                [plus - egui::vec2(2.2, 0.0), plus + egui::vec2(2.2, 0.0)],
+                thin,
+            );
+            painter.line_segment(
+                [plus - egui::vec2(0.0, 2.2), plus + egui::vec2(0.0, 2.2)],
+                thin,
+            );
+        }
+        TimelineToolIcon::ZoomOut => {
+            let zst = Stroke::new(1.5_f32, fg);
+            painter.line_segment([p - egui::vec2(4.0, 0.0), p + egui::vec2(4.0, 0.0)], zst);
+        }
+        TimelineToolIcon::ZoomIn => {
+            let zst = Stroke::new(1.5_f32, fg);
+            painter.line_segment([p - egui::vec2(4.0, 0.0), p + egui::vec2(4.0, 0.0)], zst);
+            painter.line_segment([p - egui::vec2(0.0, 4.0), p + egui::vec2(0.0, 4.0)], zst);
+        }
+    }
+
     response
 }
