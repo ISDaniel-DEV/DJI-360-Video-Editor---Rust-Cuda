@@ -7343,13 +7343,16 @@ mod tests {
             },
         );
 
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(1280.0, 760.0),
-        ));
-        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
-        assert!(viewer.projects_modal_open);
+        // Render cleanly across compact, standard, and ultra-wide window sizes
+        for (sw, sh) in [(480.0, 420.0), (1280.0, 760.0), (2200.0, 1200.0)] {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(sw, sh),
+            ));
+            let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+            assert!(viewer.projects_modal_open);
+        }
 
         // Pressing Escape closes the superposed Projects modal cleanly
         let mut raw_esc = egui::RawInput::default();

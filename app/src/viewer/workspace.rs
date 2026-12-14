@@ -2443,8 +2443,17 @@ impl Viewer {
 
     fn projects_modal(&mut self, ctx: &egui::Context) {
         let screen = ctx.screen_rect();
-        let modal_w = (screen.width() - 64.0).clamp(560.0, 980.0);
-        let max_body_h = (screen.height() - 185.0).clamp(260.0, 560.0);
+        let pad = if screen.width() < 640.0 { 12i8 } else { 18i8 };
+        let pad_f = f32::from(pad);
+        let outer_margin_x = (screen.width() * 0.055).clamp(12.0, 64.0);
+        let outer_margin_y = (screen.height() * 0.06).clamp(12.0, 56.0);
+        let modal_w = (screen.width() - outer_margin_x * 2.0 - pad_f * 2.0).max(240.0);
+        let compact_header = modal_w < 680.0;
+        let has_recovery = self.pending_recovery.as_ref().is_some_and(|p| p.is_file());
+        let chrome_h = (if compact_header { 174.0 } else { 136.0 })
+            + if has_recovery { 98.0 } else { 0.0 }
+            + pad_f * 2.0;
+        let body_h = (screen.height() - outer_margin_y * 2.0 - chrome_h).max(110.0);
 
         let mut close_modal = false;
         let mut action_save = false;
@@ -2461,7 +2470,7 @@ impl Viewer {
             .fill(PANEL)
             .stroke(Stroke::new(1.2_f32, Color32::from_rgb(72, 78, 92)))
             .corner_radius(10.0)
-            .inner_margin(Margin::same(18));
+            .inner_margin(Margin::same(pad));
 
         let has_work = self.document.is_some() || !self.timeline.is_empty() || !self.media.is_empty();
         let cur_status = match (&self.project_path, &self.autosave_note) {
@@ -2484,31 +2493,14 @@ impl Viewer {
                 ui.set_width(modal_w);
                 ui.set_max_width(modal_w);
 
-                // Header
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.label(
-                            RichText::new("Proyectos")
-                                .size(17.5)
-                                .strong()
-                                .color(INK),
-                        );
-                        ui.label(RichText::new(&cur_status).size(11.5).color(MUTED));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(RichText::new("×").size(16.0).color(MUTED))
-                                    .min_size(egui::vec2(28.0, 26.0))
-                                    .corner_radius(5.0),
-                            )
-                            .on_hover_text("Cerrar (Esc)")
-                            .clicked()
-                        {
-                            close_modal = true;
-                        }
-                        ui.add_space(4.0);
+                // Header (single row on desktop, two clean rows on narrow windows)
+                let draw_project_actions =
+                    |ui: &mut Ui,
+                     has_work: bool,
+                     action_save: &mut bool,
+                     action_save_as: &mut bool,
+                     action_open_dialog: &mut bool,
+                     action_new_project: &mut bool| {
                         let save_btn = egui::Button::new(
                             RichText::new("Guardar")
                                 .size(12.0)
@@ -2531,7 +2523,7 @@ impl Viewer {
                             );
                         }
                         if save_resp.clicked() {
-                            action_save = true;
+                            *action_save = true;
                         }
                         if ui
                             .add_enabled(
@@ -2543,7 +2535,7 @@ impl Viewer {
                             .on_hover_text("Guardar en un archivo .rdji nuevo (Ctrl+Shift+S)")
                             .clicked()
                         {
-                            action_save_as = true;
+                            *action_save_as = true;
                         }
                         if ui
                             .add(
@@ -2554,7 +2546,7 @@ impl Viewer {
                             .on_hover_text("Explorar archivo de proyecto .rdji en el equipo")
                             .clicked()
                         {
-                            action_open_dialog = true;
+                            *action_open_dialog = true;
                         }
                         if ui
                             .add(
@@ -2565,10 +2557,63 @@ impl Viewer {
                             .on_hover_text("Empezar un proyecto vacío nuevo")
                             .clicked()
                         {
-                            action_new_project = true;
+                            *action_new_project = true;
+                        }
+                    };
+
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Proyectos")
+                                .size(17.5)
+                                .strong()
+                                .color(INK),
+                        );
+                        ui.add(
+                            egui::Label::new(RichText::new(&cur_status).size(11.5).color(MUTED))
+                                .truncate(),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(16.0).color(MUTED))
+                                    .min_size(egui::vec2(28.0, 26.0))
+                                    .corner_radius(5.0),
+                            )
+                            .on_hover_text("Cerrar (Esc)")
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                        if !compact_header {
+                            ui.add_space(4.0);
+                            draw_project_actions(
+                                ui,
+                                has_work,
+                                &mut action_save,
+                                &mut action_save_as,
+                                &mut action_open_dialog,
+                                &mut action_new_project,
+                            );
                         }
                     });
                 });
+                if compact_header {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        draw_project_actions(
+                            ui,
+                            has_work,
+                            &mut action_save,
+                            &mut action_save_as,
+                            &mut action_open_dialog,
+                            &mut action_new_project,
+                        );
+                    });
+                }
 
                 ui.add_space(6.0);
                 ui.separator();
@@ -2686,16 +2731,17 @@ impl Viewer {
                 });
                 ui.add_space(8.0);
 
-                // Large card grid (same clean CapCut look as Medios, scaled up)
+                // Large card grid (same clean CapCut look as Medios, dynamically adapting to window size)
                 egui::ScrollArea::vertical()
                     .id_salt("projects-modal-grid-scroll")
                     .drag_to_scroll(false)
-                    .max_height(max_body_h)
+                    .min_scrolled_height(body_h)
+                    .max_height(body_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if recent_list.is_empty() {
                             let (empty_rect, _) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 200.0),
+                                egui::vec2(ui.available_width(), (body_h - 8.0).max(120.0)),
                                 Sense::hover(),
                             );
                             ui.painter().rect_filled(
@@ -2730,17 +2776,11 @@ impl Viewer {
                                 MUTED,
                             );
                         } else {
-                            let gap = 14.0_f32;
-                            let avail_w = (ui.available_width() - 6.0).max(240.0);
-                            let cols = if avail_w >= 780.0 {
-                                3usize
-                            } else if avail_w >= 480.0 {
-                                2usize
-                            } else {
-                                1usize
-                            };
-                            let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
-                                .clamp(210.0, 320.0);
+                            let gap = if modal_w < 540.0 { 10.0_f32 } else { 14.0_f32 };
+                            let avail_w = (ui.available_width() - 6.0).max(180.0);
+                            let cols = (((avail_w + gap) / 270.0).floor() as usize).clamp(1, 5);
+                            let card_w =
+                                ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).max(160.0);
                             let thumb_h = (card_w * 9.0 / 16.0).round();
                             let card_h = thumb_h + 46.0;
 
@@ -2938,7 +2978,8 @@ impl Viewer {
                                         }
 
                                         // Title & metadata below thumbnail
-                                        let title_str = middle_truncate(&summary.title, 30);
+                                        let max_chars = ((card_w / 7.8) as usize).clamp(14, 48);
+                                        let title_str = middle_truncate(&summary.title, max_chars);
                                         p.text(
                                             egui::pos2(card_rect.left() + 2.0, thumb_rect.bottom() + 8.0),
                                             Align2::LEFT_TOP,
