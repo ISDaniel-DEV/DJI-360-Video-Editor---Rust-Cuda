@@ -340,9 +340,10 @@ pub struct Source {
     preview: (u32, u32),
 }
 
+#[derive(Clone)]
 pub struct ScrubStrip {
     pub lenses: [Lens; 2],
-    /// Sorted list of `(source_frame, frame_pixels, frame_token)` sampled at keyframes.
+    /// Sorted list of `(source_frame, frame_pixels, frame_token)` sampled across the clip.
     pub entries: Vec<(u32, VideoFrame, u64)>,
 }
 
@@ -367,6 +368,15 @@ impl ScrubStrip {
         };
         let (f, ref img, tok) = self.entries[chosen];
         Some((f, img, tok))
+    }
+
+    pub fn merge_frame(&mut self, frame: u32, vf: VideoFrame, token: u64) {
+        let idx = self.entries.partition_point(|(f, _, _)| *f < frame);
+        if idx < self.entries.len() && self.entries[idx].0 == frame {
+            self.entries[idx] = (frame, vf, token);
+        } else {
+            self.entries.insert(idx, (frame, vf, token));
+        }
     }
 
     pub fn byte_size(&self) -> usize {
@@ -466,22 +476,115 @@ impl Source {
         (dims, lenses)
     }
 
-    /// Extracts a compact keyframe scrub strip (`<= 96` frames, `384x384` per lens NV12) in a single
-    /// `-skip_frame nokey` FFmpeg pass so dragging the playhead renders live 360° video at 60–120 FPS.
-    pub fn extract_scrub_strip(
+    /// Two-stage progressive scrub strip extractor:
+    /// 1) Fast keyframe pass (`-skip_frame nokey`, ~0.5 s) so instant scrubbing works immediately.
+    /// 2) Dense ~5 FPS video pass (`select=not(mod(n,step))`, up to 240 frames at `320x320` NV12)
+    ///    streamed in batches for clips up to 90 s so dragging feels like smooth live video.
+    pub fn extract_scrub_strip_progressive(
         &self,
         path: &Path,
         alloc_token: impl Fn() -> u64,
-    ) -> Result<ScrubStrip> {
-        const MAX_SCRUB_FRAMES: usize = 96;
-        let ((width, height), lenses) = self.scaled_lenses_for(384);
+        mut on_update: impl FnMut(ScrubStrip) -> bool,
+    ) -> Result<()> {
+        const MAX_SCRUB_FRAMES: usize = 240;
+        let ((width, height), lenses) = self.scaled_lenses_for(320);
+        let use_cuda = cuda_decode_supported();
+        let total_frames = self.timing.frames.max(1);
+        let dur_secs = self.timing.seconds(total_frames);
+        let src_fps = (1.0 / self.timing.seconds(1)).max(1.0);
+
+        // Stage 1: Fast keyframe pass (~0.5 s)
         let kf_count = self.keyframes.len();
-        let stride = if kf_count > MAX_SCRUB_FRAMES {
+        let kf_stride = if kf_count > MAX_SCRUB_FRAMES {
             kf_count.div_ceil(MAX_SCRUB_FRAMES)
         } else {
             1
         };
-        let use_cuda = cuda_decode_supported();
+        let mut strip = self.run_scrub_pass(
+            path,
+            (width, height),
+            lenses.clone(),
+            use_cuda,
+            true,
+            kf_stride,
+            MAX_SCRUB_FRAMES,
+            &alloc_token,
+            |i, n| {
+                let sampled_kfs: Vec<u32> = self.keyframes.iter().step_by(kf_stride).copied().collect();
+                if sampled_kfs.len() == n || (i < sampled_kfs.len() && sampled_kfs.len().abs_diff(n) <= 2) {
+                    sampled_kfs[i]
+                } else if n <= 1 {
+                    0
+                } else {
+                    ((i as u64 * u64::from(total_frames - 1)) / (n as u64 - 1)) as u32
+                }
+            },
+            None,
+        )?;
+        if !on_update(strip.clone()) {
+            return Ok(());
+        }
+
+        // Stage 2: Dense ~5 FPS pass for clips <= 90 s (up to 240 frames -> 1 frame every ~0.2 s)
+        if dur_secs <= 90.0 {
+            let target_fps = (MAX_SCRUB_FRAMES as f64 / dur_secs.max(1.0)).clamp(2.5, 5.0);
+            let step = (src_fps / target_fps).round().max(1.0) as usize;
+            let avg_gop = if kf_count > 1 {
+                total_frames as usize / kf_count
+            } else {
+                total_frames as usize
+            };
+            if step * 2 < avg_gop || strip.entries.len() < 40 {
+                let mut merged = strip.clone();
+                let mut pending_batch = 0usize;
+                let dense_res = self.run_scrub_pass(
+                    path,
+                    (width, height),
+                    lenses,
+                    use_cuda,
+                    false,
+                    step,
+                    MAX_SCRUB_FRAMES,
+                    &alloc_token,
+                    |i, _| ((i * step) as u32).min(total_frames - 1),
+                    Some(&mut |f_idx: u32, vf: VideoFrame, tok: u64| {
+                        merged.merge_frame(f_idx, vf, tok);
+                        pending_batch += 1;
+                        if pending_batch >= 16 {
+                            pending_batch = 0;
+                            return on_update(merged.clone());
+                        }
+                        true
+                    }),
+                );
+                if dense_res.is_ok() {
+                    if pending_batch > 0 {
+                        let _ = on_update(merged);
+                    } else {
+                        strip = merged;
+                        let _ = on_update(strip);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_scrub_pass(
+        &self,
+        path: &Path,
+        dims: (u32, u32),
+        lenses: [Lens; 2],
+        use_cuda: bool,
+        nokey: bool,
+        stride: usize,
+        max_frames: usize,
+        alloc_token: &impl Fn() -> u64,
+        map_frame: impl Fn(usize, usize) -> u32,
+        mut on_frame: Option<&mut dyn FnMut(u32, VideoFrame, u64) -> bool>,
+    ) -> Result<ScrubStrip> {
+        let (width, height) = dims;
         let select_prefix = if stride > 1 {
             format!("select='not(mod(n\\,{stride}))',")
         } else {
@@ -517,8 +620,11 @@ impl Source {
         } else {
             command.args(["-hwaccel", "auto"]);
         }
+        if nokey {
+            command.args(["-skip_frame", "nokey"]);
+        }
         command
-            .args(["-skip_frame", "nokey", "-i"])
+            .arg("-i")
             .arg(path)
             .args([
                 "-filter_complex",
@@ -548,49 +654,53 @@ impl Source {
             .context("FFmpeg no expuso salida para scrub")?;
         let frame_w = width * 2;
         let byte_len = frame_w as usize * height as usize * 3 / 2;
-        let mut raw_frames: Vec<VideoFrame> = Vec::with_capacity(MAX_SCRUB_FRAMES.min(kf_count.max(16)));
+        let mut raw_frames: Vec<VideoFrame> = Vec::with_capacity(max_frames.min(64));
+        let mut idx = 0usize;
         loop {
-            if raw_frames.len() >= MAX_SCRUB_FRAMES + 4 {
+            if idx >= max_frames + 4 {
                 break;
             }
             let mut pixels = vec![0_u8; byte_len];
             match stdout.read_exact(&mut pixels) {
                 Ok(()) => {
-                    raw_frames.push(VideoFrame::Nv12(Nv12Frame {
+                    let vf = VideoFrame::Nv12(Nv12Frame {
                         width: frame_w,
                         height,
                         buf: Arc::new(Nv12Buffer {
                             data: pixels,
                             pool: None,
                         }),
-                    }));
+                    });
+                    if let Some(cb) = on_frame.as_deref_mut() {
+                        let f_idx = map_frame(idx, max_frames);
+                        let keep_going = cb(f_idx, vf, alloc_token());
+                        idx += 1;
+                        if !keep_going {
+                            break;
+                        }
+                    } else {
+                        raw_frames.push(vf);
+                        idx += 1;
+                    }
                 }
                 Err(_) => break,
             }
         }
         let _ = child.kill();
         let _ = child.wait();
-        ensure!(!raw_frames.is_empty(), "No se extrajeron fotogramas clave de scrub");
-
+        if on_frame.is_some() {
+            return Ok(ScrubStrip {
+                lenses,
+                entries: Vec::new(),
+            });
+        }
+        ensure!(!raw_frames.is_empty(), "No se extrajeron fotogramas de scrub");
         let total_frames = self.timing.frames.max(1);
         let n = raw_frames.len();
-        let sampled_kfs: Vec<u32> = if !self.keyframes.is_empty() {
-            self.keyframes.iter().step_by(stride).copied().collect()
-        } else {
-            Vec::new()
-        };
         let mut entries = Vec::with_capacity(n);
         for (i, frame) in raw_frames.into_iter().enumerate() {
-            let f_idx = if sampled_kfs.len() == n {
-                sampled_kfs[i]
-            } else if i < sampled_kfs.len() && sampled_kfs.len().abs_diff(n) <= 2 {
-                sampled_kfs[i]
-            } else if n <= 1 {
-                0
-            } else {
-                ((i as u64 * u64::from(total_frames - 1)) / (n as u64 - 1)) as u32
-            };
-            entries.push((f_idx.min(total_frames - 1), frame, alloc_token()));
+            let f_idx = map_frame(i, n).min(total_frames - 1);
+            entries.push((f_idx, frame, alloc_token()));
         }
         entries.sort_by_key(|(f, _, _)| *f);
         Ok(ScrubStrip { lenses, entries })

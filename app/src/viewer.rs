@@ -538,7 +538,7 @@ pub struct Viewer {
     scrub_strips: HashMap<String, Arc<ScrubStrip>>,
     scrub_strip_order: VecDeque<String>,
     scrub_strip_queue: VecDeque<(PathBuf, Source)>,
-    scrub_strip_active: Option<(String, Receiver<anyhow::Result<ScrubStrip>>)>,
+    scrub_strip_active: Option<(String, Receiver<ScrubStrip>)>,
     scrub_worker: ScrubWorker,
     scrub_exact: Option<ScrubResult>,
     last_scrub_submit: Instant,
@@ -1256,9 +1256,17 @@ impl Viewer {
         let _ = thread::Builder::new()
             .name("scrub-strip".into())
             .spawn(move || {
-                let res =
-                    source.extract_scrub_strip(&path, crate::playback::next_frame_token);
-                let _ = tx.send(res);
+                let _ = source.extract_scrub_strip_progressive(
+                    &path,
+                    crate::playback::next_frame_token,
+                    |strip| {
+                        let ok = tx.send(strip).is_ok();
+                        if ok {
+                            wake_ctx.request_repaint();
+                        }
+                        ok
+                    },
+                );
                 wake_ctx.request_repaint();
             });
         self.scrub_strip_active = Some((pk, rx));
@@ -1266,41 +1274,56 @@ impl Viewer {
 
     fn poll_scrub(&mut self, ctx: &egui::Context) {
         if let Some(res) = self.scrub_worker.poll_latest() {
+            if let Some(existing) = self.scrub_strips.get_mut(&res.path_key) {
+                if existing.lenses[0].dimensions == res.lenses[0].dimensions {
+                    Arc::make_mut(existing).merge_frame(
+                        res.frame,
+                        res.video_frame.clone(),
+                        res.token,
+                    );
+                }
+            }
             self.scrub_exact = Some(res);
             if self.scrub_time.is_some() {
                 self.rendered = None;
             }
         }
-        let strip_done = match &self.scrub_strip_active {
-            Some((_, rx)) => match rx.try_recv() {
-                Ok(res) => Some(res),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => {
-                    Some(Err(anyhow::anyhow!("scrub strip disconnected")))
-                }
-            },
-            None => None,
-        };
-        if let Some(res) = strip_done {
-            let (pk, _) = self.scrub_strip_active.take().unwrap();
-            if let Ok(strip) = res {
-                const MAX_SCRUB_STRIP_BYTES: usize = 160 * 1024 * 1024;
-                self.scrub_strips.insert(pk.clone(), Arc::new(strip));
-                self.scrub_strip_order.retain(|k| k != &pk);
-                self.scrub_strip_order.push_back(pk);
-                let mut total_bytes: usize =
-                    self.scrub_strips.values().map(|s| s.byte_size()).sum();
-                while total_bytes > MAX_SCRUB_STRIP_BYTES && self.scrub_strip_order.len() > 1 {
-                    if let Some(oldest) = self.scrub_strip_order.pop_front() {
-                        if let Some(removed) = self.scrub_strips.remove(&oldest) {
-                            total_bytes = total_bytes.saturating_sub(removed.byte_size());
-                        }
+        let mut latest_strip: Option<ScrubStrip> = None;
+        let mut finished = false;
+        let mut active_pk: Option<String> = None;
+        if let Some((pk, rx)) = &self.scrub_strip_active {
+            active_pk = Some(pk.clone());
+            loop {
+                match rx.try_recv() {
+                    Ok(strip) => latest_strip = Some(strip),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
                     }
                 }
-                if self.scrub_time.is_some() {
-                    self.rendered = None;
+            }
+        }
+        if let (Some(pk), Some(strip)) = (active_pk, latest_strip) {
+            const MAX_SCRUB_STRIP_BYTES: usize = 240 * 1024 * 1024;
+            self.scrub_strips.insert(pk.clone(), Arc::new(strip));
+            self.scrub_strip_order.retain(|k| k != &pk);
+            self.scrub_strip_order.push_back(pk);
+            let mut total_bytes: usize =
+                self.scrub_strips.values().map(|s| s.byte_size()).sum();
+            while total_bytes > MAX_SCRUB_STRIP_BYTES && self.scrub_strip_order.len() > 1 {
+                if let Some(oldest) = self.scrub_strip_order.pop_front() {
+                    if let Some(removed) = self.scrub_strips.remove(&oldest) {
+                        total_bytes = total_bytes.saturating_sub(removed.byte_size());
+                    }
                 }
             }
+            if self.scrub_time.is_some() {
+                self.rendered = None;
+            }
+        }
+        if finished {
+            self.scrub_strip_active = None;
             self.pump_scrub_strip_queue(ctx);
         }
     }
@@ -4684,15 +4707,16 @@ mod tests {
             let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
             t0.elapsed().as_secs_f64() * 1000.0
         };
-        for _ in 0..200 {
+        for _ in 0..350 {
             run_frame(&ctx, &mut viewer);
             if viewer.document.is_some()
                 && viewer.loading.is_none()
+                && viewer.scrub_strip_active.is_none()
                 && viewer.scrub_strips.contains_key(&path_key(&osv1))
             {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
         let strip = viewer
             .scrub_strips
@@ -4717,16 +4741,16 @@ mod tests {
             rendered_tokens.len()
         );
         assert!(
-            strip_frames >= 5,
-            "Expected multiple scrub keyframes, got {strip_frames}"
+            strip_frames >= 60,
+            "Expected dense ~5 FPS scrub strip, got only {strip_frames} frames"
         );
         assert!(
-            rendered_tokens.len() >= 5,
-            "Scrubbing did not render distinct video frames: {}",
+            rendered_tokens.len() >= 30,
+            "Scrubbing should render smooth dense frames across drag, got {}",
             rendered_tokens.len()
         );
         assert!(
-            max_ui_ms < 50.0,
+            max_ui_ms < 25.0,
             "Live scrubbing blocked UI thread too long: {max_ui_ms:.2} ms"
         );
     }
