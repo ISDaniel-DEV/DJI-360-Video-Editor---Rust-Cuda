@@ -110,6 +110,9 @@ impl Viewer {
         if self.export_dialog.open {
             self.export_modal(ctx);
         }
+        if self.projects_modal_open {
+            self.projects_modal(ctx);
+        }
 
         if let Some(idx) = self.dragging_media {
             if let Some(pos) = ctx.pointer_hover_pos() {
@@ -163,67 +166,39 @@ impl Viewer {
                             );
                         });
                     ui.add_space(4.0);
-                    let mut open_recent: Option<PathBuf> = None;
-                    let mut clear_recents = false;
-                    let mut action_save = false;
-                    let mut action_save_as = false;
-                    let mut action_open = false;
-                    ui.menu_button("Proyecto", |ui| {
-                        if ui.button("Guardar (Ctrl+S)").clicked() {
-                            action_save = true;
-                            ui.close_menu();
+                    let proj_btn = egui::Button::new(
+                        RichText::new("Proyectos")
+                            .size(12.5)
+                            .color(if self.projects_modal_open { SIGNAL } else { INK })
+                            .strong(),
+                    )
+                    .min_size(egui::vec2(84.0, 26.0))
+                    .corner_radius(5.0)
+                    .fill(if self.projects_modal_open {
+                        SIGNAL.gamma_multiply(0.14)
+                    } else {
+                        SUBTLE
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if self.projects_modal_open {
+                            SIGNAL.gamma_multiply(0.65)
+                        } else {
+                            EDGE
+                        },
+                    ));
+                    let proj_resp = ui
+                        .add(proj_btn)
+                        .on_hover_text("Abrir gestor de proyectos recientes y guardado (Ctrl+P)");
+                    if self.projects_modal_open {
+                        amber_glow_rect(ui.painter(), proj_resp.rect, 5.0, 0.8);
+                    }
+                    if proj_resp.clicked() {
+                        if self.projects_modal_open {
+                            self.projects_modal_open = false;
+                        } else {
+                            self.open_projects_modal(ctx);
                         }
-                        if ui.button("Guardar como… (Ctrl+Shift+S)").clicked() {
-                            action_save_as = true;
-                            ui.close_menu();
-                        }
-                        if ui.button("Abrir proyecto… (.rdji)").clicked() {
-                            action_open = true;
-                            ui.close_menu();
-                        }
-                        ui.separator();
-                        ui.menu_button("Proyectos recientes", |ui| {
-                            if self.recent_projects.is_empty() {
-                                ui.label(RichText::new("No hay proyectos recientes").color(MUTED));
-                            } else {
-                                for recent in &self.recent_projects {
-                                    let exists = recent.exists();
-                                    let label = recent
-                                        .file_name()
-                                        .unwrap_or(recent.as_os_str())
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    let resp = ui
-                                        .add_enabled(exists, egui::Button::new(label))
-                                        .on_hover_text(recent.display().to_string());
-                                    if resp.clicked() {
-                                        open_recent = Some(recent.clone());
-                                        ui.close_menu();
-                                    }
-                                }
-                                ui.separator();
-                                if ui.button("Limpiar recientes").clicked() {
-                                    clear_recents = true;
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    });
-                    if action_save {
-                        self.save_project(false);
-                    }
-                    if action_save_as {
-                        self.save_project(true);
-                    }
-                    if action_open {
-                        self.open_project_dialog(ctx);
-                    }
-                    if let Some(p) = open_recent {
-                        self.open_project(ctx, p);
-                    }
-                    if clear_recents {
-                        crate::project::clear_recent_projects();
-                        self.recent_projects.clear();
                     }
                     let proj_label = match (&self.project_path, &self.autosave_note) {
                         (Some(p), Some(note)) => format!("{} · {note}", name(p)),
@@ -231,7 +206,16 @@ impl Viewer {
                         (None, Some(note)) => format!("Sin guardar · {note}"),
                         (None, None) => "Sin guardar".to_owned(),
                     };
-                    ui.label(RichText::new(proj_label).size(11.5).color(MUTED));
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new(proj_label).size(11.5).color(MUTED))
+                                .frame(false),
+                        )
+                        .on_hover_text("Haz clic para ver proyectos recientes y opciones de guardado")
+                        .clicked()
+                    {
+                        self.open_projects_modal(ctx);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let can_open_export = self.document.is_some() || !self.timeline.is_empty();
                         let exporting = self.export.is_some();
@@ -2457,6 +2441,663 @@ impl Viewer {
         }
     }
 
+    fn projects_modal(&mut self, ctx: &egui::Context) {
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 64.0).clamp(560.0, 980.0);
+        let max_body_h = (screen.height() - 185.0).clamp(260.0, 560.0);
+
+        let mut close_modal = false;
+        let mut action_save = false;
+        let mut action_save_as = false;
+        let mut action_open_dialog = false;
+        let mut action_new_project = false;
+        let mut open_project_path: Option<PathBuf> = None;
+        let mut reveal_project_path: Option<PathBuf> = None;
+        let mut remove_recent_path: Option<PathBuf> = None;
+        let mut clear_all_recents = false;
+        let mut dismiss_recovery = false;
+
+        let frame = Frame::new()
+            .fill(PANEL)
+            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(72, 78, 92)))
+            .corner_radius(10.0)
+            .inner_margin(Margin::same(18));
+
+        let has_work = self.document.is_some() || !self.timeline.is_empty() || !self.media.is_empty();
+        let cur_status = match (&self.project_path, &self.autosave_note) {
+            (Some(p), Some(note)) => format!("Editando: {} · {note}", name(p)),
+            (Some(p), None) => format!("Editando: {}", name(p)),
+            (None, Some(note)) => format!("Proyecto sin guardar · {note}"),
+            (None, None) => {
+                if has_work {
+                    "Proyecto actual sin guardar".to_owned()
+                } else {
+                    "Selecciona un proyecto reciente o crea uno nuevo".to_owned()
+                }
+            }
+        };
+
+        let modal_resp = egui::Modal::new(egui::Id::new("reversedji-projects-modal"))
+            .backdrop_color(Color32::from_rgba_unmultiplied(6, 8, 12, 198))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+                ui.set_max_width(modal_w);
+
+                // Header
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.label(
+                            RichText::new("Proyectos")
+                                .size(17.5)
+                                .strong()
+                                .color(INK),
+                        );
+                        ui.label(RichText::new(&cur_status).size(11.5).color(MUTED));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("×").size(16.0).color(MUTED))
+                                    .min_size(egui::vec2(28.0, 26.0))
+                                    .corner_radius(5.0),
+                            )
+                            .on_hover_text("Cerrar (Esc)")
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                        ui.add_space(4.0);
+                        let save_btn = egui::Button::new(
+                            RichText::new("Guardar")
+                                .size(12.0)
+                                .strong()
+                                .color(if has_work { VIEWPORT } else { MUTED }),
+                        )
+                        .min_size(egui::vec2(78.0, 28.0))
+                        .corner_radius(5.5)
+                        .fill(if has_work { SIGNAL } else { SUBTLE })
+                        .stroke(Stroke::NONE);
+                        let save_resp = ui
+                            .add_enabled(has_work, save_btn)
+                            .on_hover_text("Guardar proyecto actual (Ctrl+S)");
+                        if has_work {
+                            amber_glow_rect(
+                                ui.painter(),
+                                save_resp.rect,
+                                5.5,
+                                if save_resp.hovered() { 1.35 } else { 0.85 },
+                            );
+                        }
+                        if save_resp.clicked() {
+                            action_save = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                has_work,
+                                egui::Button::new(RichText::new("Guardar como…").size(12.0))
+                                    .min_size(egui::vec2(104.0, 28.0))
+                                    .corner_radius(5.5),
+                            )
+                            .on_hover_text("Guardar en un archivo .rdji nuevo (Ctrl+Shift+S)")
+                            .clicked()
+                        {
+                            action_save_as = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("Abrir .rdji…").size(12.0))
+                                    .min_size(egui::vec2(88.0, 28.0))
+                                    .corner_radius(5.5),
+                            )
+                            .on_hover_text("Explorar archivo de proyecto .rdji en el equipo")
+                            .clicked()
+                        {
+                            action_open_dialog = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("+ Nuevo").size(12.0))
+                                    .min_size(egui::vec2(72.0, 28.0))
+                                    .corner_radius(5.5),
+                            )
+                            .on_hover_text("Empezar un proyecto vacío nuevo")
+                            .clicked()
+                        {
+                            action_new_project = true;
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Pending auto/emergency recovery banner (with preview frame)
+                if let Some(rec_path) = self.pending_recovery.clone().filter(|p| p.is_file()) {
+                    let rec_key = path_key(&rec_path);
+                    let rec_entry = self.project_cards.get(&rec_key);
+                    Frame::new()
+                        .fill(Color32::from_rgb(26, 23, 18))
+                        .stroke(Stroke::new(1.1_f32, SIGNAL.gamma_multiply(0.65)))
+                        .corner_radius(8.0)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (thumb_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(116.0, 65.0),
+                                    Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    thumb_rect,
+                                    6.0,
+                                    Color32::from_rgb(14, 16, 22),
+                                );
+                                if let Some(tex) = rec_entry.and_then(|e| e.texture.as_ref()) {
+                                    ui.painter().image(tex.id(), thumb_rect, UV, Color32::WHITE);
+                                } else {
+                                    draw_axis(ui, thumb_rect.center(), 11.0, SIGNAL);
+                                }
+                                ui.painter().rect_stroke(
+                                    thumb_rect,
+                                    6.0,
+                                    Stroke::new(1.0_f32, SIGNAL.gamma_multiply(0.45)),
+                                    StrokeKind::Inside,
+                                );
+                                ui.add_space(8.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Guardado automático / de emergencia disponible")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(SIGNAL),
+                                    );
+                                    let rec_title = rec_entry
+                                        .map(|e| e.summary.title.as_str())
+                                        .unwrap_or("autoguardado");
+                                    let rec_rel = rec_entry
+                                        .map(|e| {
+                                            crate::project::format_relative_time(
+                                                e.summary.modified_secs,
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    let sub = if rec_rel.is_empty() {
+                                        rec_title.to_owned()
+                                    } else {
+                                        format!("{rec_title} · {rec_rel}")
+                                    };
+                                    ui.label(RichText::new(sub).size(11.5).color(MUTED));
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Descartar")
+                                                .min_size(egui::vec2(76.0, 28.0))
+                                                .corner_radius(5.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        dismiss_recovery = true;
+                                    }
+                                    let rec_btn = egui::Button::new(
+                                        RichText::new("Recuperar")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(VIEWPORT),
+                                    )
+                                    .min_size(egui::vec2(92.0, 28.0))
+                                    .corner_radius(5.0)
+                                    .fill(SIGNAL)
+                                    .stroke(Stroke::NONE);
+                                    let r_resp = ui.add(rec_btn);
+                                    amber_glow_rect(
+                                        ui.painter(),
+                                        r_resp.rect,
+                                        5.0,
+                                        if r_resp.hovered() { 1.35 } else { 0.85 },
+                                    );
+                                    if r_resp.clicked() {
+                                        open_project_path = Some(rec_path.clone());
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                // Section header
+                let recent_list: Vec<PathBuf> = self.recent_projects.clone();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Proyectos recientes")
+                            .size(13.0)
+                            .strong()
+                            .color(INK),
+                    );
+                    if !recent_list.is_empty() {
+                        ui.label(
+                            RichText::new(format!("({})", recent_list.len()))
+                                .size(11.5)
+                                .color(MUTED),
+                        );
+                    }
+                });
+                ui.add_space(8.0);
+
+                // Large card grid (same clean CapCut look as Medios, scaled up)
+                egui::ScrollArea::vertical()
+                    .id_salt("projects-modal-grid-scroll")
+                    .drag_to_scroll(false)
+                    .max_height(max_body_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if recent_list.is_empty() {
+                            let (empty_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 200.0),
+                                Sense::hover(),
+                            );
+                            ui.painter().rect_filled(
+                                empty_rect,
+                                8.0,
+                                Color32::from_rgb(17, 19, 24),
+                            );
+                            ui.painter().rect_stroke(
+                                empty_rect,
+                                8.0,
+                                Stroke::new(1.0_f32, EDGE),
+                                StrokeKind::Inside,
+                            );
+                            draw_axis(
+                                ui,
+                                empty_rect.center() - egui::vec2(0.0, 26.0),
+                                18.0,
+                                MUTED,
+                            );
+                            ui.painter().text(
+                                empty_rect.center() + egui::vec2(0.0, 10.0),
+                                Align2::CENTER_CENTER,
+                                "Todavía no hay proyectos recientes",
+                                FontId::proportional(14.0),
+                                INK,
+                            );
+                            ui.painter().text(
+                                empty_rect.center() + egui::vec2(0.0, 32.0),
+                                Align2::CENTER_CENTER,
+                                "Guarda tu edición actual con Guardar (Ctrl+S) o abre un archivo .rdji",
+                                FontId::proportional(11.5),
+                                MUTED,
+                            );
+                        } else {
+                            let gap = 14.0_f32;
+                            let avail_w = (ui.available_width() - 6.0).max(240.0);
+                            let cols = if avail_w >= 780.0 {
+                                3usize
+                            } else if avail_w >= 480.0 {
+                                2usize
+                            } else {
+                                1usize
+                            };
+                            let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32)
+                                .clamp(210.0, 320.0);
+                            let thumb_h = (card_w * 9.0 / 16.0).round();
+                            let card_h = thumb_h + 46.0;
+
+                            for row in recent_list.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for proj_path in row {
+                                        let key = path_key(proj_path);
+                                        let entry = self.project_cards.get(&key);
+                                        let summary = entry
+                                            .map(|e| e.summary.clone())
+                                            .unwrap_or_else(|| {
+                                                crate::project::load_project_summary(proj_path)
+                                            });
+                                        let is_current = self
+                                            .project_path
+                                            .as_ref()
+                                            .is_some_and(|p| same_path(p, proj_path));
+
+                                        let (card_rect, resp) = ui.allocate_exact_size(
+                                            egui::vec2(card_w, card_h),
+                                            Sense::click(),
+                                        );
+                                        let thumb_rect = Rect::from_min_size(
+                                            card_rect.min,
+                                            egui::vec2(card_w, thumb_h),
+                                        );
+                                        let hovered = resp.hovered();
+                                        let p = ui.painter();
+
+                                        // Card thumbnail background
+                                        p.rect_filled(
+                                            thumb_rect,
+                                            8.0,
+                                            Color32::from_rgb(16, 18, 24),
+                                        );
+                                        if let Some(tex) = entry.and_then(|e| e.texture.as_ref()) {
+                                            p.image(tex.id(), thumb_rect, UV, Color32::WHITE);
+                                            // Subtle dark scrim at bottom for contrast
+                                            let scrim = Rect::from_min_max(
+                                                egui::pos2(thumb_rect.left(), thumb_rect.bottom() - 34.0),
+                                                thumb_rect.max,
+                                            );
+                                            p.rect_filled(
+                                                scrim,
+                                                egui::CornerRadius {
+                                                    nw: 0,
+                                                    ne: 0,
+                                                    sw: 8,
+                                                    se: 8,
+                                                },
+                                                Color32::from_rgba_unmultiplied(8, 10, 14, 115),
+                                            );
+                                        } else {
+                                            // Clean dark 360° project placeholder
+                                            let c = thumb_rect.center();
+                                            p.circle_stroke(
+                                                c,
+                                                22.0,
+                                                Stroke::new(
+                                                    1.2_f32,
+                                                    Color32::from_rgb(56, 62, 76),
+                                                ),
+                                            );
+                                            draw_axis(
+                                                ui,
+                                                c,
+                                                12.0,
+                                                Color32::from_rgb(104, 112, 130),
+                                            );
+                                            p.text(
+                                                c + egui::vec2(0.0, 34.0),
+                                                Align2::CENTER_CENTER,
+                                                if summary.exists {
+                                                    "Vista previa 360°"
+                                                } else {
+                                                    "Archivo no encontrado"
+                                                },
+                                                FontId::proportional(10.5),
+                                                if summary.exists { MUTED } else { ALERT },
+                                            );
+                                        }
+
+                                        // Border + amber glow on hover / active project
+                                        let border_col = if is_current {
+                                            SIGNAL
+                                        } else if hovered && summary.exists {
+                                            SIGNAL.gamma_multiply(0.85)
+                                        } else {
+                                            Color32::from_rgb(48, 53, 64)
+                                        };
+                                        p.rect_stroke(
+                                            thumb_rect,
+                                            8.0,
+                                            Stroke::new(
+                                                if is_current || hovered { 1.5_f32 } else { 1.0_f32 },
+                                                border_col,
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                        if is_current || (hovered && summary.exists) {
+                                            amber_glow_rect(
+                                                p,
+                                                thumb_rect,
+                                                8.0,
+                                                if hovered { 1.1 } else { 0.65 },
+                                            );
+                                        }
+
+                                        // Top-left badge ("Abierto" if current, matching "Añadido" in Medios)
+                                        if is_current {
+                                            let badge = Rect::from_min_size(
+                                                thumb_rect.left_top() + egui::vec2(8.0, 8.0),
+                                                egui::vec2(56.0, 19.0),
+                                            );
+                                            p.rect_filled(
+                                                badge,
+                                                4.0,
+                                                Color32::from_rgba_unmultiplied(18, 16, 12, 220),
+                                            );
+                                            p.rect_stroke(
+                                                badge,
+                                                4.0,
+                                                Stroke::new(0.9_f32, SIGNAL.gamma_multiply(0.75)),
+                                                StrokeKind::Inside,
+                                            );
+                                            p.text(
+                                                badge.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Abierto",
+                                                FontId::proportional(10.5),
+                                                SIGNAL,
+                                            );
+                                        } else if !summary.exists {
+                                            let badge = Rect::from_min_size(
+                                                thumb_rect.left_top() + egui::vec2(8.0, 8.0),
+                                                egui::vec2(76.0, 19.0),
+                                            );
+                                            p.rect_filled(
+                                                badge,
+                                                4.0,
+                                                Color32::from_rgba_unmultiplied(45, 16, 18, 225),
+                                            );
+                                            p.text(
+                                                badge.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Sin archivo",
+                                                FontId::proportional(10.0),
+                                                ALERT,
+                                            );
+                                        }
+
+                                        // Top-right duration pill (matching Medios!)
+                                        if summary.duration_sec > 0.05 {
+                                            let dur_txt = timecode(summary.duration_sec);
+                                            let dur_rect = Rect::from_min_size(
+                                                egui::pos2(
+                                                    thumb_rect.right() - 56.0,
+                                                    thumb_rect.top() + 8.0,
+                                                ),
+                                                egui::vec2(48.0, 19.0),
+                                            );
+                                            p.rect_filled(
+                                                dur_rect,
+                                                4.0,
+                                                Color32::from_rgba_unmultiplied(10, 12, 16, 200),
+                                            );
+                                            p.text(
+                                                dur_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                dur_txt,
+                                                FontId::monospace(10.5),
+                                                INK,
+                                            );
+                                        }
+
+                                        // Bottom-left hover "Abrir" pill
+                                        if hovered && summary.exists {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            let open_pill = Rect::from_min_size(
+                                                egui::pos2(
+                                                    thumb_rect.left() + 8.0,
+                                                    thumb_rect.bottom() - 28.0,
+                                                ),
+                                                egui::vec2(62.0, 20.0),
+                                            );
+                                            p.rect_filled(open_pill, 4.5, SIGNAL);
+                                            p.text(
+                                                open_pill.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Abrir",
+                                                FontId::proportional(11.0),
+                                                VIEWPORT,
+                                            );
+                                        }
+
+                                        // Title & metadata below thumbnail
+                                        let title_str = middle_truncate(&summary.title, 30);
+                                        p.text(
+                                            egui::pos2(card_rect.left() + 2.0, thumb_rect.bottom() + 8.0),
+                                            Align2::LEFT_TOP,
+                                            title_str,
+                                            FontId::proportional(13.0),
+                                            if summary.exists { INK } else { MUTED },
+                                        );
+                                        let clips_lbl = match summary.clip_count {
+                                            0 => "Sin clips".to_owned(),
+                                            1 => "1 clip".to_owned(),
+                                            n => format!("{n} clips"),
+                                        };
+                                        let rel = crate::project::format_relative_time(
+                                            summary.modified_secs,
+                                        );
+                                        let meta_line = if rel.is_empty() {
+                                            clips_lbl
+                                        } else {
+                                            format!("{clips_lbl} · {rel}")
+                                        };
+                                        p.text(
+                                            egui::pos2(
+                                                card_rect.left() + 2.0,
+                                                thumb_rect.bottom() + 26.0,
+                                            ),
+                                            Align2::LEFT_TOP,
+                                            meta_line,
+                                            FontId::proportional(11.0),
+                                            MUTED,
+                                        );
+
+                                        let resp = resp.on_hover_text(
+                                            proj_path.display().to_string(),
+                                        );
+                                        if resp.clicked() && summary.exists {
+                                            open_project_path = Some(proj_path.clone());
+                                        }
+                                        let path_ctx = proj_path.clone();
+                                        let exists_ctx = summary.exists;
+                                        resp.context_menu(|ui| {
+                                            ui.set_min_width(195.0);
+                                            if ui
+                                                .add_enabled(
+                                                    exists_ctx,
+                                                    egui::Button::new("Abrir proyecto"),
+                                                )
+                                                .clicked()
+                                            {
+                                                open_project_path = Some(path_ctx.clone());
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .add_enabled(
+                                                    exists_ctx,
+                                                    egui::Button::new("Abrir ubicación del archivo"),
+                                                )
+                                                .clicked()
+                                            {
+                                                reveal_project_path = Some(path_ctx.clone());
+                                                ui.close_menu();
+                                            }
+                                            ui.separator();
+                                            if ui.button("Quitar de recientes").clicked() {
+                                                remove_recent_path = Some(path_ctx.clone());
+                                                ui.close_menu();
+                                            }
+                                        });
+                                    }
+                                });
+                                ui.add_space(10.0);
+                            }
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                // Footer
+                ui.horizontal(|ui| {
+                    if !recent_list.is_empty() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Limpiar recientes").size(11.5).color(MUTED),
+                                )
+                                .corner_radius(5.0),
+                            )
+                            .clicked()
+                        {
+                            clear_all_recents = true;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new("Cerrar")
+                                    .min_size(egui::vec2(86.0, 30.0))
+                                    .corner_radius(5.5),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+            });
+
+        if modal_resp.should_close() {
+            close_modal = true;
+        }
+        if action_save {
+            self.save_project(false);
+            if let Some(p) = self.project_path.clone() {
+                self.save_preview_thumbnail_for(&p, Some(ctx));
+            }
+        }
+        if action_save_as {
+            self.save_project(true);
+            if let Some(p) = self.project_path.clone() {
+                self.save_preview_thumbnail_for(&p, Some(ctx));
+            }
+        }
+        if action_open_dialog {
+            self.projects_modal_open = false;
+            self.open_project_dialog(ctx);
+            return;
+        }
+        if action_new_project {
+            self.new_empty_project();
+            close_modal = true;
+        }
+        if let Some(p) = open_project_path {
+            self.projects_modal_open = false;
+            self.open_project(ctx, p);
+            return;
+        }
+        if let Some(p) = reveal_project_path {
+            reveal_in_file_explorer(&p);
+        }
+        if let Some(p) = remove_recent_path {
+            crate::project::remove_recent_project(&p);
+            self.recent_projects = crate::project::load_recent_projects();
+            self.project_cards.remove(&path_key(&p));
+        }
+        if clear_all_recents {
+            crate::project::clear_recent_projects();
+            self.recent_projects.clear();
+            self.project_cards.clear();
+        }
+        if dismiss_recovery {
+            crate::project::clear_pending_recovery();
+            self.pending_recovery = None;
+        }
+        if close_modal {
+            self.projects_modal_open = false;
+        }
+    }
+
     fn inspector(&mut self, ctx: &egui::Context, default_width: f32, adapted_width: Option<f32>) -> f32 {
         let screen_w = ctx.screen_rect().width().max(1.0);
         let min_w = INSPECTOR_MIN_WIDTH.min((screen_w * 0.50).max(290.0));
@@ -4398,56 +5039,26 @@ impl Viewer {
                     }
                 }
                 if !self.recent_projects.is_empty() {
-                    ui.add_space(14.0);
-                    let mut picked_recent: Option<PathBuf> = None;
-                    let recents: Vec<PathBuf> = self
-                        .recent_projects
-                        .iter()
-                        .filter(|p| p.exists())
-                        .take(5)
-                        .cloned()
-                        .collect();
-                    if !recents.is_empty() {
-                        Frame::new()
-                            .fill(Color32::from_rgb(18, 20, 26))
-                            .stroke(Stroke::new(1.0_f32, EDGE))
-                            .corner_radius(8.0)
-                            .inner_margin(Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.set_max_width(360.0);
-                                ui.label(
-                                    RichText::new("Proyectos recientes")
-                                        .size(12.5)
-                                        .strong()
-                                        .color(INK),
-                                );
-                                ui.add_space(4.0);
-                                for recent in recents {
-                                    let title = recent
-                                        .file_name()
-                                        .unwrap_or(recent.as_os_str())
-                                        .to_string_lossy()
-                                        .into_owned();
-                                    let dir = recent
-                                        .parent()
-                                        .map(|d| d.display().to_string())
-                                        .unwrap_or_default();
-                                    let row = ui
-                                        .add_sized(
-                                            [330.0, 26.0],
-                                            egui::Button::new(
-                                                RichText::new(title).size(12.0).color(INK),
-                                            ),
-                                        )
-                                        .on_hover_text(dir);
-                                    if row.clicked() {
-                                        picked_recent = Some(recent);
-                                    }
-                                }
-                            });
-                        if let Some(p) = picked_recent {
+                    ui.add_space(12.0);
+                    let count = self.recent_projects.iter().filter(|p| p.exists()).count();
+                    if count > 0 {
+                        let btn = egui::Button::new(
+                            RichText::new(format!("Proyectos recientes ({count})"))
+                                .size(12.5)
+                                .strong()
+                                .color(INK),
+                        )
+                        .min_size(egui::vec2(210.0, 32.0))
+                        .corner_radius(6.0)
+                        .fill(Color32::from_rgb(24, 27, 34))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(64, 70, 84)));
+                        if ui
+                            .add(btn)
+                            .on_hover_text("Abrir la ventana superpuesta de proyectos recientes (Ctrl+P)")
+                            .clicked()
+                        {
                             let ctx_clone = ui.ctx().clone();
-                            self.open_project(&ctx_clone, p);
+                            self.open_projects_modal(&ctx_clone);
                         }
                     }
                 }

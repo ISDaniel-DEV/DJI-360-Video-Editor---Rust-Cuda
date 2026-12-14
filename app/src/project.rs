@@ -729,6 +729,192 @@ pub fn clear_recent_projects() {
     }
 }
 
+pub fn remove_recent_project(project_path: &Path) {
+    let Some(store) = recent_store_path() else {
+        return;
+    };
+    let mut items = load_recent_projects();
+    items.retain(|p| !same_path_ci(p, project_path));
+    if let Some(parent) = store.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let body: String = items
+        .iter()
+        .map(|p| format!("{}\n", p.to_string_lossy()))
+        .collect();
+    let _ = fs::write(store, body);
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectSummary {
+    pub title: String,
+    pub clip_count: usize,
+    pub duration_sec: f64,
+    pub modified_secs: Option<u64>,
+    pub first_media: Option<PathBuf>,
+    pub exists: bool,
+}
+
+pub fn load_project_summary(path: &Path) -> ProjectSummary {
+    let title = path
+        .file_stem()
+        .or_else(|| path.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Proyecto".to_owned());
+    let exists = path.is_file();
+    let modified_secs = fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let mut clip_count = 0usize;
+    let mut duration_sec = 0.0_f64;
+    let mut first_clip_media: Option<PathBuf> = None;
+    let mut first_listed_media: Option<PathBuf> = None;
+
+    if let Ok(content) = fs::read_to_string(path) {
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("MEDIA|") {
+                if first_listed_media.is_none() {
+                    let p = PathBuf::from(unescape(rest));
+                    if !p.as_os_str().is_empty() {
+                        first_listed_media = Some(p);
+                    }
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("CLIP|") {
+                let parts: Vec<&str> = rest.split('|').collect();
+                if parts.len() >= 7 {
+                    clip_count += 1;
+                    let tl_start = parts[4].parse::<f64>().unwrap_or(0.0).max(0.0);
+                    let in_t = parts[5].parse::<f64>().unwrap_or(0.0).max(0.0);
+                    let out_t = parts[6].parse::<f64>().unwrap_or(in_t).max(in_t);
+                    let end = tl_start + (out_t - in_t);
+                    if end.is_finite() && end > duration_sec {
+                        duration_sec = end;
+                    }
+                    if first_clip_media.is_none() {
+                        let p = PathBuf::from(unescape(parts[0]));
+                        if !p.as_os_str().is_empty() {
+                            first_clip_media = Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ProjectSummary {
+        title,
+        clip_count,
+        duration_sec,
+        modified_secs,
+        first_media: first_clip_media.or(first_listed_media),
+        exists,
+    }
+}
+
+pub fn format_relative_time(modified_secs: Option<u64>) -> String {
+    let Some(ts) = modified_secs else {
+        return String::new();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(ts, |d| d.as_secs());
+    let diff = now.saturating_sub(ts);
+    if diff < 60 {
+        "Hace un momento".to_owned()
+    } else if diff < 3600 {
+        format!("Hace {} min", diff / 60)
+    } else if diff < 86_400 {
+        format!("Hace {} h", diff / 3600)
+    } else if diff < 172_800 {
+        "Ayer".to_owned()
+    } else {
+        format!("Hace {} días", diff / 86_400)
+    }
+}
+
+fn fnv1a_path_hash(path: &Path) -> u64 {
+    let key = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+pub fn project_thumbnail_path(project_path: &Path) -> Option<PathBuf> {
+    let base = recent_store_path()?.parent()?.join("thumbnails");
+    Some(base.join(format!("{:016x}.jpg", fnv1a_path_hash(project_path))))
+}
+
+pub fn save_project_thumbnail(project_path: &Path, width: u32, height: u32, rgba: &[u8]) -> bool {
+    if width == 0 || height == 0 || rgba.len() < (width as usize * height as usize * 4) {
+        return false;
+    }
+    let Some(thumb_path) = project_thumbnail_path(project_path) else {
+        return false;
+    };
+    if let Some(parent) = thumb_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for px in rgba.chunks_exact(4).take(width as usize * height as usize) {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    let Some(img) = image::RgbImage::from_raw(width, height, rgb) else {
+        return false;
+    };
+    // Center-crop to 16:9 and resize cleanly to 480x270
+    let target_aspect = 16.0_f32 / 9.0_f32;
+    let src_aspect = width as f32 / height as f32;
+    let cropped = if (src_aspect - target_aspect).abs() > 0.03 {
+        let (cw, ch) = if src_aspect > target_aspect {
+            ((height as f32 * target_aspect).round() as u32, height)
+        } else {
+            (width, (width as f32 / target_aspect).round() as u32)
+        };
+        let cw = cw.clamp(2, width);
+        let ch = ch.clamp(2, height);
+        let cx = (width - cw) / 2;
+        let cy = (height - ch) / 2;
+        image::imageops::crop_imm(&img, cx, cy, cw, ch).to_image()
+    } else {
+        img
+    };
+    let resized = image::imageops::resize(
+        &cropped,
+        480,
+        270,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut jpeg = Vec::with_capacity(32 * 1024);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
+    if enc
+        .encode(resized.as_raw(), resized.width(), resized.height(), image::ExtendedColorType::Rgb8)
+        .is_err()
+    {
+        return false;
+    }
+    let tmp = thumb_path.with_extension("jpg.tmp");
+    if fs::write(&tmp, &jpeg).is_ok() && fs::rename(&tmp, &thumb_path).is_ok() {
+        return true;
+    }
+    let _ = fs::remove_file(&tmp);
+    fs::write(thumb_path, jpeg).is_ok()
+}
+
+pub fn load_project_thumbnail_rgba(project_path: &Path) -> Option<(usize, usize, Vec<u8>)> {
+    let thumb_path = project_thumbnail_path(project_path)?;
+    let bytes = fs::read(thumb_path).ok()?;
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    Some((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+}
+
 fn recovery_dir() -> Option<PathBuf> {
     recent_store_path()
         .and_then(|p| p.parent().map(|dir| dir.join("recovery")))

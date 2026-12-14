@@ -606,12 +606,26 @@ struct ProjectFingerprint {
     volume_milli: i32,
 }
 
+struct ProjectCardEntry {
+    summary: crate::project::ProjectSummary,
+    texture: Option<TextureHandle>,
+}
+
+struct ProjectThumbResult {
+    key: String,
+    summary: crate::project::ProjectSummary,
+    rgba: Option<(usize, usize, Vec<u8>)>,
+}
+
 pub struct Viewer {
     document: Option<Document>,
     loading: Option<(PathBuf, Receiver<anyhow::Result<Document>>)>,
     import_queue: VecDeque<PathBuf>,
     project_path: Option<PathBuf>,
     recent_projects: Vec<PathBuf>,
+    projects_modal_open: bool,
+    project_cards: HashMap<String, ProjectCardEntry>,
+    project_thumb_rx: Option<Receiver<ProjectThumbResult>>,
     pending_recovery: Option<PathBuf>,
     autosave_note: Option<String>,
     last_autosave_fp: Option<ProjectFingerprint>,
@@ -765,6 +779,9 @@ impl Viewer {
             import_queue: VecDeque::new(),
             project_path: None,
             recent_projects: crate::project::load_recent_projects(),
+            projects_modal_open: false,
+            project_cards: HashMap::new(),
+            project_thumb_rx: None,
             pending_recovery,
             autosave_note: None,
             last_autosave_fp: None,
@@ -1344,6 +1361,279 @@ impl Viewer {
         count
     }
 
+    fn capture_current_preview_rgba(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        let w = 480usize;
+        let h = 270usize;
+        let sample_t = self.scrub_time.unwrap_or(self.playhead_sec);
+        let stack: Vec<TimelineClip> = self
+            .timeline
+            .visible_clips_at(sample_t)
+            .into_iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+
+        if !stack.is_empty() {
+            let top_idx = stack.len() - 1;
+            let mut resolved_layers: Vec<(TimelineClip, Clip, u64, Camera, Rotation)> =
+                Vec::with_capacity(stack.len());
+            for (i, layer_clip) in stack.iter().enumerate() {
+                let target_f = layer_clip.source_frame_at(sample_t);
+                if let Some((clip, tok, rot)) = self.resolve_scrub_frame(layer_clip, target_f) {
+                    let cam = if i == top_idx {
+                        self.camera
+                    } else {
+                        interpolate_camera(
+                            &layer_clip.edits.keyframes,
+                            target_f,
+                            layer_clip.edits.easing,
+                        )
+                        .unwrap_or_default()
+                    };
+                    resolved_layers.push((layer_clip.clone(), clip, tok, cam, rot));
+                }
+            }
+            if !resolved_layers.is_empty() {
+                let top = resolved_layers.last().unwrap();
+                let pixels = if resolved_layers.len() == 1 && top.0.is_opaque_fullscreen() {
+                    let mut rgba = self
+                        .engine
+                        .render_rgba(&top.1, top.2, top.3, top.4, self.stitch, w, h);
+                    apply_image_adjustments(&mut rgba, w, h, 4, &top.0.edits.image);
+                    rgba
+                } else {
+                    let mut canvas = vec![0_u8; w * h * 4];
+                    for px in canvas.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                    for (layer_clip, clip, tok, cam, rot) in &resolved_layers {
+                        let (ow, oh) = overlay_dimensions(w, h, layer_clip.edits.scale);
+                        let mut layer_rgba = self
+                            .engine
+                            .render_rgba(clip, *tok, *cam, *rot, self.stitch, ow, oh);
+                        apply_image_adjustments(&mut layer_rgba, ow, oh, 4, &layer_clip.edits.image);
+                        composite_layer_over(
+                            &mut canvas,
+                            w,
+                            h,
+                            &layer_rgba,
+                            ow,
+                            oh,
+                            layer_clip.edits.pos_x,
+                            layer_clip.edits.pos_y,
+                            layer_clip.edits.opacity,
+                            4,
+                            Some(layer_clip.edits.image.mask),
+                        );
+                    }
+                    canvas
+                };
+                return Some((w as u32, h as u32, pixels));
+            }
+        }
+
+        if let Some(doc) = &self.document {
+            let rot = self.correction();
+            let mut rgba =
+                self.engine
+                    .render_rgba(&doc.clip, doc.frame_token, self.camera, rot, self.stitch, w, h);
+            let img_adj = self.current_edits().image.clone();
+            apply_image_adjustments(&mut rgba, w, h, 4, &img_adj);
+            return Some((w as u32, h as u32, rgba));
+        }
+        None
+    }
+
+    fn save_preview_thumbnail_for(&mut self, project_path: &Path, ctx: Option<&egui::Context>) {
+        if let Some((w, h, rgba)) = self.capture_current_preview_rgba() {
+            let save_path = project_path.to_path_buf();
+            let rgba_for_disk = rgba.clone();
+            let _ = thread::Builder::new()
+                .name("project-thumb-save".into())
+                .spawn(move || {
+                    let _ = crate::project::save_project_thumbnail(&save_path, w, h, &rgba_for_disk);
+                });
+            if let Some(ctx) = ctx {
+                let key = path_key(project_path);
+                let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+                let tex = ctx.load_texture(
+                    format!("project-thumb-{key}"),
+                    img,
+                    TextureOptions::LINEAR,
+                );
+                let summary = crate::project::load_project_summary(project_path);
+                self.project_cards.insert(
+                    key,
+                    ProjectCardEntry {
+                        summary,
+                        texture: Some(tex),
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn open_projects_modal(&mut self, ctx: &egui::Context) {
+        self.recent_projects = crate::project::load_recent_projects();
+        self.pending_recovery = crate::project::load_pending_recovery();
+        self.projects_modal_open = true;
+
+        if let Some(cur) = self.project_path.clone() {
+            if cur.is_file() {
+                self.save_preview_thumbnail_for(&cur, Some(ctx));
+            }
+        }
+
+        let mut paths: Vec<PathBuf> = self.recent_projects.clone();
+        if let Some(rec) = &self.pending_recovery {
+            if !paths.iter().any(|p| same_path(p, rec)) {
+                paths.push(rec.clone());
+            }
+        }
+        for p in &paths {
+            let key = path_key(p);
+            let summary = crate::project::load_project_summary(p);
+            if let Some(entry) = self.project_cards.get_mut(&key) {
+                entry.summary = summary;
+            } else {
+                self.project_cards.insert(
+                    key,
+                    ProjectCardEntry {
+                        summary,
+                        texture: None,
+                    },
+                );
+            }
+        }
+
+        let to_load: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|p| {
+                let key = path_key(p);
+                self.project_cards
+                    .get(&key)
+                    .is_none_or(|e| e.texture.is_none())
+            })
+            .collect();
+        if to_load.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake_ctx = ctx.clone();
+        let _ = thread::Builder::new()
+            .name("project-thumbs".into())
+            .spawn(move || {
+                for p in to_load {
+                    let key = path_key(&p);
+                    let summary = crate::project::load_project_summary(&p);
+                    let rgba = crate::project::load_project_thumbnail_rgba(&p).or_else(|| {
+                        let first = summary.first_media.as_ref()?;
+                        if !first.is_file() {
+                            return None;
+                        }
+                        let preview = extract_osv_preview(first)?;
+                        let _ = crate::project::save_project_thumbnail(
+                            &p,
+                            preview.width,
+                            preview.height,
+                            &preview.rgba,
+                        );
+                        Some((preview.width as usize, preview.height as usize, preview.rgba))
+                    });
+                    if tx
+                        .send(ProjectThumbResult {
+                            key,
+                            summary,
+                            rgba,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    wake_ctx.request_repaint();
+                }
+            });
+        self.project_thumb_rx = Some(rx);
+    }
+
+    fn poll_project_thumbs(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.project_thumb_rx else {
+            return;
+        };
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(res) => {
+                    let tex = res.rgba.map(|(w, h, pixels)| {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &pixels);
+                        ctx.load_texture(
+                            format!("project-thumb-{}", res.key),
+                            img,
+                            TextureOptions::LINEAR,
+                        )
+                    });
+                    self.project_cards.insert(
+                        res.key,
+                        ProjectCardEntry {
+                            summary: res.summary,
+                            texture: tex,
+                        },
+                    );
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.project_thumb_rx = None;
+        }
+    }
+
+    pub(super) fn new_empty_project(&mut self) {
+        if let Some(doc) = &mut self.document {
+            doc.pause();
+        }
+        self.timeline_playing = false;
+        self.playback_speed = 1.0;
+        self.pending_switch = None;
+        self.scrub_time = None;
+        self.loading = None;
+        self.import_queue.clear();
+        self.media.clear();
+        self.media_folders.clear();
+        self.media_folder_map.clear();
+        self.active_media_folder = None;
+        self.creating_media_folder = false;
+        self.renaming_media_folder = None;
+        self.document = None;
+        self.active_doc_clip_id = None;
+        self.clear_preload();
+        self.bg_layers.clear();
+        self.extra_audio.clear();
+        self.timeline = TimelineProject::new();
+        self.clear_clip_selection();
+        self.playhead_sec = 0.0;
+        self.timeline_zoom = 1.0;
+        self.timeline_scroll = 0.0;
+        self.camera = Camera::default();
+        self.camera_free_look = false;
+        self.stitch = StitchOptions::default();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.pending_undo_before = None;
+        self.clip_drag = None;
+        self.timeline_marquee = None;
+        self.project_path = None;
+        self.autosave_note = None;
+        self.last_autosave_fp = None;
+        self.last_manual_save_fp = None;
+        self.texture = None;
+        self.rendered = None;
+        self.error = None;
+    }
+
     fn maybe_autosave(&mut self, pointer_down: bool) {
         if pointer_down
             || self.clip_drag.is_some()
@@ -1359,6 +1649,7 @@ impl Viewer {
         let snapshot = self.build_project_snapshot();
         if let Some(path) = self.project_path.clone() {
             if crate::project::save_project(&path, &snapshot).is_ok() {
+                self.save_preview_thumbnail_for(&path, None);
                 self.last_autosave_fp = Some(fp);
                 self.autosave_note = Some("Auto-guardado".to_owned());
                 crate::project::clear_pending_recovery();
@@ -1366,6 +1657,7 @@ impl Viewer {
             }
         } else if let Some(draft) = crate::project::autosave_draft_path() {
             if crate::project::save_project(&draft, &snapshot).is_ok() {
+                self.save_preview_thumbnail_for(&draft, None);
                 crate::project::record_pending_recovery(&draft);
                 self.last_autosave_fp = Some(fp);
                 self.autosave_note = Some("Auto-guardado".to_owned());
@@ -1396,6 +1688,9 @@ impl Viewer {
             if self.last_autosave_fp.as_ref() != Some(&fp)
                 && crate::project::save_project(&path, &snapshot).is_ok()
             {
+                if let Some((w, h, rgba)) = self.capture_current_preview_rgba() {
+                    let _ = crate::project::save_project_thumbnail(&path, w, h, &rgba);
+                }
                 crate::project::clear_pending_recovery();
                 return;
             }
@@ -1411,6 +1706,9 @@ impl Viewer {
             .map(|s| s.to_string_lossy().into_owned());
         if let Some(em_path) = crate::project::emergency_save_path(stem.as_deref()) {
             if crate::project::save_project(&em_path, &snapshot).is_ok() {
+                if let Some((w, h, rgba)) = self.capture_current_preview_rgba() {
+                    let _ = crate::project::save_project_thumbnail(&em_path, w, h, &rgba);
+                }
                 crate::project::record_recent_project(&em_path);
                 crate::project::record_pending_recovery(&em_path);
                 crate::project::prune_old_emergency_saves(8);
@@ -1466,6 +1764,7 @@ impl Viewer {
                 self.recent_projects = crate::project::load_recent_projects();
                 self.pending_recovery = None;
                 self.project_path = Some(path.clone());
+                self.save_preview_thumbnail_for(&path, None);
                 self.last_autosave_fp = Some(fp.clone());
                 self.last_manual_save_fp = Some(fp);
                 self.autosave_note = Some("Guardado".to_owned());
@@ -4527,7 +4826,13 @@ impl Viewer {
         self.poll_preload();
         self.poll_scrub(ctx);
         self.poll_waveforms();
+        self.poll_project_thumbs(ctx);
         self.poll_export();
+        if self.projects_modal_open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
+        {
+            self.projects_modal_open = false;
+        }
         if self.export_dialog.open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape))
         {
@@ -4536,7 +4841,8 @@ impl Viewer {
         if self.import_modal_open && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             self.import_modal_open = false;
         }
-        let modal_open = self.import_modal_open || self.export_dialog.open;
+        let modal_open =
+            self.import_modal_open || self.export_dialog.open || self.projects_modal_open;
         if !self.export_dialog.open {
             if ctx.input_mut(|input| {
                 input.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S)
@@ -4544,6 +4850,13 @@ impl Viewer {
                 self.save_project(true);
             } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::S)) {
                 self.save_project(false);
+            }
+            if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::P)) {
+                if self.projects_modal_open {
+                    self.projects_modal_open = false;
+                } else {
+                    self.open_projects_modal(ctx);
+                }
             }
             if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::O)) {
                 self.open_import_modal(ctx);
@@ -6973,6 +7286,92 @@ mod tests {
         assert!(viewer.timeline.find_clip(c3).is_some());
         let restored_sel = viewer.all_selected_clip_ids();
         assert_eq!(restored_sel, vec![c2, c3]);
+    }
+
+    #[test]
+    fn projects_modal_opens_renders_cards_and_closes_on_escape() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let tmp_dir = std::env::temp_dir().join("reversedji_projects_modal_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let p1 = tmp_dir.join("Viaje 360.rdji");
+        let p2 = tmp_dir.join("Montaje Playa.rdji");
+
+        let mut tl = TimelineProject::new();
+        tl.add_clip(0, PathBuf::from("clip1.osv"), 12.5, 375, 30.0, Some(0.0));
+        tl.add_clip(1, PathBuf::from("clip2.osv"), 6.0, 180, 30.0, Some(4.0));
+        let saved = crate::project::SavedProject {
+            media_paths: vec![PathBuf::from("clip1.osv"), PathBuf::from("clip2.osv")],
+            media_folders: Vec::new(),
+            media_folder_map: Vec::new(),
+            timeline: tl,
+            playhead_sec: 2.0,
+            timeline_zoom: 1.0,
+            selected_clip_idx: Some(0),
+            preview_quality: PreviewQuality::Medium,
+            backend: ComputeBackend::Auto,
+            export_codec: ExportCodec::Auto,
+            volume: 1.0,
+            stitch: StitchOptions::default(),
+        };
+        crate::project::save_project(&p1, &saved).unwrap();
+        crate::project::save_project(&p2, &saved).unwrap();
+
+        let rgba = vec![140_u8; 320 * 180 * 4];
+        assert!(crate::project::save_project_thumbnail(&p1, 320, 180, &rgba));
+        let loaded_thumb = crate::project::load_project_thumbnail_rgba(&p1).unwrap();
+        assert_eq!((loaded_thumb.0, loaded_thumb.1), (480, 270));
+
+        let summary = crate::project::load_project_summary(&p1);
+        assert_eq!(summary.title, "Viaje 360");
+        assert_eq!(summary.clip_count, 2);
+        assert!((summary.duration_sec - 12.5).abs() < 1e-3);
+
+        viewer.recent_projects = vec![p1.clone(), p2.clone()];
+        viewer.project_path = Some(p1.clone());
+        viewer.projects_modal_open = true;
+        let tex = ctx.load_texture(
+            "test-proj-thumb",
+            egui::ColorImage::from_rgba_unmultiplied([480, 270], &loaded_thumb.2),
+            TextureOptions::LINEAR,
+        );
+        viewer.project_cards.insert(
+            path_key(&p1),
+            ProjectCardEntry {
+                summary,
+                texture: Some(tex),
+            },
+        );
+
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+        assert!(viewer.projects_modal_open);
+
+        // Pressing Escape closes the superposed Projects modal cleanly
+        let mut raw_esc = egui::RawInput::default();
+        raw_esc.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1280.0, 760.0),
+        ));
+        raw_esc.events.push(egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw_esc, |ctx| viewer.update_ui(ctx));
+        assert!(!viewer.projects_modal_open);
+
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        if let Some(tp) = crate::project::project_thumbnail_path(&p1) {
+            let _ = std::fs::remove_file(tp);
+        }
     }
 
     #[test]
