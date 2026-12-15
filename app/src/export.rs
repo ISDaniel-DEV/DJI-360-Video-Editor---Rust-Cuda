@@ -16,6 +16,8 @@ use std::ops::RangeInclusive;
 
 use anyhow::{Context, Result, ensure};
 
+#[cfg(test)]
+use crate::motion::Stabilization;
 use crate::{
     backend::{
         ActiveBackendKind, BackendEngine, ComputeBackend, apply_image_adjustments,
@@ -26,8 +28,6 @@ use crate::{
     projection::{Camera, StitchOptions},
     timeline::{TimelineProject, TimelineSegment},
 };
-#[cfg(test)]
-use crate::motion::Stabilization;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportMode {
@@ -88,9 +88,15 @@ impl ExportResolution {
             Self::Uhd4k2160 => 2160.0,
         };
         let (w, h) = if aspect >= 1.0 {
-            (((short * aspect) / 2.0).round() as usize * 2, short as usize)
+            (
+                ((short * aspect) / 2.0).round() as usize * 2,
+                short as usize,
+            )
         } else {
-            (short as usize, ((short / aspect) / 2.0).round() as usize * 2)
+            (
+                short as usize,
+                ((short / aspect) / 2.0).round() as usize * 2,
+            )
         };
         [w.max(2), h.max(2)]
     }
@@ -207,12 +213,7 @@ pub enum AudioBitrate {
 }
 
 impl AudioBitrate {
-    pub const ALL: [Self; 4] = [
-        Self::Kbps128,
-        Self::Kbps192,
-        Self::Kbps256,
-        Self::Kbps320,
-    ];
+    pub const ALL: [Self; 4] = [Self::Kbps128, Self::Kbps192, Self::Kbps256, Self::Kbps320];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -259,6 +260,24 @@ impl AudioSampleRate {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExportBitDepth {
+    #[default]
+    Bit8,
+    Bit10,
+}
+
+impl ExportBitDepth {
+    pub const ALL: [Self; 2] = [Self::Bit8, Self::Bit10];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bit8 => "8-bit (Estándar)",
+            Self::Bit10 => "10-bit (HEVC Alta fidelidad)",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExportCodec {
     #[default]
     Auto,
@@ -287,16 +306,30 @@ impl ExportCodec {
         }
     }
 
-    fn ffmpeg_args(self, active_backend: ActiveBackendKind, quality: VideoQuality) -> Vec<String> {
-        let resolved = match self {
-            Self::Auto => {
-                if active_backend == ActiveBackendKind::Cuda && nvenc_h264_supported() {
+    fn ffmpeg_args(
+        self,
+        active_backend: ActiveBackendKind,
+        quality: VideoQuality,
+        bit_depth: ExportBitDepth,
+    ) -> (Vec<String>, &'static str) {
+        let resolved = match (self, bit_depth) {
+            (Self::Auto, ExportBitDepth::Bit10) => {
+                if active_backend == ActiveBackendKind::Cuda && nvenc_supported(true) {
+                    Self::HevcNvenc
+                } else {
+                    Self::HevcCpu
+                }
+            }
+            (Self::H264Nvenc, ExportBitDepth::Bit10) => Self::HevcNvenc,
+            (Self::H264Cpu, ExportBitDepth::Bit10) => Self::HevcCpu,
+            (Self::Auto, ExportBitDepth::Bit8) => {
+                if active_backend == ActiveBackendKind::Cuda && nvenc_supported(false) {
                     Self::H264Nvenc
                 } else {
                     Self::H264Cpu
                 }
             }
-            other => other,
+            (other, _) => other,
         };
         let (h264_crf, hevc_crf, nv_cq, cpu_preset, nv_preset) = match quality {
             VideoQuality::Low => ("25", "27", "26", "fast", "p4"),
@@ -304,36 +337,173 @@ impl ExportCodec {
             VideoQuality::High => ("17", "19", "18", "medium", "p6"),
             VideoQuality::Ultra => ("13", "15", "14", "slow", "p7"),
         };
-        let list: &[&str] = match resolved {
-            Self::H264Nvenc => &[
-                "-c:v", "h264_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", nv_cq, "-b:v",
-                "0", "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p",
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-color_range", "tv",
-            ],
-            Self::HevcNvenc => &[
-                "-c:v", "hevc_nvenc", "-preset", nv_preset, "-rc", "vbr", "-cq", nv_cq, "-b:v",
-                "0", "-spatial-aq", "1", "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-colorspace",
-                "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
-            ],
-            Self::HevcCpu => &[
-                "-c:v", "libx265", "-preset", cpu_preset, "-crf", hevc_crf, "-pix_fmt", "yuv420p",
-                "-tag:v", "hvc1", "-colorspace", "bt709", "-color_primaries", "bt709",
-                "-color_trc", "bt709", "-color_range", "tv",
-            ],
-            Self::H264Cpu | Self::Auto => &[
-                "-c:v", "libx264", "-preset", cpu_preset, "-crf", h264_crf, "-pix_fmt", "yuv420p",
-                "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
-                "-color_range", "tv",
-            ],
+        let (list, enc_pix_fmt): (&[&str], &'static str) = match (resolved, bit_depth) {
+            (Self::HevcNvenc, ExportBitDepth::Bit10) => (
+                &[
+                    "-c:v",
+                    "hevc_nvenc",
+                    "-profile:v",
+                    "main10",
+                    "-preset",
+                    nv_preset,
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    nv_cq,
+                    "-b:v",
+                    "0",
+                    "-spatial-aq",
+                    "1",
+                    "-pix_fmt",
+                    "p010le",
+                    "-tag:v",
+                    "hvc1",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ],
+                "p010le",
+            ),
+            (Self::HevcCpu, ExportBitDepth::Bit10) => (
+                &[
+                    "-c:v",
+                    "libx265",
+                    "-preset",
+                    cpu_preset,
+                    "-crf",
+                    hevc_crf,
+                    "-pix_fmt",
+                    "yuv420p10le",
+                    "-tag:v",
+                    "hvc1",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ],
+                "yuv420p10le",
+            ),
+            (Self::H264Nvenc, _) => (
+                &[
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    nv_preset,
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    nv_cq,
+                    "-b:v",
+                    "0",
+                    "-spatial-aq",
+                    "1",
+                    "-temporal-aq",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ],
+                "yuv420p",
+            ),
+            (Self::HevcNvenc, _) => (
+                &[
+                    "-c:v",
+                    "hevc_nvenc",
+                    "-preset",
+                    nv_preset,
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    nv_cq,
+                    "-b:v",
+                    "0",
+                    "-spatial-aq",
+                    "1",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-tag:v",
+                    "hvc1",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ],
+                "yuv420p",
+            ),
+            (Self::HevcCpu, _) => (
+                &[
+                    "-c:v",
+                    "libx265",
+                    "-preset",
+                    cpu_preset,
+                    "-crf",
+                    hevc_crf,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-tag:v",
+                    "hvc1",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ],
+                "yuv420p",
+            ),
+            (Self::H264Cpu | Self::Auto, _) => (
+                &[
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    cpu_preset,
+                    "-crf",
+                    h264_crf,
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-colorspace",
+                    "bt709",
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-color_range",
+                    "tv",
+                ],
+                "yuv420p",
+            ),
         };
-        list.iter().map(|s| (*s).to_owned()).collect()
+        (list.iter().map(|s| (*s).to_owned()).collect(), enc_pix_fmt)
     }
 }
 
-fn nvenc_h264_supported() -> bool {
-    static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
+fn nvenc_supported(main10: bool) -> bool {
+    static H264: OnceLock<bool> = OnceLock::new();
+    static MAIN10: OnceLock<bool> = OnceLock::new();
+    let supported = if main10 { &MAIN10 } else { &H264 };
+    *supported.get_or_init(|| {
         let mut command = Command::new(find_ffmpeg());
         command
             .args([
@@ -343,7 +513,7 @@ fn nvenc_h264_supported() -> bool {
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
-                "yuv420p",
+                if main10 { "p010le" } else { "yuv420p" },
                 "-s",
                 "128x128",
                 "-r",
@@ -353,7 +523,9 @@ fn nvenc_h264_supported() -> bool {
                 "-frames:v",
                 "1",
                 "-c:v",
-                "h264_nvenc",
+                if main10 { "hevc_nvenc" } else { "h264_nvenc" },
+                "-profile:v",
+                if main10 { "main10" } else { "high" },
                 "-f",
                 "null",
                 "-",
@@ -370,7 +542,7 @@ fn nvenc_h264_supported() -> bool {
             return false;
         };
         if let Some(mut stdin) = child.stdin.take() {
-            let frame = vec![0_u8; 128 * 128 * 3 / 2];
+            let frame = vec![0_u8; 128 * 128 * 3 / if main10 { 1 } else { 2 }];
             let _ = stdin.write_all(&frame);
         }
         child.wait().is_ok_and(|status| status.success())
@@ -394,6 +566,8 @@ pub struct TimelineExportOptions {
     pub stitch: StitchOptions,
     pub backend: ComputeBackend,
     pub codec: ExportCodec,
+    pub bit_depth: ExportBitDepth,
+    pub deband: bool,
     pub video_quality: VideoQuality,
     pub include_audio: bool,
     pub audio_bitrate: AudioBitrate,
@@ -678,9 +852,8 @@ fn build_temporal_denoise_filter(timeline: &TimelineProject, total_dur_sec: f64)
         let lt = 1.5 + 5.0 * d;
         let ct = 2.0 + 6.5 * d;
 
-        let covers_all = merged.len() == 1
-            && merged[0].0 <= 0.02
-            && merged[0].1 >= total_dur_sec - 0.02;
+        let covers_all =
+            merged.len() == 1 && merged[0].0 <= 0.02 && merged[0].1 >= total_dur_sec - 0.02;
         if covers_all {
             filters.push(format!(
                 "atadenoise=0a={a0:.3}:0b={b0:.3}:1a={a1:.3}:1b={b1:.3}:2a={a1:.3}:2b={b1:.3}:s=7,hqdn3d={ls:.2}:{cs:.2}:{lt:.2}:{ct:.2}"
@@ -721,6 +894,17 @@ pub fn write_timeline_mp4(
             continue;
         }
         for clip in &track.clips {
+            let image = &clip.edits.image;
+            if !track.hidden
+                && image.lut_intensity > 0.0
+                && let Some(path) = &image.lut_path
+            {
+                ensure!(
+                    crate::lut3d::load_cached_lut(path).is_some(),
+                    "LUT no disponible: {}",
+                    path.display()
+                );
+            }
             if !sources.contains_key(&clip.path) {
                 // Decode at full native sensor resolution (3840x3840 / 3000x3000 per lens)
                 // so exports never lose detail to preview downscaling.
@@ -765,9 +949,11 @@ pub fn write_timeline_mp4(
 
     let [width, height] = options.size;
     let mut engine = BackendEngine::new(options.backend);
-    let codec_args = options
-        .codec
-        .ffmpeg_args(engine.active_kind(), options.video_quality);
+    let (codec_args, enc_pix_fmt) = options.codec.ffmpeg_args(
+        engine.active_kind(),
+        options.video_quality,
+        options.bit_depth,
+    );
     let staged = StagedFile::create(output)?;
 
     let total_dur_sec = f64::from(total_frames) / fps;
@@ -783,7 +969,7 @@ pub fn write_timeline_mp4(
         "-f",
         "rawvideo",
         "-pixel_format",
-        "rgb24",
+        "rgb48le",
         "-video_size",
         &format!("{width}x{height}"),
         "-framerate",
@@ -792,14 +978,23 @@ pub fn write_timeline_mp4(
         "pipe:0",
     ]);
     let temporal_denoise = build_temporal_denoise_filter(timeline, total_dur_sec);
-    let bt709_vf = if temporal_denoise.is_empty() {
-        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p"
-            .to_owned()
-    } else {
-        format!(
-            "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p,{temporal_denoise}"
-        )
+    let filter_pix_fmt = match options.bit_depth {
+        ExportBitDepth::Bit8 => "yuv420p",
+        ExportBitDepth::Bit10 => "yuv420p10le",
     };
+    let mut vf_stages = vec![format!(
+        "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format={filter_pix_fmt}"
+    )];
+    if options.deband {
+        vf_stages.push("deband=1thr=0.02:2thr=0.02:3thr=0.02:blur=1".to_owned());
+    }
+    if !temporal_denoise.is_empty() {
+        vf_stages.push(temporal_denoise);
+    }
+    if enc_pix_fmt != filter_pix_fmt {
+        vf_stages.push(format!("format={enc_pix_fmt}"));
+    }
+    let bt709_vf = vf_stages.join(",");
     if options.include_audio {
         let (unique_audio_paths, audio_filter) =
             build_timeline_audio_filter(timeline, &sources, total_dur_sec, 2, 1, sr);
@@ -850,7 +1045,7 @@ pub fn write_timeline_mp4(
 
     let mut done_frames = 0_u32;
     let mut frame_token = 1_u64;
-    let gap_frame: Vec<u8> = [13_u8, 17, 22].repeat(width * height);
+    let gap_frame: Vec<u16> = [13_u16 * 257, 17 * 257, 22 * 257].repeat(width * height);
     struct ExportDecoderState {
         decoder: Decoder,
         next_frame: u32,
@@ -869,48 +1064,54 @@ pub fn write_timeline_mp4(
                     .is_some_and(|(_, _, c)| seg_time < c.timeline_end() + 0.05)
             });
 
-            let rgb_out: Vec<u8> = if stack.is_empty() {
+            let mut rgb_out: Vec<u16> = if stack.is_empty() {
                 gap_frame.clone()
             } else {
-                let mut decode_clip = |clip_info: &crate::timeline::TimelineClip| -> Result<(&Source, VideoFrame)> {
-                    let source = sources.get(&clip_info.path).unwrap();
-                    let target_src_frame = clip_info.source_frame_at(seg_time);
-                    let need_respawn = match decoders.get(&clip_info.id) {
-                        Some(st) => {
-                            if st.last_frame.as_ref().is_some_and(|(f, _)| *f == target_src_frame) {
-                                false
-                            } else {
-                                target_src_frame < st.next_frame
-                                    || target_src_frame > st.next_frame.saturating_add(30)
+                let mut decode_clip =
+                    |clip_info: &crate::timeline::TimelineClip| -> Result<(&Source, VideoFrame)> {
+                        let source = sources.get(&clip_info.path).unwrap();
+                        let target_src_frame = clip_info.source_frame_at(seg_time);
+                        let need_respawn = match decoders.get(&clip_info.id) {
+                            Some(st) => {
+                                if st
+                                    .last_frame
+                                    .as_ref()
+                                    .is_some_and(|(f, _)| *f == target_src_frame)
+                                {
+                                    false
+                                } else {
+                                    target_src_frame < st.next_frame
+                                        || target_src_frame > st.next_frame.saturating_add(30)
+                                }
+                            }
+                            None => true,
+                        };
+                        if need_respawn {
+                            let dec =
+                                source.decoder_p010(&clip_info.path, target_src_frame, || {})?;
+                            decoders.insert(
+                                clip_info.id,
+                                ExportDecoderState {
+                                    decoder: dec,
+                                    next_frame: target_src_frame,
+                                    last_frame: None,
+                                },
+                            );
+                        }
+                        let st = decoders.get_mut(&clip_info.id).unwrap();
+                        if let Some((cur, im)) = &st.last_frame {
+                            if *cur == target_src_frame {
+                                return Ok((source, im.clone()));
                             }
                         }
-                        None => true,
-                    };
-                    if need_respawn {
-                        let dec = source.decoder(&clip_info.path, target_src_frame, || {})?;
-                        decoders.insert(
-                            clip_info.id,
-                            ExportDecoderState {
-                                decoder: dec,
-                                next_frame: target_src_frame,
-                                last_frame: None,
-                            },
-                        );
-                    }
-                    let st = decoders.get_mut(&clip_info.id).unwrap();
-                    if let Some((cur, im)) = &st.last_frame {
-                        if *cur == target_src_frame {
-                            return Ok((source, im.clone()));
+                        while st.next_frame <= target_src_frame {
+                            let picked = st.decoder.first()?;
+                            let idx = st.next_frame;
+                            st.next_frame += 1;
+                            st.last_frame = Some((idx, picked));
                         }
-                    }
-                    while st.next_frame <= target_src_frame {
-                        let picked = st.decoder.first()?;
-                        let idx = st.next_frame;
-                        st.next_frame += 1;
-                        st.last_frame = Some((idx, picked));
-                    }
-                    Ok((source, st.last_frame.as_ref().unwrap().1.clone()))
-                };
+                        Ok((source, st.last_frame.as_ref().unwrap().1.clone()))
+                    };
 
                 if stack.len() == 1 && stack[0].1.is_opaque_fullscreen() {
                     let clip_info = stack[0].1;
@@ -929,7 +1130,7 @@ pub fn write_timeline_mp4(
                     let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
                         motion.correction(target_src_frame, clip_info.edits.stabilization)
                     });
-                    let mut rgb = engine.render_rgb(
+                    let mut rgb = engine.render_rgb48(
                         &clip,
                         frame_token,
                         camera,
@@ -956,11 +1157,12 @@ pub fn write_timeline_mp4(
                             clip_info.edits.easing,
                         )
                         .unwrap_or(options.fallback_camera);
-                        let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
-                            motion.correction(target_src_frame, clip_info.edits.stabilization)
-                        });
+                        let rotation =
+                            source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
+                                motion.correction(target_src_frame, clip_info.edits.stabilization)
+                            });
                         let (ow, oh) = overlay_dimensions(width, height, clip_info.edits.scale);
-                        let mut layer_rgb = engine.render_rgb(
+                        let mut layer_rgb = engine.render_rgb48(
                             &clip,
                             frame_token,
                             camera,
@@ -989,7 +1191,22 @@ pub fn write_timeline_mp4(
                 }
             };
 
-            if let Err(error) = stdin.write_all(&rgb_out) {
+            // Dither once after compositing, before the final reduction to 8-bit YUV.
+            if options.bit_depth == ExportBitDepth::Bit8 {
+                use rayon::prelude::*;
+                rgb_out
+                    .par_chunks_exact_mut(width * 3)
+                    .enumerate()
+                    .for_each(|(y, row)| {
+                        for (x, pixel) in row.chunks_exact_mut(3).enumerate() {
+                            let noise = crate::backend::tpdf_dither(x, y, 0) * 257.0;
+                            for c in pixel {
+                                *c = (*c as f32 + noise).round() as u16;
+                            }
+                        }
+                    });
+            }
+            if let Err(error) = stdin.write_all(bytemuck::cast_slice(&rgb_out)) {
                 drop(stdin);
                 let _ = encoder.0.wait();
                 let details = errors.join().unwrap_or_default();
@@ -1041,9 +1258,11 @@ pub fn write_mp4(
     let total = last - first + 1;
     let [width, height] = options.size;
     let mut engine = BackendEngine::new(options.backend);
-    let codec_args = options
-        .codec
-        .ffmpeg_args(engine.active_kind(), VideoQuality::High);
+    let (codec_args, _) = options.codec.ffmpeg_args(
+        engine.active_kind(),
+        VideoQuality::High,
+        ExportBitDepth::Bit8,
+    );
     let staged = StagedFile::create(output)?;
     let mut command = Command::new(find_ffmpeg());
     command.args([
@@ -1102,7 +1321,7 @@ pub fn write_mp4(
         let _ = stderr.read_to_string(&mut details);
         details
     });
-    let decoder = source.decoder(input, first, || {})?;
+    let decoder = source.decoder_p010(input, first, || {})?;
     let mut frame_token = 1_u64;
     for frame in options.frames {
         let clip = Clip {
@@ -1252,7 +1471,10 @@ pub fn inject_spatial_360_atoms(src_path: &Path, dst_path: &Path) -> Result<()> 
     let spatial = build_spatial_boxes();
     let delta = spatial.len();
     let inserted = insert_spatial_into_moov(&mut moov, &spatial)?;
-    ensure!(inserted, "No se encontró entrada de muestra de vídeo en moov");
+    ensure!(
+        inserted,
+        "No se encontró entrada de muestra de vídeo en moov"
+    );
 
     if mdat_pos.is_some_and(|mdat| moov_start < mdat) {
         shift_chunk_offsets_in_moov(&mut moov, delta as u64)?;
@@ -1288,7 +1510,12 @@ fn add_box_size(buf: &mut [u8], off: usize, delta: usize) {
     buf[off..off + 4].copy_from_slice(&new.to_be_bytes());
 }
 
-fn find_child(buf: &[u8], start: usize, end: usize, target: &[u8; 4]) -> Result<Option<(usize, usize, usize)>> {
+fn find_child(
+    buf: &[u8],
+    start: usize,
+    end: usize,
+    target: &[u8; 4],
+) -> Result<Option<(usize, usize, usize)>> {
     let mut cur = start;
     while cur < end {
         let (payload, kind, box_end) = box_span(buf, cur, end)?;
@@ -1306,7 +1533,8 @@ fn insert_spatial_into_moov(moov: &mut Vec<u8>, spatial: &[u8]) -> Result<bool> 
     while cur < moov_end {
         let (trak_p, kind, trak_end) = box_span(moov, cur, moov_end)?;
         if &kind == b"trak" {
-            if let Some((mdia_off, mdia_p, mdia_end)) = find_child(moov, trak_p, trak_end, b"mdia")? {
+            if let Some((mdia_off, mdia_p, mdia_end)) = find_child(moov, trak_p, trak_end, b"mdia")?
+            {
                 if let Some((_, hdlr_p, hdlr_end)) = find_child(moov, mdia_p, mdia_end, b"hdlr")? {
                     if hdlr_p + 12 <= hdlr_end && &moov[hdlr_p + 8..hdlr_p + 12] == b"vide" {
                         let (minf_off, minf_p, minf_end) =
@@ -1345,26 +1573,38 @@ fn shift_chunk_offsets_in_moov(moov: &mut [u8], delta: u64) -> Result<()> {
         if &kind == b"trak" {
             if let Some((_, mdia_p, mdia_end)) = find_child(moov, trak_p, trak_end, b"mdia")? {
                 if let Some((_, minf_p, minf_end)) = find_child(moov, mdia_p, mdia_end, b"minf")? {
-                    if let Some((_, stbl_p, stbl_end)) = find_child(moov, minf_p, minf_end, b"stbl")? {
+                    if let Some((_, stbl_p, stbl_end)) =
+                        find_child(moov, minf_p, minf_end, b"stbl")?
+                    {
                         let mut s = stbl_p;
                         while s < stbl_end {
                             let (p, k, e) = box_span(moov, s, stbl_end)?;
                             if &k == b"stco" && p + 8 <= e {
-                                let count = u32::from_be_bytes(moov[p + 4..p + 8].try_into().unwrap()) as usize;
+                                let count =
+                                    u32::from_be_bytes(moov[p + 4..p + 8].try_into().unwrap())
+                                        as usize;
                                 for i in 0..count {
                                     let off = p + 8 + i * 4;
                                     if off + 4 <= e {
-                                        let val = u32::from_be_bytes(moov[off..off + 4].try_into().unwrap());
-                                        moov[off..off + 4].copy_from_slice(&(val + delta as u32).to_be_bytes());
+                                        let val = u32::from_be_bytes(
+                                            moov[off..off + 4].try_into().unwrap(),
+                                        );
+                                        moov[off..off + 4]
+                                            .copy_from_slice(&(val + delta as u32).to_be_bytes());
                                     }
                                 }
                             } else if &k == b"co64" && p + 8 <= e {
-                                let count = u32::from_be_bytes(moov[p + 4..p + 8].try_into().unwrap()) as usize;
+                                let count =
+                                    u32::from_be_bytes(moov[p + 4..p + 8].try_into().unwrap())
+                                        as usize;
                                 for i in 0..count {
                                     let off = p + 8 + i * 8;
                                     if off + 8 <= e {
-                                        let val = u64::from_be_bytes(moov[off..off + 8].try_into().unwrap());
-                                        moov[off..off + 8].copy_from_slice(&(val + delta).to_be_bytes());
+                                        let val = u64::from_be_bytes(
+                                            moov[off..off + 8].try_into().unwrap(),
+                                        );
+                                        moov[off..off + 8]
+                                            .copy_from_slice(&(val + delta).to_be_bytes());
                                     }
                                 }
                             }
@@ -1402,10 +1642,8 @@ impl StagedFile {
             .and_then(|e| e.to_str())
             .filter(|e| !e.is_empty())
             .unwrap_or("mp4");
-        let stage = output.with_file_name(format!(
-            ".reversedji-{}-{serial}.{ext}",
-            std::process::id()
-        ));
+        let stage =
+            output.with_file_name(format!(".reversedji-{}-{serial}.{ext}", std::process::id()));
         OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1476,7 +1714,11 @@ mod tests {
         assert!(out.windows(4).any(|w| w == b"sv3d"));
         assert!(out.windows(4).any(|w| w == b"equi"));
         let new_stco_pos = out.windows(4).position(|w| w == b"stco").unwrap();
-        let shifted = u32::from_be_bytes(out[new_stco_pos + 12..new_stco_pos + 16].try_into().unwrap());
+        let shifted = u32::from_be_bytes(
+            out[new_stco_pos + 12..new_stco_pos + 16]
+                .try_into()
+                .unwrap(),
+        );
         assert_eq!(shifted, mdat_start + 8 + spatial_len);
         Ok(())
     }
@@ -1569,6 +1811,16 @@ mod tests {
     #[test]
     #[ignore = "requiere OSV-001, OSV-002 y FFmpeg"]
     fn exports_multi_track_trimmed_timeline() -> Result<()> {
+        test_timeline_depth(ExportBitDepth::Bit8)
+    }
+
+    #[test]
+    #[ignore = "requiere OSV y FFmpeg con x265"]
+    fn exports_main10_with_grading_and_deband() -> Result<()> {
+        test_timeline_depth(ExportBitDepth::Bit10)
+    }
+
+    fn test_timeline_depth(depth: ExportBitDepth) -> Result<()> {
         let p1 = PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?);
         let p2 =
             PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV_6K").context("Falta OSV-002")?);
@@ -1583,6 +1835,12 @@ mod tests {
             .context("No se añadió clip 1 en V1")?;
         if let Some((_, _, clip)) = tl.find_clip_mut(c1) {
             clip.trim_right_to(0.8);
+            if depth == ExportBitDepth::Bit10 {
+                clip.edits.image.clarity = 0.3;
+                clip.edits.image.texture = 0.2;
+                clip.edits.image.vibrance = 0.4;
+                clip.edits.image.denoise = 0.25;
+            }
         }
         tl.split_clip_at(c1, 0.4).context("No se dividió clip 1")?;
 
@@ -1607,6 +1865,8 @@ mod tests {
                 stitch: StitchOptions::default(),
                 backend: ComputeBackend::Auto,
                 codec: ExportCodec::Auto,
+                bit_depth: depth,
+                deband: true,
                 video_quality: VideoQuality::High,
                 include_audio: true,
                 audio_bitrate: AudioBitrate::Kbps192,
@@ -1619,7 +1879,7 @@ mod tests {
         )?;
 
         let check = Command::new(find_ffmpeg())
-            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .args(["-hide_banner", "-loglevel", "info", "-i"])
             .arg(&output.0)
             .args(["-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"])
             .output()?;
@@ -1628,6 +1888,15 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&check.stderr)
         );
+        let log = String::from_utf8_lossy(&check.stderr);
+        if depth == ExportBitDepth::Bit10 {
+            assert!(
+                log.contains("hevc (Main 10)") && log.contains("yuv420p10le"),
+                "{log}"
+            );
+        } else {
+            assert!(log.contains("h264") && log.contains("yuv420p("), "{log}");
+        }
         Ok(())
     }
 
@@ -1637,8 +1906,20 @@ mod tests {
         assert_eq!(default_easing, 4);
 
         let mut kfs = BTreeMap::new();
-        kfs.insert(0, Camera { yaw: 0.0, ..Camera::default() });
-        kfs.insert(100, Camera { yaw: 100.0, ..Camera::default() });
+        kfs.insert(
+            0,
+            Camera {
+                yaw: 0.0,
+                ..Camera::default()
+            },
+        );
+        kfs.insert(
+            100,
+            Camera {
+                yaw: 100.0,
+                ..Camera::default()
+            },
+        );
 
         let q1_linear = interpolate_camera(&kfs, 25, 0).unwrap().yaw;
         let q1_full = interpolate_camera(&kfs, 25, 1).unwrap().yaw;
@@ -1648,24 +1929,60 @@ mod tests {
         let q3_full = interpolate_camera(&kfs, 75, 1).unwrap().yaw;
         let q3_gentle = interpolate_camera(&kfs, 75, default_easing).unwrap().yaw;
 
-        assert!(q1_gentle > q1_full && q1_gentle < q1_linear, "q1={q1_gentle}");
+        assert!(
+            q1_gentle > q1_full && q1_gentle < q1_linear,
+            "q1={q1_gentle}"
+        );
         assert!((mid_gentle - 50.0).abs() < 1e-4, "mid={mid_gentle}");
-        assert!(q3_gentle > q3_linear && q3_gentle < q3_full, "q3={q3_gentle}");
-        assert!(((q1_gentle + q3_gentle) - 100.0).abs() < 1e-3, "symmetric ease-in/out");
+        assert!(
+            q3_gentle > q3_linear && q3_gentle < q3_full,
+            "q3={q3_gentle}"
+        );
+        assert!(
+            ((q1_gentle + q3_gentle) - 100.0).abs() < 1e-3,
+            "symmetric ease-in/out"
+        );
     }
 
     #[test]
     fn export_resolution_dimensions_match_aspect_and_360() {
-        assert_eq!(ExportResolution::Hd720.dimensions(16.0 / 9.0, false), [1280, 720]);
-        assert_eq!(ExportResolution::FullHd1080.dimensions(16.0 / 9.0, false), [1920, 1080]);
-        assert_eq!(ExportResolution::Qhd1440.dimensions(16.0 / 9.0, false), [2560, 1440]);
-        assert_eq!(ExportResolution::Uhd4k2160.dimensions(16.0 / 9.0, false), [3840, 2160]);
-        assert_eq!(ExportResolution::FullHd1080.dimensions(9.0 / 16.0, false), [1080, 1920]);
-        assert_eq!(ExportResolution::FullHd1080.dimensions(1.0, false), [1080, 1080]);
+        assert_eq!(
+            ExportResolution::Hd720.dimensions(16.0 / 9.0, false),
+            [1280, 720]
+        );
+        assert_eq!(
+            ExportResolution::FullHd1080.dimensions(16.0 / 9.0, false),
+            [1920, 1080]
+        );
+        assert_eq!(
+            ExportResolution::Qhd1440.dimensions(16.0 / 9.0, false),
+            [2560, 1440]
+        );
+        assert_eq!(
+            ExportResolution::Uhd4k2160.dimensions(16.0 / 9.0, false),
+            [3840, 2160]
+        );
+        assert_eq!(
+            ExportResolution::FullHd1080.dimensions(9.0 / 16.0, false),
+            [1080, 1920]
+        );
+        assert_eq!(
+            ExportResolution::FullHd1080.dimensions(1.0, false),
+            [1080, 1080]
+        );
         assert_eq!(ExportResolution::Hd720.dimensions(2.0, true), [2048, 1024]);
-        assert_eq!(ExportResolution::FullHd1080.dimensions(2.0, true), [3840, 1920]);
-        assert_eq!(ExportResolution::Qhd1440.dimensions(2.0, true), [5760, 2880]);
-        assert_eq!(ExportResolution::Uhd4k2160.dimensions(2.0, true), [7680, 3840]);
+        assert_eq!(
+            ExportResolution::FullHd1080.dimensions(2.0, true),
+            [3840, 1920]
+        );
+        assert_eq!(
+            ExportResolution::Qhd1440.dimensions(2.0, true),
+            [5760, 2880]
+        );
+        assert_eq!(
+            ExportResolution::Uhd4k2160.dimensions(2.0, true),
+            [7680, 3840]
+        );
     }
 
     #[test]
@@ -1676,9 +1993,13 @@ mod tests {
         let mut tl = TimelineProject::new();
         let dur = s1.timing.seconds(s1.timing.frames);
         let fps = (1.0 / s1.timing.seconds(1)).max(1.0);
-        let c1 = tl.add_clip(0, p1.clone(), dur, s1.timing.frames, fps, Some(0.0)).unwrap();
+        let c1 = tl
+            .add_clip(0, p1.clone(), dur, s1.timing.frames, fps, Some(0.0))
+            .unwrap();
         tl.find_clip_mut(c1).unwrap().2.trim_right_to(0.8);
-        let c2 = tl.add_clip(1, p1, dur, s1.timing.frames, fps, Some(0.2)).unwrap();
+        let c2 = tl
+            .add_clip(1, p1, dur, s1.timing.frames, fps, Some(0.2))
+            .unwrap();
         tl.find_clip_mut(c2).unwrap().2.trim_right_to(0.7);
 
         let mp3_out = StagedFile::create(&std::env::temp_dir().join("only_audio.mp3"))?;
@@ -1699,7 +2020,11 @@ mod tests {
             .arg(&mp3_out.0)
             .args(["-map", "0:a:0", "-f", "null", "-"])
             .output()?;
-        assert!(check_mp3.status.success(), "{}", String::from_utf8_lossy(&check_mp3.stderr));
+        assert!(
+            check_mp3.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check_mp3.stderr)
+        );
 
         let wav_out = StagedFile::create(&std::env::temp_dir().join("only_audio.wav"))?;
         fs::remove_file(&wav_out.0)?;
@@ -1719,7 +2044,11 @@ mod tests {
             .arg(&wav_out.0)
             .args(["-map", "0:a:0", "-f", "null", "-"])
             .output()?;
-        assert!(check_wav.status.success(), "{}", String::from_utf8_lossy(&check_wav.stderr));
+        assert!(
+            check_wav.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check_wav.stderr)
+        );
         Ok(())
     }
 }

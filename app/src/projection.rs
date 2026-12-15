@@ -162,7 +162,11 @@ impl Lens {
         inside
     }
 
-    pub fn project_raw(&self, ray: [f32; 3], options: StitchOptions) -> Option<([f32; 2], f32, f32)> {
+    pub fn project_raw(
+        &self,
+        ray: [f32; 3],
+        options: StitchOptions,
+    ) -> Option<([f32; 2], f32, f32)> {
         const LIMIT: f32 = 97.59 * PI / 180.0;
         let z = dot(self.world_to_lens[2], ray);
         if z <= LIMIT.cos() {
@@ -233,12 +237,7 @@ impl GpuLens {
             occlusion[i] = [p0[0], p0[1], p1[0], p1[1]];
         }
         Self {
-            intrinsics: [
-                lens.focal[0],
-                lens.focal[1],
-                lens.center[0],
-                lens.center[1],
-            ],
+            intrinsics: [lens.focal[0], lens.focal[1], lens.center[0], lens.center[1]],
             radial_0_3: [
                 lens.radial[0],
                 lens.radial[1],
@@ -292,17 +291,12 @@ impl GpuParams {
         seam_gain: [f32; 4],
         width: usize,
         height: usize,
-        is_nv12: bool,
+        format_code: u8,
     ) -> Self {
         const LIMIT: f32 = 97.59 * PI / 180.0;
         let (forward, roll_right, roll_up) = camera.basis(correction);
         Self {
-            basis_forward: [
-                forward[0],
-                forward[1],
-                forward[2],
-                if is_nv12 { 1.0 } else { 0.0 },
-            ],
+            basis_forward: [forward[0], forward[1], forward[2], f32::from(format_code)],
             basis_right: [roll_right[0], roll_right[1], roll_right[2], 0.0],
             basis_up: [roll_up[0], roll_up[1], roll_up[2], 0.0],
             cam_flags: [
@@ -329,7 +323,10 @@ impl GpuParams {
                 lenses[0].occlusion_count as u32,
                 lenses[1].occlusion_count as u32,
             ],
-            lenses: [GpuLens::from_lens(&lenses[0]), GpuLens::from_lens(&lenses[1])],
+            lenses: [
+                GpuLens::from_lens(&lenses[0]),
+                GpuLens::from_lens(&lenses[1]),
+            ],
             seam_gain: [
                 seam_gain[0],
                 seam_gain[1],
@@ -408,10 +405,12 @@ impl Camera {
         let right = [cy, -sy, 0.0];
         let up = [-sy * sp, -cy * sp, cp];
         let (sin_roll, cos_roll) = self.roll.to_radians().sin_cos();
-        let roll_right =
-            correction.rotate(std::array::from_fn(|i| right[i] * cos_roll + up[i] * sin_roll));
-        let roll_up =
-            correction.rotate(std::array::from_fn(|i| up[i] * cos_roll - right[i] * sin_roll));
+        let roll_right = correction.rotate(std::array::from_fn(|i| {
+            right[i] * cos_roll + up[i] * sin_roll
+        }));
+        let roll_up = correction.rotate(std::array::from_fn(|i| {
+            up[i] * cos_roll - right[i] * sin_roll
+        }));
         (forward, roll_right, roll_up)
     }
 
@@ -519,7 +518,13 @@ pub fn compute_seam_gain(clip: &Clip, options: StitchOptions) -> [f32; 4] {
     ]
 }
 
-fn sample_lowpass(frame: &VideoFrame, [u, v]: [f32; 2], offset: u32, width: u32, bs: f32) -> [f32; 3] {
+fn sample_lowpass(
+    frame: &VideoFrame,
+    [u, v]: [f32; 2],
+    offset: u32,
+    width: u32,
+    bs: f32,
+) -> [f32; 3] {
     let max_x = (width - 1) as f32;
     let max_y = (frame.height() - 1) as f32;
     let a = sample(frame, [(u - bs).max(0.0), v], offset, width);
@@ -552,7 +557,7 @@ fn view_pixel(
     pair: [RawProj; 2],
     feather: f32,
     gain: [f32; 4],
-) -> [u8; 3] {
+) -> [f32; 3] {
     match pair {
         [Some((uv0, th0, e0)), Some((uv1, th1, e1))] => {
             let d = th1 - th0;
@@ -590,15 +595,11 @@ fn view_pixel(
             } else {
                 std::array::from_fn(|k| c0[k] * w_high_eff + c1[k] * (1.0 - w_high_eff))
             };
-            out.map(|v| v.round().clamp(0.0, 255.0) as u8)
+            out
         }
-        [Some((uv0, _, e0)), None] if e0 > 0.0 => {
-            sample(frame, uv0, 0, width).map(|v| v.round().clamp(0.0, 255.0) as u8)
-        }
-        [None, Some((uv1, _, e1))] if e1 > 0.0 => {
-            sample(frame, uv1, width, width).map(|v| v.round().clamp(0.0, 255.0) as u8)
-        }
-        _ => [13, 17, 22],
+        [Some((uv0, _, e0)), None] if e0 > 0.0 => sample(frame, uv0, 0, width),
+        [None, Some((uv1, _, e1))] if e1 > 0.0 => sample(frame, uv1, width, width),
+        _ => [13.0, 17.0, 22.0],
     }
 }
 
@@ -681,22 +682,33 @@ impl ViewMap {
         rgb.par_chunks_exact_mut(3)
             .zip(&self.locations)
             .for_each(|(pixel, pair)| {
-                pixel.copy_from_slice(&view_pixel(&clip.frame, width, *pair, self.feather, self.seam_gain));
+                pixel.copy_from_slice(
+                    &view_pixel(&clip.frame, width, *pair, self.feather, self.seam_gain)
+                        .map(|v| v.round() as u8),
+                );
             });
         rgb
     }
 
-    pub fn render_rgba(&self, clip: &Clip) -> Vec<u8> {
+    pub fn render_packed(&self, clip: &Clip, wide: bool) -> Vec<u8> {
         let mut rgba = vec![0; self.locations.len() * 4];
         let width = clip.lenses[0].dimensions.0;
         rgba.par_chunks_exact_mut(4)
             .zip(&self.locations)
             .for_each(|(pixel, pair)| {
                 let [r, g, b] = view_pixel(&clip.frame, width, *pair, self.feather, self.seam_gain);
-                pixel[0] = r;
-                pixel[1] = g;
-                pixel[2] = b;
-                pixel[3] = 255;
+                if wide {
+                    let [r, g, b] =
+                        [r, g, b].map(|v| (v.clamp(0.0, 255.0) * (1023.0 / 255.0)).round() as u32);
+                    pixel.copy_from_slice(&(r | g << 10 | b << 20).to_le_bytes());
+                } else {
+                    pixel.copy_from_slice(&[
+                        r.round() as u8,
+                        g.round() as u8,
+                        b.round() as u8,
+                        255,
+                    ]);
+                }
             });
         rgba
     }
@@ -799,7 +811,10 @@ mod tests {
     #[test]
     #[ignore = "diagnostico de costura con OSV-001 y OSV-002"]
     fn diagnose_seam_alignment_on_osv() -> Result<()> {
-        for (label, var) in [("OSV-001", "REVERSE_DJI_TEST_OSV"), ("OSV-002", "REVERSE_DJI_TEST_OSV_6K")] {
+        for (label, var) in [
+            ("OSV-001", "REVERSE_DJI_TEST_OSV"),
+            ("OSV-002", "REVERSE_DJI_TEST_OSV_6K"),
+        ] {
             let path = std::path::PathBuf::from(std::env::var_os(var).context(var)?);
             let source = crate::osv::Source::open(&path)?;
             for frame_idx in [0_u32, 60] {
@@ -808,10 +823,7 @@ mod tests {
                     lenses: source.lenses,
                     frame: dec.first()?,
                 };
-                for (name, sign, swap) in [
-                    ("no_tan", 0.0, false),
-                    ("brown+ ", 1.0, false),
-                ] {
+                for (name, sign, swap) in [("no_tan", 0.0, false), ("brown+ ", 1.0, false)] {
                     let (mad, aligned, gains, cnt) = seam_metrics(&clip, sign, swap);
                     eprintln!(
                         "{label} f={frame_idx:03} {name}: raw_MAD={mad:.2}, flow_MAD={aligned:.2}, L0/L1=[{:.3},{:.3},{:.3}] samples={cnt}",

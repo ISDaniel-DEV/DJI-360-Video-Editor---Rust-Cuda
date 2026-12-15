@@ -9,11 +9,7 @@ use anyhow::{Context, Result, ensure};
 use image::RgbImage;
 use libloading::Library;
 
-use crate::{
-    backend::rgb_to_packed_u32,
-    osv::VideoFrame,
-    projection::GpuParams,
-};
+use crate::{backend::rgb_to_packed_u32, osv::VideoFrame, projection::GpuParams};
 
 type CuResult = c_int;
 type CuDevice = c_int;
@@ -107,10 +103,7 @@ impl CudaApi {
 }
 
 fn check_cu(code: CuResult, op: &str) -> Result<()> {
-    ensure!(
-        code == CUDA_SUCCESS,
-        "Error CUDA en {op} (código {code})"
-    );
+    ensure!(code == CUDA_SUCCESS, "Error CUDA en {op} (código {code})");
     Ok(())
 }
 
@@ -174,6 +167,194 @@ X_ZERO:
     ret;
 }
 
+.func (.reg .f32 val) read_p010(.reg .u64 src_ptr, .reg .u32 elem_idx) {
+    .reg .u64 addr;
+    .reg .u32 raw;
+    cvt.u64.u32 addr, elem_idx;
+    shl.b64 addr, addr, 1;
+    add.u64 addr, src_ptr, addr;
+    ld.global.u16 raw, [addr];
+    shr.b32 raw, raw, 6;
+    cvt.rn.f32.u32 val, raw;
+    mul.f32 val, val, 0f3e800000;
+    ret;
+}
+
+.func (.reg .f32 w0, .reg .f32 w1, .reg .f32 w2, .reg .f32 w3) catmull_weights(.reg .f32 t) {
+    .reg .f32 t2, t3;
+    mul.f32 t2, t, t;
+    mul.f32 t3, t2, t;
+    // w0 = -0.5*t3 + t2 - 0.5*t
+    mul.f32 w0, t3, 0fbf000000;
+    add.f32 w0, w0, t2;
+    fma.rn.f32 w0, t, 0fbf000000, w0;
+    // w1 = 1.5*t3 - 2.5*t2 + 1.0
+    mul.f32 w1, t3, 0f3fc00000;
+    fma.rn.f32 w1, t2, 0fc0200000, w1;
+    add.f32 w1, w1, 0f3f800000;
+    // w2 = -1.5*t3 + 2.0*t2 + 0.5*t
+    mul.f32 w2, t3, 0fbfc00000;
+    fma.rn.f32 w2, t2, 0f40000000, w2;
+    fma.rn.f32 w2, t, 0f3f000000, w2;
+    // w3 = 0.5*t3 - 0.5*t2
+    mul.f32 w3, t3, 0f3f000000;
+    fma.rn.f32 w3, t2, 0fbf000000, w3;
+    ret;
+}
+
+.func (.reg .f32 rval) p010_row_catmull(
+    .reg .u64 src_ptr,
+    .reg .u32 row_off,
+    .reg .u32 xm1,
+    .reg .u32 x0,
+    .reg .u32 x1,
+    .reg .u32 x2,
+    .reg .f32 wx0,
+    .reg .f32 wx1,
+    .reg .f32 wx2,
+    .reg .f32 wx3
+) {
+    .reg .u32 idx;
+    .reg .f32 s;
+    add.u32 idx, row_off, xm1; call.uni (s), read_p010, (src_ptr, idx); mul.f32 rval, s, wx0;
+    add.u32 idx, row_off, x0;  call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 rval, s, wx1, rval;
+    add.u32 idx, row_off, x1;  call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 rval, s, wx2, rval;
+    add.u32 idx, row_off, x2;  call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 rval, s, wx3, rval;
+    ret;
+}
+
+.func (.reg .f32 r_out, .reg .f32 g_out, .reg .f32 b_out) sample_p010(
+    .reg .u64 src_ptr,
+    .reg .f32 u,
+    .reg .f32 v,
+    .reg .u32 lw,
+    .reg .u32 lh,
+    .reg .u32 lens_idx
+) {
+    .reg .pred p_gt0;
+    .reg .u32 x, y, max_x, max_y, stride, offset, tmp1;
+    .reg .u32 xm1, x0, x1, x2, ym1, y0r, y1r, y2r;
+    .reg .u32 cw, ch, cx0, cy0, cx1, cy1, lens_uv_x, uv_base, r0, r1, px0, px1;
+    .reg .u32 ly0, ly1, lx0, lx1, idx;
+    .reg .f32 fx, fy, dx, dy, wx0, wx1, wx2, wx3, wy0, wy1, wy2, wy3, rv, yf;
+    .reg .f32 fcw, fch, cu, cv, fcx, fcy, cdx, cdy, icdx1, icdy1;
+    .reg .f32 yl, d, denom, w00, w10, w01, w11, wsum, inv_wsum, s, uf, vf, ys, cb, cr;
+
+    cvt.rzi.u32.f32 x, u;
+    cvt.rzi.u32.f32 y, v;
+    cvt.rn.f32.u32 fx, x;
+    cvt.rn.f32.u32 fy, y;
+    sub.f32 dx, u, fx;
+    sub.f32 dy, v, fy;
+
+    mul.lo.u32 stride, lw, 2;
+    mul.lo.u32 offset, lens_idx, lw;
+    sub.u32 max_x, lw, 1;
+    sub.u32 max_y, lh, 1;
+
+    setp.gt.u32 p_gt0, x, 0;
+    sub.u32 tmp1, x, 1;
+    selp.u32 xm1, tmp1, 0, p_gt0;
+    add.u32 xm1, xm1, offset;
+    add.u32 x0, x, offset;
+    add.u32 tmp1, x, 1; min.u32 x1, tmp1, max_x; add.u32 x1, x1, offset;
+    add.u32 tmp1, x, 2; min.u32 x2, tmp1, max_x; add.u32 x2, x2, offset;
+
+    setp.gt.u32 p_gt0, y, 0;
+    sub.u32 tmp1, y, 1;
+    selp.u32 ym1, tmp1, 0, p_gt0;
+    mul.lo.u32 ym1, ym1, stride;
+    mul.lo.u32 y0r, y, stride;
+    add.u32 tmp1, y, 1; min.u32 y1r, tmp1, max_y; mul.lo.u32 y1r, y1r, stride;
+    add.u32 tmp1, y, 2; min.u32 y2r, tmp1, max_y; mul.lo.u32 y2r, y2r, stride;
+
+    call.uni (wx0, wx1, wx2, wx3), catmull_weights, (dx);
+    call.uni (wy0, wy1, wy2, wy3), catmull_weights, (dy);
+
+    call.uni (rv), p010_row_catmull, (src_ptr, ym1, xm1, x0, x1, x2, wx0, wx1, wx2, wx3);
+    mul.f32 yf, rv, wy0;
+    call.uni (rv), p010_row_catmull, (src_ptr, y0r, xm1, x0, x1, x2, wx0, wx1, wx2, wx3);
+    fma.rn.f32 yf, rv, wy1, yf;
+    call.uni (rv), p010_row_catmull, (src_ptr, y1r, xm1, x0, x1, x2, wx0, wx1, wx2, wx3);
+    fma.rn.f32 yf, rv, wy2, yf;
+    call.uni (rv), p010_row_catmull, (src_ptr, y2r, xm1, x0, x1, x2, wx0, wx1, wx2, wx3);
+    fma.rn.f32 yf, rv, wy3, yf;
+    max.f32 yf, yf, 0f00000000;
+    min.f32 yf, yf, 0f437fc000;
+
+    // Luma-guided 10-bit UV
+    shr.b32 cw, lw, 1; max.u32 cw, cw, 1;
+    shr.b32 ch, lh, 1; max.u32 ch, ch, 1;
+    sub.u32 tmp1, cw, 1; cvt.rn.f32.u32 fcw, tmp1;
+    sub.u32 tmp1, ch, 1; cvt.rn.f32.u32 fch, tmp1;
+    mul.f32 cu, u, 0f3f000000; max.f32 cu, cu, 0f00000000; min.f32 cu, cu, fcw;
+    mul.f32 cv, v, 0f3f000000; max.f32 cv, cv, 0f00000000; min.f32 cv, cv, fch;
+    cvt.rzi.u32.f32 cx0, cu; cvt.rzi.u32.f32 cy0, cv;
+    cvt.rn.f32.u32 fcx, cx0; cvt.rn.f32.u32 fcy, cy0;
+    sub.f32 cdx, cu, fcx; sub.f32 cdy, cv, fcy;
+    sub.f32 icdx1, 0f3f800000, cdx; sub.f32 icdy1, 0f3f800000, cdy;
+    add.u32 tmp1, cx0, 1; sub.u32 cx1, cw, 1; min.u32 cx1, tmp1, cx1;
+    add.u32 tmp1, cy0, 1; sub.u32 cy1, ch, 1; min.u32 cy1, tmp1, cy1;
+
+    shl.b32 tmp1, cy0, 1; min.u32 ly0, tmp1, max_y; mul.lo.u32 ly0, ly0, stride;
+    shl.b32 tmp1, cy1, 1; min.u32 ly1, tmp1, max_y; mul.lo.u32 ly1, ly1, stride;
+    shl.b32 tmp1, cx0, 1; min.u32 lx0, tmp1, max_x; add.u32 lx0, lx0, offset;
+    shl.b32 tmp1, cx1, 1; min.u32 lx1, tmp1, max_x; add.u32 lx1, lx1, offset;
+
+    add.u32 idx, ly0, lx0; call.uni (yl), read_p010, (src_ptr, idx);
+    sub.f32 d, yl, yf; mul.f32 d, d, d; fma.rn.f32 denom, d, 0f3b800000, 0f3f800000;
+    mul.f32 w00, icdx1, icdy1; div.approx.f32 w00, w00, denom;
+
+    add.u32 idx, ly0, lx1; call.uni (yl), read_p010, (src_ptr, idx);
+    sub.f32 d, yl, yf; mul.f32 d, d, d; fma.rn.f32 denom, d, 0f3b800000, 0f3f800000;
+    mul.f32 w10, cdx, icdy1; div.approx.f32 w10, w10, denom;
+
+    add.u32 idx, ly1, lx0; call.uni (yl), read_p010, (src_ptr, idx);
+    sub.f32 d, yl, yf; mul.f32 d, d, d; fma.rn.f32 denom, d, 0f3b800000, 0f3f800000;
+    mul.f32 w01, icdx1, cdy; div.approx.f32 w01, w01, denom;
+
+    add.u32 idx, ly1, lx1; call.uni (yl), read_p010, (src_ptr, idx);
+    sub.f32 d, yl, yf; mul.f32 d, d, d; fma.rn.f32 denom, d, 0f3b800000, 0f3f800000;
+    mul.f32 w11, cdx, cdy; div.approx.f32 w11, w11, denom;
+
+    add.f32 wsum, w00, w10; add.f32 wsum, wsum, w01; add.f32 wsum, wsum, w11;
+    max.f32 wsum, wsum, 0f35800000;
+    rcp.approx.f32 inv_wsum, wsum;
+
+    mul.lo.u32 lens_uv_x, lens_idx, cw;
+    add.u32 px0, lens_uv_x, cx0; shl.b32 px0, px0, 1;
+    add.u32 px1, lens_uv_x, cx1; shl.b32 px1, px1, 1;
+    mul.lo.u32 uv_base, stride, lh;
+    mad.lo.u32 r0, cy0, stride, uv_base;
+    mad.lo.u32 r1, cy1, stride, uv_base;
+
+    add.u32 idx, r0, px0; call.uni (s), read_p010, (src_ptr, idx); mul.f32 uf, s, w00;
+    add.u32 idx, r0, px1; call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 uf, s, w10, uf;
+    add.u32 idx, r1, px0; call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 uf, s, w01, uf;
+    add.u32 idx, r1, px1; call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 uf, s, w11, uf;
+    mul.f32 uf, uf, inv_wsum;
+
+    add.u32 idx, r0, px0; add.u32 idx, idx, 1; call.uni (s), read_p010, (src_ptr, idx); mul.f32 vf, s, w00;
+    add.u32 idx, r0, px1; add.u32 idx, idx, 1; call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 vf, s, w10, vf;
+    add.u32 idx, r1, px0; add.u32 idx, idx, 1; call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 vf, s, w01, vf;
+    add.u32 idx, r1, px1; add.u32 idx, idx, 1; call.uni (s), read_p010, (src_ptr, idx); fma.rn.f32 vf, s, w11, vf;
+    mul.f32 vf, vf, inv_wsum;
+
+    // BT.709 limited range -> RGB [0, 255]
+    sub.f32 ys, yf, 0f41800000;
+    mul.f32 ys, ys, 0f3f950a86;
+    sub.f32 cb, uf, 0f43000000;
+    sub.f32 cr, vf, 0f43000000;
+    fma.rn.f32 r_out, cr, 0f3fe5788a, ys;
+    fma.rn.f32 g_out, cb, 0fbe5a5dd7, ys;
+    fma.rn.f32 g_out, cr, 0fbf086cbe, g_out;
+    fma.rn.f32 b_out, cb, 0f40073197, ys;
+    max.f32 r_out, r_out, 0f00000000; min.f32 r_out, r_out, 0f437f0000;
+    max.f32 g_out, g_out, 0f00000000; min.f32 g_out, g_out, 0f437f0000;
+    max.f32 b_out, b_out, 0f00000000; min.f32 b_out, b_out, 0f437f0000;
+    ret;
+}
+
 .func (.reg .f32 r_out, .reg .f32 g_out, .reg .f32 b_out) sample_bilinear(
     .reg .u64 src_ptr,
     .reg .u64 params_ptr,
@@ -183,13 +364,17 @@ X_ZERO:
     .reg .u32 lh,
     .reg .u32 lens_idx
 ) {
-    .reg .pred p_nv12;
+    .reg .pred p_nv12, p_p010;
     .reg .u32 x, y, right, below, stride, offset, x0, tmp1, idx, p00, p10, p01, p11;
     .reg .u32 cw, ch, cx0, cy0, cx1, cy1, lens_uv_x, px0, px1, uv_base, row0, row1;
     .reg .u64 addr;
     .reg .f32 is_nv12, dx, dy, fx, fy, idx1, idy1;
     .reg .f32 fcw, fch, cu, cv, fcx, fcy, cdx, cdy, icdx1, icdy1;
     .reg .f32 c00, c10, c01, c11, top, bot, yf, uf, vf, ys, cb, cr;
+
+    ld.global.f32 is_nv12, [params_ptr + 12];
+    setp.gt.f32 p_p010, is_nv12, 0f3fc00000;
+    @p_p010 bra CALL_P010;
 
     cvt.rzi.u32.f32 x, u;
     cvt.rzi.u32.f32 y, v;
@@ -212,7 +397,6 @@ X_ZERO:
     min.u32 below, tmp1, below;
     add.u32 x0, x, offset;
 
-    ld.global.f32 is_nv12, [params_ptr + 12];
     setp.gt.f32 p_nv12, is_nv12, 0f3f000000;
     @!p_nv12 bra SAMPLE_RGB;
 
@@ -286,6 +470,10 @@ X_ZERO:
     max.f32 r_out, r_out, 0f00000000; min.f32 r_out, r_out, 0f437f0000;
     max.f32 g_out, g_out, 0f00000000; min.f32 g_out, g_out, 0f437f0000;
     max.f32 b_out, b_out, 0f00000000; min.f32 b_out, b_out, 0f437f0000;
+    ret;
+
+CALL_P010:
+    call.uni (r_out, g_out, b_out), sample_p010, (src_ptr, u, v, lw, lh, lens_idx);
     ret;
 
 SAMPLE_RGB:
@@ -813,18 +1001,30 @@ SKIP_GAIN_L:
 
     sub.f32 tmp_f, l0b, l1b; fma.rn.f32 sb, tmp_f, w_le, l1b;
     sub.f32 b0, b0, l0b; sub.f32 b1, b1, l1b; sub.f32 tmp_f, b0, b1; fma.rn.f32 sb, tmp_f, w_he, sb; add.f32 sb, sb, b1;
-
+    bra CLAMP_OUT;
+BG_PIXEL:
+    mov.f32 sr, 0f41500000;
+    mov.f32 sg, 0f41880000;
+    mov.f32 sb, 0f41b00000;
 CLAMP_OUT:
     max.f32 sr, sr, 0f00000000; min.f32 sr, sr, 0f437f0000; cvt.rni.u32.f32 rr, sr;
     max.f32 sg, sg, 0f00000000; min.f32 sg, sg, 0f437f0000; cvt.rni.u32.f32 gg, sg;
     max.f32 sb, sb, 0f00000000; min.f32 sb, sb, 0f437f0000; cvt.rni.u32.f32 bb, sb;
-    bra WRITE_OUT;
-
-BG_PIXEL:
-    mov.u32 rr, 13;
-    mov.u32 gg, 17;
-    mov.u32 bb, 22;
-
+    // basis_right.w selects packed RGB10 for the high-precision export path.
+    {
+        .reg .pred wide;
+        ld.global.f32 tmp_f, [params_ptr + 28];
+        setp.gt.f32 wide, tmp_f, 0f00000000;
+        @!wide bra WRITE_OUT;
+        mul.f32 sr, sr, 0f40806060; cvt.rni.u32.f32 rr, sr;
+        mul.f32 sg, sg, 0f40806060; cvt.rni.u32.f32 gg, sg;
+        mul.f32 sb, sb, 0f40806060; cvt.rni.u32.f32 bb, sb;
+        shl.b32 gg, gg, 10;
+        shl.b32 bb, bb, 20;
+        or.b32 packed_out, rr, gg;
+        or.b32 packed_out, packed_out, bb;
+        bra STORE_PIXEL;
+    }
 WRITE_OUT:
     shl.b32 gg, gg, 8;
     shl.b32 bb, bb, 16;
@@ -832,6 +1032,7 @@ WRITE_OUT:
     or.b32 packed_out, packed_out, bb;
     or.b32 packed_out, packed_out, 0xff000000;
 
+STORE_PIXEL:
     mad.lo.u32 out_idx, row, out_w, col;
     cvt.u64.u32 out_addr, out_idx;
     shl.b64 out_addr, out_addr, 2;
@@ -851,7 +1052,7 @@ pub struct CudaRenderer {
     d_src: Option<(usize, CuDevicePtr)>,
     d_dst: Option<(usize, CuDevicePtr)>,
     h_src: Option<(usize, *mut u8)>,
-    uploaded_token: Option<(u64, bool)>,
+    uploaded_token: Option<(u64, u8)>,
 }
 
 impl CudaRenderer {
@@ -886,10 +1087,8 @@ impl CudaRenderer {
         let mut module: CuModule = ptr::null_mut();
         let mut err_log = [0_u8; 4096];
         let mut opt_keys: [c_uint; 2] = [5, 6]; // CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES
-        let mut opt_vals: [*mut c_void; 2] = [
-            err_log.as_mut_ptr().cast(),
-            err_log.len() as *mut c_void,
-        ];
+        let mut opt_vals: [*mut c_void; 2] =
+            [err_log.as_mut_ptr().cast(), err_log.len() as *mut c_void];
         let load_res = unsafe {
             (api.cu_module_load_data_ex)(
                 &mut module,
@@ -900,8 +1099,13 @@ impl CudaRenderer {
             )
         };
         if load_res != CUDA_SUCCESS {
-            let msg_len = err_log.iter().position(|&b| b == 0).unwrap_or(err_log.len());
-            let jit_msg = String::from_utf8_lossy(&err_log[..msg_len]).trim().to_owned();
+            let msg_len = err_log
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(err_log.len());
+            let jit_msg = String::from_utf8_lossy(&err_log[..msg_len])
+                .trim()
+                .to_owned();
             unsafe {
                 (api.cu_ctx_destroy)(ctx);
             }
@@ -910,7 +1114,9 @@ impl CudaRenderer {
 
         let mut func: CuFunction = ptr::null_mut();
         if let Err(err) = check_cu(
-            unsafe { (api.cu_module_get_function)(&mut func, module, b"osv_project\0".as_ptr().cast()) },
+            unsafe {
+                (api.cu_module_get_function)(&mut func, module, b"osv_project\0".as_ptr().cast())
+            },
             "cuModuleGetFunction",
         ) {
             unsafe {
@@ -964,6 +1170,7 @@ impl CudaRenderer {
         let src_bytes = match frame {
             VideoFrame::Rgb24(img) => img.width() as usize * img.height() as usize * 4,
             VideoFrame::Nv12(nv12) => nv12.as_bytes().len(),
+            VideoFrame::P010(p010) => p010.as_bytes().len(),
         };
         let out_bytes = params.dims[0] as usize * params.dims[1] as usize * 4;
 
@@ -1023,7 +1230,7 @@ impl CudaRenderer {
             "cuMemcpyHtoD(params)",
         )?;
 
-        if self.uploaded_token != Some((frame_token, frame.is_nv12())) {
+        if self.uploaded_token != Some((frame_token, frame.format_code())) {
             match frame {
                 VideoFrame::Rgb24(img) => {
                     let packed = rgb_to_packed_u32(img);
@@ -1059,8 +1266,23 @@ impl CudaRenderer {
                         "cuMemcpyHtoD(src)",
                     )?;
                 }
+                VideoFrame::P010(p010) => {
+                    let bytes = p010.as_bytes();
+                    let src_ptr = if let Some((_, pinned)) = self.h_src {
+                        unsafe {
+                            ptr::copy_nonoverlapping(bytes.as_ptr(), pinned, src_bytes);
+                        }
+                        pinned.cast::<c_void>()
+                    } else {
+                        bytes.as_ptr().cast()
+                    };
+                    check_cu(
+                        unsafe { (self.api.cu_memcpy_htod)(d_src_ptr, src_ptr, src_bytes) },
+                        "cuMemcpyHtoD(src)",
+                    )?;
+                }
             }
-            self.uploaded_token = Some((frame_token, frame.is_nv12()));
+            self.uploaded_token = Some((frame_token, frame.format_code()));
         }
 
         let gx = params.dims[0].div_ceil(16);
@@ -1089,7 +1311,10 @@ impl CudaRenderer {
             },
             "cuLaunchKernel",
         )?;
-        check_cu(unsafe { (self.api.cu_ctx_synchronize)() }, "cuCtxSynchronize")?;
+        check_cu(
+            unsafe { (self.api.cu_ctx_synchronize)() },
+            "cuCtxSynchronize",
+        )?;
 
         let mut out = vec![0_u8; out_bytes];
         check_cu(
@@ -1229,6 +1454,40 @@ mod tests {
         }
     }
 
+    fn synthetic_p010_clip() -> Clip {
+        let base = synthetic_clip();
+        let w = 256usize;
+        let h = 128usize;
+        let mut p010 = vec![0_u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let y10 = (64 + ((x * 19 + y * 37) % 876)) as u16;
+                let bytes = (y10 << 6).to_le_bytes();
+                let off = (y * w + x) * 2;
+                p010[off] = bytes[0];
+                p010[off + 1] = bytes[1];
+            }
+        }
+        let uv_base = w * h * 2;
+        for cy in 0..(h / 2) {
+            for cx in 0..(w / 2) {
+                let u10 = (128 + ((cx * 27 + cy * 43) % 768)) as u16;
+                let v10 = (160 + ((cx * 51 + cy * 13) % 720)) as u16;
+                let off = uv_base + (cy * w + cx * 2) * 2;
+                let ub = (u10 << 6).to_le_bytes();
+                let vb = (v10 << 6).to_le_bytes();
+                p010[off] = ub[0];
+                p010[off + 1] = ub[1];
+                p010[off + 2] = vb[0];
+                p010[off + 3] = vb[1];
+            }
+        }
+        Clip {
+            lenses: base.lenses,
+            frame: VideoFrame::from_p010(w as u32, h as u32, p010).unwrap(),
+        }
+    }
+
     #[test]
     fn gpu_params_layout_matches_ptx_and_wgsl() {
         assert_eq!(offset_of!(GpuParams, basis_forward), 0);
@@ -1249,6 +1508,7 @@ mod tests {
     fn gpu_backends_match_cpu_projection() {
         let rgb_clip = synthetic_clip();
         let nv12_clip = synthetic_nv12_clip();
+        let p010_clip = synthetic_p010_clip();
         let cases = [
             (
                 Camera {
@@ -1295,19 +1555,66 @@ mod tests {
         let mut wgpu = BackendEngine::new(ComputeBackend::Wgpu);
         let mut cuda = BackendEngine::new(ComputeBackend::Cuda);
 
-        for (fmt_idx, (fmt_name, clip)) in [("rgb24", &rgb_clip), ("nv12", &nv12_clip)].into_iter().enumerate() {
+        eprintln!(
+            "GPU tests: {} / {}",
+            wgpu.status_label(),
+            cuda.status_label()
+        );
+        for (fmt_idx, (fmt_name, clip)) in [
+            ("rgb24", &rgb_clip),
+            ("nv12", &nv12_clip),
+            ("p010", &p010_clip),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let token = fmt_idx as u64 + 1;
             for (idx, (cam, opts)) in cases.iter().enumerate() {
-                let ref_rgba = cpu.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                if fmt_name == "p010" {
+                    let reference =
+                        cpu.render_rgb48(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                    assert!(reference.iter().any(|v| v % 257 != 0));
+                    for device in [&mut wgpu, &mut cuda] {
+                        if device.active_kind() == ActiveBackendKind::Cpu {
+                            continue;
+                        }
+                        let actual = device.render_rgb48(
+                            clip,
+                            token,
+                            *cam,
+                            Rotation::IDENTITY,
+                            *opts,
+                            96,
+                            54,
+                        );
+                        let diff = actual
+                            .iter()
+                            .zip(&reference)
+                            .map(|(a, b)| a.abs_diff(*b))
+                            .max()
+                            .unwrap();
+                        assert!(
+                            diff <= 514,
+                            "{} RGB10 case {idx} delta {diff}",
+                            device.status_label()
+                        );
+                    }
+                }
+                let ref_rgba =
+                    cpu.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
                 if wgpu.active_kind() == ActiveBackendKind::Wgpu {
-                    let got = wgpu.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                    let got =
+                        wgpu.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
                     let max_diff = ref_rgba
                         .iter()
                         .zip(&got)
                         .map(|(a, b)| a.abs_diff(*b))
                         .max()
                         .unwrap_or(0);
-                    assert!(max_diff <= 2, "wgpu {fmt_name} case {idx} max_diff={max_diff}");
+                    assert!(
+                        max_diff <= 2,
+                        "wgpu {fmt_name} case {idx} max_diff={max_diff}"
+                    );
                 }
                 if let Some(err) = cuda.cuda_error() {
                     assert!(
@@ -1316,14 +1623,18 @@ mod tests {
                     );
                 }
                 if cuda.active_kind() == ActiveBackendKind::Cuda {
-                    let got = cuda.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
+                    let got =
+                        cuda.render_rgba(clip, token, *cam, Rotation::IDENTITY, *opts, 96, 54);
                     let max_diff = ref_rgba
                         .iter()
                         .zip(&got)
                         .map(|(a, b)| a.abs_diff(*b))
                         .max()
                         .unwrap_or(0);
-                    assert!(max_diff <= 2, "cuda {fmt_name} case {idx} max_diff={max_diff}");
+                    assert!(
+                        max_diff <= 2,
+                        "cuda {fmt_name} case {idx} max_diff={max_diff}"
+                    );
                 }
             }
         }
@@ -1464,19 +1775,57 @@ mod tests {
 
         let hd = [1920usize, 1080usize];
         let mut wgpu = BackendEngine::new(ComputeBackend::Wgpu);
-        let _ = wgpu.render_rgba(&clip, 1, Camera::default(), Rotation::IDENTITY, opts, size[0], size[1]);
+        let _ = wgpu.render_rgba(
+            &clip,
+            1,
+            Camera::default(),
+            Rotation::IDENTITY,
+            opts,
+            size[0],
+            size[1],
+        );
         let t_wgpu = std::time::Instant::now();
         for i in 0..iters {
-            let cam = Camera { yaw: i as f32 * 5.0, ..Camera::default() };
-            let _ = wgpu.render_rgba(&clip, 200 + i as u64, cam, Rotation::IDENTITY, opts, size[0], size[1]);
+            let cam = Camera {
+                yaw: i as f32 * 5.0,
+                ..Camera::default()
+            };
+            let _ = wgpu.render_rgba(
+                &clip,
+                200 + i as u64,
+                cam,
+                Rotation::IDENTITY,
+                opts,
+                size[0],
+                size[1],
+            );
         }
         let wgpu_up_ms = t_wgpu.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
-        let _ = engine.render_rgba(&clip, 1, Camera::default(), Rotation::IDENTITY, opts, hd[0], hd[1]);
+        let _ = engine.render_rgba(
+            &clip,
+            1,
+            Camera::default(),
+            Rotation::IDENTITY,
+            opts,
+            hd[0],
+            hd[1],
+        );
         let t_hd = std::time::Instant::now();
         for i in 0..iters {
-            let cam = Camera { yaw: i as f32 * 5.0, ..Camera::default() };
-            let _ = engine.render_rgba(&clip, 300 + i as u64, cam, Rotation::IDENTITY, opts, hd[0], hd[1]);
+            let cam = Camera {
+                yaw: i as f32 * 5.0,
+                ..Camera::default()
+            };
+            let _ = engine.render_rgba(
+                &clip,
+                300 + i as u64,
+                cam,
+                Rotation::IDENTITY,
+                opts,
+                hd[0],
+                hd[1],
+            );
         }
         let cuda_1080_ms = t_hd.elapsed().as_secs_f64() * 1000.0 / iters as f64;
 
@@ -1495,7 +1844,10 @@ mod tests {
         println!("  2. rgb_to_packed_u32 (CPU):       {pack_ms:.2} ms");
         println!("  3. CUDA render (mismo frame):     {cam_ms:.2} ms");
         println!("  4. CUDA render (nuevo frame tot): {up_ms:.2} ms");
-        println!("     -> upload+kernel diff (4-3-2-1): {:.2} ms", (up_ms - cam_ms - pack_ms - gain_ms));
+        println!(
+            "     -> upload+kernel diff (4-3-2-1): {:.2} ms",
+            (up_ms - cam_ms - pack_ms - gain_ms)
+        );
         println!("  5. egui ColorImage copy (CPU):    {egui_ms:.2} ms");
         println!("  6. wgpu 720p nuevo frame tot:     {wgpu_up_ms:.2} ms");
         println!("  7. CUDA 1080p nuevo frame tot:    {cuda_1080_ms:.2} ms");

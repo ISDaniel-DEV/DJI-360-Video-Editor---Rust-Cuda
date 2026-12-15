@@ -195,7 +195,7 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
     for (track_idx, track) in project.timeline.tracks.iter().enumerate() {
         for clip in &track.clips {
             buf.push_str(&format!(
-                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
+                "CLIP|{track_idx}|{:.6}|{:.6}|{:.6}|{:.6}|{}|{:.6}|{}|{}|{}|{}|{:.4}|{}|{:.2}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}\n",
                 clip.timeline_start,
                 clip.in_time,
                 clip.out_time,
@@ -225,6 +225,11 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
                 clip.edits.image.sharpness,
                 clip.edits.image.light_balance,
                 clip.edits.image.denoise,
+                clip.edits.image.vibrance,
+                clip.edits.image.whites,
+                clip.edits.image.blacks,
+                clip.edits.image.clarity,
+                clip.edits.image.texture,
             ));
             if !clip.edits.image.hsl_is_identity() {
                 let bands: Vec<String> = clip
@@ -281,6 +286,21 @@ pub fn save_project(path: &Path, project: &SavedProject) -> Result<()> {
                     u8::from(m.invert),
                 ));
             }
+            if clip.edits.image.dlog_m_recovery || clip.edits.image.lut_path.is_some() {
+                let lut_str = clip
+                    .edits
+                    .image
+                    .lut_path
+                    .as_ref()
+                    .map(|p| escape(&p.to_string_lossy()))
+                    .unwrap_or_default();
+                buf.push_str(&format!(
+                    "GRADE_LUT|{}|{:.4}|{}\n",
+                    u8::from(clip.edits.image.dlog_m_recovery),
+                    clip.edits.image.lut_intensity,
+                    lut_str,
+                ));
+            }
             for (&frame, cam) in &clip.edits.keyframes {
                 buf.push_str(&format!(
                     "KEYFRAME|{frame}|{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{}\n",
@@ -313,7 +333,10 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
         .with_context(|| format!("No se pudo leer el proyecto {}", path.display()))?;
     let mut lines = raw.lines();
     let first = lines.next().context("Archivo de proyecto vacío")?;
-    ensure!(first.trim() == MAGIC, "Formato de proyecto .rdji incompatible");
+    ensure!(
+        first.trim() == MAGIC,
+        "Formato de proyecto .rdji incompatible"
+    );
 
     let mut media_paths = Vec::new();
     let mut media_folders = Vec::new();
@@ -337,7 +360,11 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
             Some("META") if parts.len() >= 9 => {
                 playhead_sec = parts[1].parse().unwrap_or(0.0);
                 timeline_zoom = parts[2].parse().unwrap_or(1.0);
-                selected_clip_idx = parts[3].parse::<isize>().ok().filter(|&v| v >= 0).map(|v| v as usize);
+                selected_clip_idx = parts[3]
+                    .parse::<isize>()
+                    .ok()
+                    .filter(|&v| v >= 0)
+                    .map(|v| v as usize);
                 preview_quality = id_to_quality(parts[4].parse().unwrap_or(2));
                 backend = id_to_backend(parts[5].parse().unwrap_or(0));
                 export_codec = id_to_codec(parts[6].parse().unwrap_or(0));
@@ -485,6 +512,26 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                                 .get(30)
                                 .and_then(|s| s.parse::<f32>().ok())
                                 .unwrap_or(0.0),
+                            vibrance: parts
+                                .get(31)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            whites: parts
+                                .get(32)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            blacks: parts
+                                .get(33)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            clarity: parts
+                                .get(34)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
+                            texture: parts
+                                .get(35)
+                                .and_then(|s| s.parse::<f32>().ok())
+                                .unwrap_or(0.0),
                             ..ImageAdjustments::default()
                         }
                         .clamped(),
@@ -498,8 +545,10 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                 if let Some((ti, ci)) = last_clip_loc {
                     let mut hsl = [HslBand::default(); 8];
                     for (bi, entry) in parts[1].split(';').take(8).enumerate() {
-                        let vals: Vec<f32> =
-                            entry.split(',').filter_map(|v| v.parse::<f32>().ok()).collect();
+                        let vals: Vec<f32> = entry
+                            .split(',')
+                            .filter_map(|v| v.parse::<f32>().ok())
+                            .collect();
                         if vals.len() >= 3 {
                             hsl[bi] = HslBand {
                                 hue: vals[0],
@@ -537,8 +586,10 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
             Some("GRADE_WHEELS") if parts.len() >= 4 => {
                 if let Some((ti, ci)) = last_clip_loc {
                     let dec_w = |raw: &str| -> ColorWheel {
-                        let vals: Vec<f32> =
-                            raw.split(',').filter_map(|v| v.parse::<f32>().ok()).collect();
+                        let vals: Vec<f32> = raw
+                            .split(',')
+                            .filter_map(|v| v.parse::<f32>().ok())
+                            .collect();
                         if vals.len() >= 3 {
                             ColorWheel {
                                 x: vals[0],
@@ -573,6 +624,19 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
                         invert: parts[9] != "0",
                     }
                     .clamped();
+                }
+            }
+            Some("GRADE_LUT") if parts.len() >= 4 => {
+                if let Some((ti, ci)) = last_clip_loc {
+                    let img = &mut tracks[ti].clips[ci].edits.image;
+                    img.dlog_m_recovery = parts[1] != "0";
+                    img.lut_intensity = parts[2].parse::<f32>().unwrap_or(1.0).clamp(0.0, 1.0);
+                    let raw_p = unescape(parts[3]);
+                    img.lut_path = if raw_p.is_empty() {
+                        None
+                    } else {
+                        Some(PathBuf::from(raw_p))
+                    };
                 }
             }
             Some("KEYFRAME") if parts.len() >= 8 => {
@@ -624,8 +688,14 @@ pub fn load_project(path: &Path) -> Result<SavedProject> {
 fn recent_store_path() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA")) {
-            return Some(PathBuf::from(local).join("ReverseDJI").join("recent_projects.txt"));
+        if let Some(local) =
+            std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))
+        {
+            return Some(
+                PathBuf::from(local)
+                    .join("ReverseDJI")
+                    .join("recent_projects.txt"),
+            );
         }
     }
     std::env::var_os("HOME").map(|home| {
@@ -900,16 +970,17 @@ pub fn save_project_thumbnail(project_path: &Path, width: u32, height: u32, rgba
     } else {
         img
     };
-    let resized = image::imageops::resize(
-        &cropped,
-        480,
-        270,
-        image::imageops::FilterType::Triangle,
-    );
+    let resized =
+        image::imageops::resize(&cropped, 480, 270, image::imageops::FilterType::Triangle);
     let mut jpeg = Vec::with_capacity(32 * 1024);
     let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85);
     if enc
-        .encode(resized.as_raw(), resized.width(), resized.height(), image::ExtendedColorType::Rgb8)
+        .encode(
+            resized.as_raw(),
+            resized.width(),
+            resized.height(),
+            image::ExtendedColorType::Rgb8,
+        )
         .is_err()
     {
         return false;
@@ -927,12 +998,15 @@ pub fn load_project_thumbnail_rgba(project_path: &Path) -> Option<(usize, usize,
     let bytes = fs::read(thumb_path).ok()?;
     let dyn_img = image::load_from_memory(&bytes).ok()?;
     let rgba = dyn_img.to_rgba8();
-    Some((rgba.width() as usize, rgba.height() as usize, rgba.into_raw()))
+    Some((
+        rgba.width() as usize,
+        rgba.height() as usize,
+        rgba.into_raw(),
+    ))
 }
 
 fn recovery_dir() -> Option<PathBuf> {
-    recent_store_path()
-        .and_then(|p| p.parent().map(|dir| dir.join("recovery")))
+    recent_store_path().and_then(|p| p.parent().map(|dir| dir.join("recovery")))
 }
 
 pub fn autosave_draft_path() -> Option<PathBuf> {
@@ -947,7 +1021,13 @@ pub fn emergency_save_path(stem_hint: Option<&str>) -> Option<PathBuf> {
     let clean_stem: String = stem_hint
         .unwrap_or("sin_guardar")
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .take(32)
         .collect();
     let clean_stem = if clean_stem.is_empty() {
@@ -1019,7 +1099,14 @@ mod tests {
     fn roundtrip_save_load_preserves_tracks_clips_keyframes_and_settings() {
         let mut tl = TimelineProject::new();
         let c1 = tl
-            .add_clip(0, PathBuf::from("D:\\CAM\\clip | 1.OSV"), 12.0, 360, 30.0, Some(0.0))
+            .add_clip(
+                0,
+                PathBuf::from("D:\\CAM\\clip | 1.OSV"),
+                12.0,
+                360,
+                30.0,
+                Some(0.0),
+            )
             .unwrap();
         tl.find_clip_mut(c1).unwrap().2.trim_left_to(1.5);
         {
@@ -1035,6 +1122,14 @@ mod tests {
             clip.edits.pos_y = -0.65;
             let mut img = ImageAdjustments {
                 brightness: 0.25,
+                whites: 0.6,
+                blacks: -0.35,
+                vibrance: 0.8,
+                clarity: -0.5,
+                texture: 0.45,
+                lut_path: Some(PathBuf::from("archivo con espacios.cube")),
+                lut_intensity: 0.66,
+                dlog_m_recovery: true,
                 contrast: 0.4,
                 saturation: -0.3,
                 exposure: 0.5,
@@ -1131,6 +1226,23 @@ mod tests {
         assert!((clip.edits.scale - 0.4).abs() < 1e-3);
         assert!((clip.edits.pos_x - 0.8).abs() < 1e-3);
         assert!((clip.edits.pos_y + 0.65).abs() < 1e-3);
+        let img = &clip.edits.image;
+        assert_eq!(
+            (
+                img.whites,
+                img.blacks,
+                img.vibrance,
+                img.clarity,
+                img.texture
+            ),
+            (0.6, -0.35, 0.8, -0.5, 0.45)
+        );
+        assert!(img.dlog_m_recovery);
+        assert_eq!(img.lut_intensity, 0.66);
+        assert_eq!(
+            img.lut_path,
+            Some(PathBuf::from("archivo con espacios.cube"))
+        );
         assert!((clip.edits.image.brightness - 0.25).abs() < 1e-3);
         assert!((clip.edits.image.contrast - 0.4).abs() < 1e-3);
         assert!((clip.edits.image.saturation + 0.3).abs() < 1e-3);

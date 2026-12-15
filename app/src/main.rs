@@ -4,6 +4,7 @@ mod audio;
 mod backend;
 mod discover;
 mod export;
+mod lut3d;
 mod motion;
 mod osv;
 mod playback;

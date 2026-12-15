@@ -184,6 +184,62 @@ impl BackendEngine {
         width: usize,
         height: usize,
     ) -> Vec<u8> {
+        self.render_packed(
+            clip,
+            frame_token,
+            camera,
+            rotation,
+            options,
+            width,
+            height,
+            false,
+        )
+    }
+
+    pub fn render_rgb48(
+        &mut self,
+        clip: &Clip,
+        frame_token: u64,
+        camera: Camera,
+        rotation: Rotation,
+        options: StitchOptions,
+        width: usize,
+        height: usize,
+    ) -> Vec<u16> {
+        let packed = self.render_packed(
+            clip,
+            frame_token,
+            camera,
+            rotation,
+            options,
+            width,
+            height,
+            true,
+        );
+        let mut out = vec![0u16; width * height * 3];
+        out.par_chunks_exact_mut(3)
+            .zip(packed.par_chunks_exact(4))
+            .for_each(|(dst, src)| {
+                let code = u32::from_le_bytes(src.try_into().unwrap());
+                for (i, c) in dst.iter_mut().enumerate() {
+                    let v = (code >> (10 * i)) & 1023;
+                    *c = ((v * 65535 + 511) / 1023) as u16;
+                }
+            });
+        out
+    }
+
+    fn render_packed(
+        &mut self,
+        clip: &Clip,
+        frame_token: u64,
+        camera: Camera,
+        rotation: Rotation,
+        options: StitchOptions,
+        width: usize,
+        height: usize,
+        wide: bool,
+    ) -> Vec<u8> {
         // Guarantee lens dimensions match the decoded frame dimensions even across async quality switches.
         let frame_dims = ((clip.frame.width() / 2).max(1), clip.frame.height().max(1));
         let resized_storage: Option<Clip> = (clip.lenses[0].dimensions != frame_dims).then(|| {
@@ -199,7 +255,7 @@ impl BackendEngine {
         let clip = resized_storage.as_ref().unwrap_or(clip);
 
         let seam_gain = self.seam_gain(clip, frame_token, options);
-        let params = GpuParams::build_with_seam(
+        let mut params = GpuParams::build_with_seam(
             &clip.lenses,
             camera,
             rotation,
@@ -207,8 +263,9 @@ impl BackendEngine {
             seam_gain,
             width,
             height,
-            clip.frame.is_nv12(),
+            clip.frame.format_code(),
         );
+        params.basis_right[3] = if wide { 1.0 } else { 0.0 };
         match self.active_kind {
             ActiveBackendKind::Cuda => {
                 if let Some(Ok(cuda)) = &mut self.cuda {
@@ -233,12 +290,14 @@ impl BackendEngine {
             rotation,
             options,
             seam_gain,
+            wide,
             width,
             height,
         )
     }
 
     /// Render a dual-fisheye frame to packed RGB24 `[width * height * 3]` (used by FFmpeg exporter).
+    #[cfg(test)]
     pub fn render_rgb(
         &mut self,
         clip: &Clip,
@@ -262,6 +321,7 @@ impl BackendEngine {
         rotation: Rotation,
         options: StitchOptions,
         seam_gain: [f32; 4],
+        wide: bool,
         width: usize,
         height: usize,
     ) -> Vec<u8> {
@@ -280,10 +340,12 @@ impl BackendEngine {
         if self.cpu_cache.as_ref().is_none_or(|(k, _)| *k != key) {
             self.cpu_cache = Some((
                 key,
-                ViewMap::oriented_with_seam(clip, camera, rotation, options, seam_gain, width, height),
+                ViewMap::oriented_with_seam(
+                    clip, camera, rotation, options, seam_gain, width, height,
+                ),
             ));
         }
-        self.cpu_cache.as_ref().unwrap().1.render_rgba(clip)
+        self.cpu_cache.as_ref().unwrap().1.render_packed(clip, wide)
     }
 }
 
@@ -297,6 +359,7 @@ pub fn rgb_to_packed_u32(frame: &RgbImage) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
     let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
     for px in rgba.chunks_exact(4) {
@@ -352,47 +415,135 @@ pub fn wheel_xy_to_chroma(x: f32, y: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn rgb_to_hsl(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let l = 0.5 * (max + min);
-    let d = max - min;
-    if d < 1e-5 {
-        return (0.0, 0.0, l);
-    }
-    let s = d / (1.0 - (2.0 * l - 1.0).abs()).max(1e-5);
-    let mut h = if (max - r).abs() < 1e-6 {
-        ((g - b) / d) % 6.0
-    } else if (max - g).abs() < 1e-6 {
-        (b - r) / d + 2.0
+fn srgb_to_linear(v: f32) -> f32 {
+    let x = v.max(0.0);
+    if x <= 0.04045 {
+        x * (1.0 / 12.92)
     } else {
-        (r - g) / d + 4.0
-    };
-    h *= 60.0;
-    if h < 0.0 {
-        h += 360.0;
+        ((x + 0.055) * (1.0 / 1.055)).powf(2.4)
     }
-    (h, s.clamp(0.0, 1.0), l.clamp(0.0, 1.0))
 }
 
 #[inline]
-fn hsl_to_rgb(h_deg: f32, s: f32, l: f32) -> (f32, f32, f32) {
-    if s < 1e-5 {
-        return (l, l, l);
+fn linear_to_srgb(v: f32) -> f32 {
+    let x = v.clamp(0.0, 1.0);
+    if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
     }
-    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
-    let h = h_deg.rem_euclid(360.0) / 60.0;
-    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-    let m = l - 0.5 * c;
-    let (r1, g1, b1) = match h as i32 {
-        0 => (c, x, 0.0),
-        1 => (x, c, 0.0),
-        2 => (0.0, c, x),
-        3 => (0.0, x, c),
-        4 => (x, 0.0, c),
-        _ => (c, 0.0, x),
+}
+
+/// Exact Björn Ottosson OKLab forward transform from linear sRGB (`[0, ∞)`).
+#[inline]
+fn linear_srgb_to_oklab(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let l = (0.41222147 * r + 0.53633254 * g + 0.05144599 * b)
+        .max(0.0)
+        .cbrt();
+    let m = (0.21190350 * r + 0.68069955 * g + 0.10739696 * b)
+        .max(0.0)
+        .cbrt();
+    let s = (0.08830246 * r + 0.28171884 * g + 0.62997870 * b)
+        .max(0.0)
+        .cbrt();
+    (
+        0.21045426 * l + 0.79361779 * m - 0.00407205 * s,
+        1.97799850 * l - 2.42859221 * m + 0.45059371 * s,
+        0.02590404 * l + 0.78277177 * m - 0.80867577 * s,
+    )
+}
+
+/// Exact Björn Ottosson OKLab inverse transform to linear sRGB.
+#[inline]
+fn oklab_to_linear_srgb(l_in: f32, a: f32, b: f32) -> (f32, f32, f32) {
+    let l_ = (l_in + 0.39633778 * a + 0.21580376 * b).max(0.0);
+    let m_ = (l_in - 0.10556135 * a - 0.06385417 * b).max(0.0);
+    let s_ = (l_in - 0.08948418 * a - 1.29148555 * b).max(0.0);
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    (
+        (4.07674166 * l - 3.30771159 * m + 0.23096993 * s).max(0.0),
+        (-1.26843800 * l + 2.60975740 * m - 0.34131940 * s).max(0.0),
+        (-0.00419609 * l - 0.70341861 * m + 1.70761470 * s).max(0.0),
+    )
+}
+
+/// Multiplicative Bradford / LMS cone-space chromatic adaptation for White Balance (Temp & Tint).
+/// Keeps pure black neutral (`0.0`) and shifts illuminants organically without adding gray offset.
+#[inline]
+fn apply_bradford_white_balance(r: f32, g: f32, b: f32, temp: f32, tint: f32) -> (f32, f32, f32) {
+    // Linear sRGB -> Bradford LMS
+    let l = 0.31399022 * r + 0.63951294 * g + 0.04649755 * b;
+    let m = 0.15537241 * r + 0.75789446 * g + 0.08670142 * b;
+    let s = 0.01775239 * r + 0.10944209 * g + 0.87256922 * b;
+
+    // Warm (+temp) boosts L / reduces S; Magenta (+tint) boosts L&S / reduces M
+    let gl = (temp * 0.28 + tint * 0.14).exp();
+    let gm = (-tint * 0.24).exp();
+    let gs = (-temp * 0.38 + tint * 0.14).exp();
+    // Normalize gain energy so overall neutral luma stays balanced
+    let norm = 1.0 / (0.35 * gl + 0.55 * gm + 0.10 * gs).max(1e-4);
+    let ll = l * gl * norm;
+    let mm = m * gm * norm;
+    let ss = s * gs * norm;
+
+    // Bradford LMS -> Linear sRGB
+    (
+        (5.47221206 * ll - 4.64196010 * mm + 0.16963708 * ss).max(0.0),
+        (-1.12524190 * ll + 2.29317094 * mm - 0.16789520 * ss).max(0.0),
+        (0.02980165 * ll - 0.19318073 * mm + 1.16364789 * ss).max(0.0),
+    )
+}
+
+/// AgX/Sigmoid-inspired highlight rolloff & progressive highlight desaturation in linear space.
+/// Exact identity below `0.82` so un-pushed footage stays 100% unaltered; above `0.82`, smoothly
+/// compresses over-range linear light into `[0.82, 1.0]` and gently desaturates extreme peaks
+/// toward white to prevent digital hue skew and harsh neon clipping.
+#[inline]
+fn agx_sigmoid_rolloff(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+    let max_c = r.max(g).max(b);
+    if max_c <= 0.82 {
+        return (r.max(0.0), g.max(0.0), b.max(0.0));
+    }
+    let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
+    // C1 smooth shoulder: 0.82 + 0.18 * tanh((x - 0.82) / 0.18)
+    let compress = |v: f32| -> f32 {
+        let x = v.max(0.0);
+        if x <= 0.82 {
+            x
+        } else {
+            0.82 + 0.18 * ((x - 0.82) * (1.0 / 0.18)).tanh()
+        }
     };
-    (r1 + m, g1 + m, b1 + m)
+    let cr = compress(r);
+    let cg = compress(g);
+    let cb = compress(b);
+    let cy = compress(y);
+    // Progressive highlight desaturation as peak energy rises above 1.0 linear (AgX picture formation)
+    let desat = (((max_c - 0.90) / 1.60).clamp(0.0, 1.0)).powf(1.35) * 0.72;
+    (
+        cr + (cy - cr) * desat,
+        cg + (cy - cg) * desat,
+        cb + (cy - cb) * desat,
+    )
+}
+
+/// Deterministic spatial TPDF triangular dither in `[-0.5, +0.5]` LSB to eliminate 8-bit banding.
+#[inline]
+pub(crate) fn tpdf_dither(x: usize, y: usize, ch: u32) -> f32 {
+    let mut h1 = (x as u32)
+        .wrapping_mul(0x9E37_79B1)
+        .wrapping_add((y as u32).wrapping_mul(0x85EB_CA77))
+        .wrapping_add(ch.wrapping_mul(0xC2B2_AE3D));
+    h1 ^= h1 >> 15;
+    h1 = h1.wrapping_mul(0x2C1B_3C6D);
+    h1 ^= h1 >> 12;
+    let mut h2 = h1.wrapping_mul(0x297A_2D39) ^ (h1 >> 15);
+    h2 ^= h2 >> 16;
+    let u1 = (h1 & 0xFFFF) as f32 * (1.0 / 65536.0);
+    let u2 = (h2 & 0xFFFF) as f32 * (1.0 / 65536.0);
+    (u1 - u2) * 0.5
 }
 
 #[inline]
@@ -423,10 +574,35 @@ fn hsl_band_weight(h_deg: f32, band_idx: usize) -> f32 {
     }
 }
 
+/// Channel values in the same 0..255 floating range for preview and export.
+pub trait Channel: Copy + Send + Sync {
+    const DITHER: f32;
+    fn value(self) -> f32;
+    fn encode(value: f32) -> Self;
+}
+impl Channel for u8 {
+    const DITHER: f32 = 1.0;
+    fn value(self) -> f32 {
+        self as f32
+    }
+    fn encode(value: f32) -> Self {
+        value.round() as u8
+    }
+}
+impl Channel for u16 {
+    const DITHER: f32 = 0.0;
+    fn value(self) -> f32 {
+        self as f32 / 257.0
+    }
+    fn encode(value: f32) -> Self {
+        (value * 257.0).round() as u16
+    }
+}
+
 /// Applies per-clip color & light adjustments (basic, tint, 8-band HSL, curves, color wheels, and color mask)
 /// in place on RGB (`3`) or RGBA (`4`) buffers.
-pub fn apply_image_adjustments(
-    buf: &mut [u8],
+pub fn apply_image_adjustments<T: Channel>(
+    buf: &mut [T],
     width: usize,
     height: usize,
     channels: usize,
@@ -442,33 +618,35 @@ pub fn apply_image_adjustments(
     }
     let adj = adj.clamped();
     let exp_mul = 2.0_f32.powf(adj.exposure);
-    let bright = adj.brightness * 0.45;
-    let contrast = if adj.contrast >= 0.0 {
-        1.0 + adj.contrast * 1.25
+    let contrast_exp = if adj.contrast >= 0.0 {
+        1.0 + adj.contrast * 1.15
     } else {
-        (1.0 + adj.contrast * 0.85).max(0.15)
+        (1.0 + adj.contrast * 0.72).max(0.22)
     };
     let sat = 1.0 + adj.saturation;
-    let temp_r = adj.temperature * 0.16;
-    let temp_g = adj.temperature * 0.06;
-    let temp_b = -adj.temperature * 0.18;
-    let tint_r = adj.tint * 0.12;
-    let tint_g = -adj.tint * 0.14;
-    let tint_b = adj.tint * 0.12;
-    let hi = adj.highlights * 0.35;
-    let sh = adj.shadows * 0.35;
-    let do_basic = adj.brightness.abs() >= 1e-4
-        || adj.contrast.abs() >= 1e-4
-        || adj.saturation.abs() >= 1e-4
-        || adj.exposure.abs() >= 1e-4
-        || adj.temperature.abs() >= 1e-4
-        || adj.tint.abs() >= 1e-4
-        || adj.highlights.abs() >= 1e-4
-        || adj.shadows.abs() >= 1e-4;
-    let do_tone = hi.abs() > 1e-4 || sh.abs() > 1e-4;
+    let vib = adj.vibrance;
+    let hi = adj.highlights;
+    let sh = adj.shadows;
+    let whites = adj.whites;
+    let blacks = adj.blacks;
+    let do_wb = adj.temperature.abs() >= 1e-4 || adj.tint.abs() >= 1e-4;
+    let do_exp = adj.exposure.abs() >= 1e-4;
+    let do_contrast = adj.contrast.abs() >= 1e-4;
+    let do_bright = adj.brightness.abs() >= 1e-4;
+    let do_tone = hi.abs() > 1e-4 || sh.abs() > 1e-4 || whites.abs() > 1e-4 || blacks.abs() > 1e-4;
     let do_sat = (sat - 1.0).abs() > 1e-4;
+    let do_vib = vib.abs() > 1e-4;
     let do_hsl = !adj.hsl_is_identity();
     let do_wheels = !adj.wheels.is_identity();
+    let do_dlog = adj.dlog_m_recovery;
+    let loaded_lut = adj
+        .lut_path
+        .as_deref()
+        .filter(|_| adj.lut_intensity > 1e-4)
+        .and_then(crate::lut3d::load_cached_lut);
+    let do_lut = loaded_lut.is_some();
+    let do_basic =
+        do_dlog || do_wb || do_exp || do_contrast || do_bright || do_tone || do_sat || do_vib;
 
     let sh_rgb = wheel_xy_to_chroma(adj.wheels.shadows.x, adj.wheels.shadows.y);
     let mid_rgb = wheel_xy_to_chroma(adj.wheels.midtones.x, adj.wheels.midtones.y);
@@ -511,51 +689,106 @@ pub fn apply_image_adjustments(
     let inv_w = 2.0 / width as f32;
     let inv_h = 2.0 / height as f32;
 
-    let grade_rgb = |mut r: f32, mut g: f32, mut b: f32| -> (f32, f32, f32) {
-        if do_basic {
-            r = (r * exp_mul + bright - 0.5) * contrast + 0.5;
-            g = (g * exp_mul + bright - 0.5) * contrast + 0.5;
-            b = (b * exp_mul + bright - 0.5) * contrast + 0.5;
+    let grade_rgb = |r0: f32, g0: f32, b0: f32| -> (f32, f32, f32) {
+        // 1. Convert input display sRGB (or flat DJI D-Log M) -> Scene-Referred Linear light
+        let (mut r, mut g, mut b) = if do_dlog {
+            crate::lut3d::dlog_m_to_linear_rec709(r0, g0, b0)
+        } else {
+            (srgb_to_linear(r0), srgb_to_linear(g0), srgb_to_linear(b0))
+        };
 
-            if do_tone {
-                let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-                let inv = 1.0 - luma;
-                let delta = sh * inv * inv + hi * luma * luma;
-                r += delta;
-                g += delta;
-                b += delta;
+        // 2. Physical linear Exposure (2^EV) & Bradford/LMS multiplicative White Balance
+        if do_exp {
+            r *= exp_mul;
+            g *= exp_mul;
+            b *= exp_mul;
+        }
+        if do_wb {
+            (r, g, b) = apply_bradford_white_balance(r, g, b, adj.temperature, adj.tint);
+        }
+
+        // 3. Linear Blacks/Whites/Shadows/Highlights & Logarithmic-pivot (0.18) Contrast
+        if do_tone || do_contrast {
+            let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(0.0);
+            let mut target_y = y;
+
+            if blacks.abs() > 1e-4 {
+                // Smooth black-point toe affecting deep shadows [0.0..0.18]
+                let toe_w = (1.0 - smoothstep(0.0, 0.22, target_y)).powi(2);
+                target_y = (target_y + blacks * 0.065 * toe_w).max(0.0);
             }
+            if whites.abs() > 1e-4 {
+                // Smooth white-point gain scaling upper tones [0.18..∞]
+                let hi_w = smoothstep(0.14, 0.85, target_y);
+                let w_mul = 2.0_f32.powf(whites * 0.85 * hi_w);
+                target_y *= w_mul;
+            }
+            if sh.abs() > 1e-4 {
+                let sh_w = 1.0 - smoothstep(0.005, 0.36, target_y);
+                let sh_mul = 2.0_f32.powf(sh * 1.15 * sh_w);
+                target_y *= sh_mul;
+            }
+            if hi.abs() > 1e-4 {
+                let hi_w = smoothstep(0.24, 0.95, target_y);
+                let hi_mul = 2.0_f32.powf(hi * 0.95 * hi_w);
+                target_y *= hi_mul;
+            }
+            if do_contrast {
+                // Scene-referred logarithmic pivot around 18% middle gray (DaVinci / darktable style)
+                const PIVOT: f32 = 0.18;
+                if target_y > 1e-5 {
+                    target_y = PIVOT * (target_y / PIVOT).powf(contrast_exp);
+                }
+            }
+            if y > 1e-5 {
+                let scale = (target_y / y).clamp(0.0, 12.0);
+                r *= scale;
+                g *= scale;
+                b *= scale;
+            } else if target_y > 0.0 {
+                r += target_y;
+                g += target_y;
+                b += target_y;
+            }
+        }
 
-            r += temp_r + tint_r;
-            g += temp_g + tint_g;
-            b += temp_b + tint_b;
+        // 4. Perceptual OKLab / OKLCH Brightness, Saturation, Vibrance & 8-band HSL
+        if do_bright || do_sat || do_vib || do_hsl {
+            let (mut l, mut a, mut bb) = linear_srgb_to_oklab(r, g, b);
+            if do_bright {
+                // Perceptual lightness gamma anchored at 0.0 and 1.0 -> pure black never washes gray!
+                let l_clamped = l.max(0.0);
+                let gamma = 2.0_f32.powf(-adj.brightness * 0.85);
+                l = if l_clamped <= 1.0 {
+                    l_clamped.powf(gamma)
+                } else {
+                    1.0 + (l_clamped - 1.0) * (1.0 / gamma).clamp(0.5, 2.0)
+                };
+            }
+            let c = a.hypot(bb);
+            let mut h_rad = bb.atan2(a);
+            let mut c_new = c;
 
+            if do_vib && c > 1e-4 {
+                // OKLCH Vibrance: boosts muted colors while protecting already vivid tones & skin hues (~25..65°)
+                let h_deg = h_rad.to_degrees().rem_euclid(360.0);
+                let skin_dist = ((h_deg - 45.0).abs()).min(360.0 - (h_deg - 45.0).abs());
+                let skin_guard = if skin_dist < 28.0 {
+                    0.55 + 0.45 * (skin_dist / 28.0)
+                } else {
+                    1.0
+                };
+                let mute_w = (1.0 - (c / 0.24).min(1.0)).powi(2);
+                let v_mul = (1.0 + vib * 0.95 * mute_w * skin_guard).max(0.0);
+                c_new *= v_mul;
+            }
             if do_sat {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = luma + (r - luma) * sat;
-                g = luma + (g - luma) * sat;
-                b = luma + (b - luma) * sat;
+                c_new = (c_new * sat).max(0.0);
             }
-        }
-
-        if do_wheels {
-            let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
-            let w_sh = (1.0 - luma) * (1.0 - luma);
-            let w_mid = 4.0 * luma * (1.0 - luma);
-            let w_hi = luma * luma;
-            let l_shift = w_sh * sh_luma + w_mid * mid_luma + w_hi * hi_luma;
-            r += w_sh * sh_rgb[0] * 0.36 + w_mid * mid_rgb[0] * 0.32 + w_hi * hi_rgb[0] * 0.38 + l_shift;
-            g += w_sh * sh_rgb[1] * 0.36 + w_mid * mid_rgb[1] * 0.32 + w_hi * hi_rgb[1] * 0.38 + l_shift;
-            b += w_sh * sh_rgb[2] * 0.36 + w_mid * mid_rgb[2] * 0.32 + w_hi * hi_rgb[2] * 0.38 + l_shift;
-        }
-
-        if do_hsl {
-            let rc = r.clamp(0.0, 1.0);
-            let gc = g.clamp(0.0, 1.0);
-            let bc = b.clamp(0.0, 1.0);
-            let (h, s, l) = rgb_to_hsl(rc, gc, bc);
-            if s > 0.015 {
-                let sat_ramp = (s / 0.10).min(1.0);
+            if do_hsl && c > 0.004 {
+                // Uniform 8-band HSL directly in perceptual OKLCH (hue angle shifted to align Red ≈ 0°)
+                let h_ok_deg = (h_rad.to_degrees() - 29.0).rem_euclid(360.0);
+                let chroma_ramp = (c / 0.035).min(1.0);
                 let mut dh = 0.0_f32;
                 let mut ds = 0.0_f32;
                 let mut dl = 0.0_f32;
@@ -563,7 +796,7 @@ pub fn apply_image_adjustments(
                     if band.is_identity() {
                         continue;
                     }
-                    let w = hsl_band_weight(h, bi);
+                    let w = hsl_band_weight(h_ok_deg, bi);
                     if w > 0.0 {
                         dh += w * band.hue;
                         ds += w * band.saturation;
@@ -571,35 +804,85 @@ pub fn apply_image_adjustments(
                     }
                 }
                 if dh.abs() > 1e-4 || ds.abs() > 1e-4 || dl.abs() > 1e-4 {
-                    let nh = (h + dh * 35.0 * sat_ramp).rem_euclid(360.0);
-                    let ns = (s * (1.0 + ds * sat_ramp)).clamp(0.0, 1.0);
-                    let nl = (l + dl * 0.28 * sat_ramp * s.sqrt()).clamp(0.0, 1.0);
-                    let (nr, ng, nb) = hsl_to_rgb(nh, ns, nl);
-                    r = nr;
-                    g = ng;
-                    b = nb;
+                    h_rad += (dh * 36.0 * chroma_ramp).to_radians();
+                    c_new = (c_new * (1.0 + ds * chroma_ramp)).max(0.0);
+                    l = (l + dl * 0.22 * chroma_ramp * (c * 3.0).min(1.0)).max(0.0);
                 }
             }
+            if (c_new - c).abs() > 1e-6 || do_hsl {
+                a = c_new * h_rad.cos();
+                bb = c_new * h_rad.sin();
+            }
+            (r, g, b) = oklab_to_linear_srgb(l, a, bb);
         }
 
+        // 5. Color Wheels (Shadows / Midtones / Highlights) in scene-linear light
+        if do_wheels {
+            let y_disp = linear_to_srgb((0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0));
+            let w_sh = (1.0 - y_disp) * (1.0 - y_disp);
+            let w_mid = 4.0 * y_disp * (1.0 - y_disp);
+            let w_hi = y_disp * y_disp;
+            let l_shift = w_sh * sh_luma + w_mid * mid_luma + w_hi * hi_luma;
+            let dr = w_sh * sh_rgb[0] * 0.30
+                + w_mid * mid_rgb[0] * 0.28
+                + w_hi * hi_rgb[0] * 0.34
+                + l_shift;
+            let dg = w_sh * sh_rgb[1] * 0.30
+                + w_mid * mid_rgb[1] * 0.28
+                + w_hi * hi_rgb[1] * 0.34
+                + l_shift;
+            let db = w_sh * sh_rgb[2] * 0.30
+                + w_mid * mid_rgb[2] * 0.28
+                + w_hi * hi_rgb[2] * 0.34
+                + l_shift;
+            r = (r + dr * (0.25 + r * 0.85)).max(0.0);
+            g = (g + dg * (0.25 + g * 0.85)).max(0.0);
+            b = (b + db * (0.25 + b * 0.85)).max(0.0);
+        }
+
+        // 6. AgX/Sigmoid highlight rolloff & desaturation -> Display sRGB OETF
+        // Preserve the display white point for LUT-only and curves-only edits.
+        let (rr, gg, bb) = if do_basic || do_hsl || do_wheels {
+            agx_sigmoid_rolloff(r, g, b)
+        } else {
+            (r, g, b)
+        };
+        let mut r_out = linear_to_srgb(rr);
+        let mut g_out = linear_to_srgb(gg);
+        let mut b_out = linear_to_srgb(bb);
+
+        // 7. Display-space RGB / Luma Curves
         if do_curves {
             if let Some(lut) = &lut_l {
-                r = sample_lut(lut, r);
-                g = sample_lut(lut, g);
-                b = sample_lut(lut, b);
+                r_out = sample_lut(lut, r_out);
+                g_out = sample_lut(lut, g_out);
+                b_out = sample_lut(lut, b_out);
             }
             if let Some(lut) = &lut_r {
-                r = sample_lut(lut, r);
+                r_out = sample_lut(lut, r_out);
             }
             if let Some(lut) = &lut_g {
-                g = sample_lut(lut, g);
+                g_out = sample_lut(lut, g_out);
             }
             if let Some(lut) = &lut_b {
-                b = sample_lut(lut, b);
+                b_out = sample_lut(lut, b_out);
             }
         }
 
-        (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+        // 8. Custom 3D LUT (.cube) with exact 6-tetrahedron simplex interpolation
+        if let Some(lut) = &loaded_lut {
+            let mapped = lut.sample_tetrahedral(r_out, g_out, b_out);
+            let k = adj.lut_intensity;
+            r_out = r_out + (mapped[0] - r_out) * k;
+            g_out = g_out + (mapped[1] - g_out) * k;
+            b_out = b_out + (mapped[2] - b_out) * k;
+        }
+
+        (
+            r_out.clamp(0.0, 1.0),
+            g_out.clamp(0.0, 1.0),
+            b_out.clamp(0.0, 1.0),
+        )
     };
 
     let row_bytes = width * channels;
@@ -620,7 +903,7 @@ pub fn apply_image_adjustments(
         );
     }
 
-    let process_row = |(y, row): (usize, &mut [u8])| {
+    let process_row = |(y, row): (usize, &mut [T])| {
         if let Some(mask) = color_mask {
             let ny = (y as f32 + 0.5) * inv_h - 1.0;
             for (x, px) in row.chunks_exact_mut(channels).enumerate() {
@@ -629,31 +912,31 @@ pub fn apply_image_adjustments(
                 if m <= 1e-4 {
                     continue;
                 }
-                let r0 = f32::from(px[0]) * (1.0 / 255.0);
-                let g0 = f32::from(px[1]) * (1.0 / 255.0);
-                let b0 = f32::from(px[2]) * (1.0 / 255.0);
+                let r0 = T::value(px[0]) * (1.0 / 255.0);
+                let g0 = T::value(px[1]) * (1.0 / 255.0);
+                let b0 = T::value(px[2]) * (1.0 / 255.0);
                 let (rg, gg, bg) = grade_rgb(r0, g0, b0);
                 let r = r0 + (rg - r0) * m;
                 let g = g0 + (gg - g0) * m;
                 let b = b0 + (bg - b0) * m;
-                px[0] = (r * 255.0 + 0.5) as u8;
-                px[1] = (g * 255.0 + 0.5) as u8;
-                px[2] = (b * 255.0 + 0.5) as u8;
+                px[0] = T::encode((r * 255.0 + T::DITHER * tpdf_dither(x, y, 0)).clamp(0.0, 255.0));
+                px[1] = T::encode((g * 255.0 + T::DITHER * tpdf_dither(x, y, 1)).clamp(0.0, 255.0));
+                px[2] = T::encode((b * 255.0 + T::DITHER * tpdf_dither(x, y, 2)).clamp(0.0, 255.0));
             }
         } else {
-            for px in row.chunks_exact_mut(channels) {
-                let r0 = f32::from(px[0]) * (1.0 / 255.0);
-                let g0 = f32::from(px[1]) * (1.0 / 255.0);
-                let b0 = f32::from(px[2]) * (1.0 / 255.0);
+            for (x, px) in row.chunks_exact_mut(channels).enumerate() {
+                let r0 = T::value(px[0]) * (1.0 / 255.0);
+                let g0 = T::value(px[1]) * (1.0 / 255.0);
+                let b0 = T::value(px[2]) * (1.0 / 255.0);
                 let (r, g, b) = grade_rgb(r0, g0, b0);
-                px[0] = (r * 255.0 + 0.5) as u8;
-                px[1] = (g * 255.0 + 0.5) as u8;
-                px[2] = (b * 255.0 + 0.5) as u8;
+                px[0] = T::encode((r * 255.0 + T::DITHER * tpdf_dither(x, y, 0)).clamp(0.0, 255.0));
+                px[1] = T::encode((g * 255.0 + T::DITHER * tpdf_dither(x, y, 1)).clamp(0.0, 255.0));
+                px[2] = T::encode((b * 255.0 + T::DITHER * tpdf_dither(x, y, 2)).clamp(0.0, 255.0));
             }
         }
     };
 
-    if do_basic || do_hsl || do_wheels || do_curves {
+    if do_basic || do_hsl || do_wheels || do_curves || do_lut {
         if slice.len() >= 128 * 1024 {
             slice
                 .par_chunks_exact_mut(row_bytes)
@@ -667,9 +950,7 @@ pub fn apply_image_adjustments(
         }
     }
 
-    // Adaptive local dynamic-range balance ("Balanceo de luces"):
-    // Compresses overly bright highlights and lifts deep shadows using a fast low-res local
-    // luminance envelope while keeping well-exposed midtones (0.38..=0.62) completely untouched.
+    // Adaptive local dynamic-range balance ("Balanceo de luces") powered by O(N) Guided Filter
     if adj.light_balance > 1e-4 && width >= 4 && height >= 4 {
         apply_light_balance(
             slice,
@@ -683,11 +964,26 @@ pub fn apply_image_adjustments(
         );
     }
 
+    // Multi-scale local contrast (Lightroom-style Clarity & Texture) via O(N) Guided Filter
+    if (adj.clarity.abs() > 1e-4 || adj.texture.abs() > 1e-4) && width >= 4 && height >= 4 {
+        apply_clarity_and_texture(
+            slice,
+            width,
+            height,
+            channels,
+            adj.clarity,
+            adj.texture,
+            color_mask,
+            cos_r,
+            sin_r,
+        );
+    }
+
     // Optional Contrast-Adaptive Sharpening (CAS-style edge-aware 5-tap unsharp mask)
     if adj.sharpness > 1e-4 && width >= 3 && height >= 3 {
         let strength = adj.sharpness * 1.15;
         let src = slice.to_vec();
-        let sharpen_row = |(y, row): (usize, &mut [u8])| {
+        let sharpen_row = |(y, row): (usize, &mut [T])| {
             if y == 0 || y + 1 >= height {
                 return;
             }
@@ -711,9 +1007,9 @@ pub fn apply_image_adjustments(
                 let r_off = o + channels;
                 // Compute luma delta with local min/max anti-halo clamping
                 let luma_at = |base: usize, idx: usize| -> f32 {
-                    0.2126 * f32::from(src[base + idx])
-                        + 0.7152 * f32::from(src[base + idx + 1])
-                        + 0.0722 * f32::from(src[base + idx + 2])
+                    0.2126 * T::value(src[base + idx])
+                        + 0.7152 * T::value(src[base + idx + 1])
+                        + 0.0722 * T::value(src[base + idx + 2])
                 };
                 let c_l = luma_at(mid_off, o);
                 let u_l = luma_at(up_off, o);
@@ -728,9 +1024,9 @@ pub fn apply_image_adjustments(
                 let cas_gain = strength * mask_w * (1.0 - local_span * 0.55).clamp(0.25, 1.0);
                 let delta = ((c_l - avg) * cas_gain).clamp(-36.0, 36.0);
                 let dst_px = &mut row[o..o + channels];
-                dst_px[0] = (f32::from(src[mid_off + o]) + delta).clamp(0.0, 255.0) as u8;
-                dst_px[1] = (f32::from(src[mid_off + o + 1]) + delta).clamp(0.0, 255.0) as u8;
-                dst_px[2] = (f32::from(src[mid_off + o + 2]) + delta).clamp(0.0, 255.0) as u8;
+                dst_px[0] = T::encode((T::value(src[mid_off + o]) + delta).clamp(0.0, 255.0));
+                dst_px[1] = T::encode((T::value(src[mid_off + o + 1]) + delta).clamp(0.0, 255.0));
+                dst_px[2] = T::encode((T::value(src[mid_off + o + 2]) + delta).clamp(0.0, 255.0));
             }
         };
         if slice.len() >= 128 * 1024 {
@@ -756,8 +1052,8 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
 /// Fast Rayon-parallel edge-preserving YCbCr bilateral + chroma denoiser.
 /// Aggressively cleans high-ISO color blotches while preserving real luminance edges.
 #[allow(clippy::too_many_arguments)]
-fn apply_denoise(
-    slice: &mut [u8],
+fn apply_denoise<T: Channel>(
+    slice: &mut [T],
     width: usize,
     height: usize,
     channels: usize,
@@ -776,7 +1072,7 @@ fn apply_denoise(
     // Use 2-pixel strided cross taps at higher strength for wider chroma grain cleanup without 25-tap cost
     let wide = strength >= 0.45 && width >= 5 && height >= 5;
 
-    let denoise_row = |(y, row): (usize, &mut [u8])| {
+    let denoise_row = |(y, row): (usize, &mut [T])| {
         if y == 0 || y + 1 >= height {
             return;
         }
@@ -800,9 +1096,9 @@ fn apply_denoise(
             };
 
             let o = x * channels;
-            let cr0 = f32::from(src[y_mid + o]);
-            let cg0 = f32::from(src[y_mid + o + 1]);
-            let cb0 = f32::from(src[y_mid + o + 2]);
+            let cr0 = T::value(src[y_mid + o]);
+            let cg0 = T::value(src[y_mid + o + 1]);
+            let cb0 = T::value(src[y_mid + o + 2]);
             let cy0 = 0.2126 * cr0 + 0.7152 * cg0 + 0.0722 * cb0;
             let cu0 = cb0 - cy0;
             let cv0 = cr0 - cy0;
@@ -820,9 +1116,9 @@ fn apply_denoise(
 
             let mut accum = |base: usize, x_idx: usize, spatial_w: f32| {
                 let idx = base + x_idx * channels;
-                let r = f32::from(src[idx]);
-                let g = f32::from(src[idx + 1]);
-                let b = f32::from(src[idx + 2]);
+                let r = T::value(src[idx]);
+                let g = T::value(src[idx + 1]);
+                let b = T::value(src[idx + 2]);
                 let yv = 0.2126 * r + 0.7152 * g + 0.0722 * b;
                 let uv = b - yv;
                 let vv = r - yv;
@@ -871,9 +1167,9 @@ fn apply_denoise(
             let nb = ny_v + nu_v;
             let ng = (ny_v - 0.2126 * nr - 0.0722 * nb) * (1.0 / 0.7152);
             let dst_px = &mut row[o..o + channels];
-            dst_px[0] = nr.clamp(0.0, 255.0) as u8;
-            dst_px[1] = ng.clamp(0.0, 255.0) as u8;
-            dst_px[2] = nb.clamp(0.0, 255.0) as u8;
+            dst_px[0] = T::encode(nr.clamp(0.0, 255.0));
+            dst_px[1] = T::encode(ng.clamp(0.0, 255.0));
+            dst_px[2] = T::encode(nb.clamp(0.0, 255.0));
         }
     };
 
@@ -891,8 +1187,8 @@ fn apply_denoise(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_light_balance(
-    slice: &mut [u8],
+fn apply_light_balance<T: Channel>(
+    slice: &mut [T],
     width: usize,
     height: usize,
     channels: usize,
@@ -924,9 +1220,9 @@ fn apply_light_balance(
                 let mut x = x0;
                 while x < x1 {
                     let o = row_off + x * channels;
-                    let r = f32::from(slice[o]);
-                    let g = f32::from(slice[o + 1]);
-                    let b = f32::from(slice[o + 2]);
+                    let r = T::value(slice[o]);
+                    let g = T::value(slice[o + 1]);
+                    let b = T::value(slice[o + 2]);
                     sum += (0.2126 * r + 0.7152 * g + 0.0722 * b) * (1.0 / 255.0);
                     cnt += 1.0;
                     x += step_x;
@@ -937,42 +1233,17 @@ fn apply_light_balance(
         }
     }
 
-    // Two separable box-blur passes on the tiny grid -> smooth halo-free illumination field
-    let radius = ((lw.max(lh) / 28).max(1)).min(6);
-    let mut tmp = vec![0.0_f32; lw * lh];
-    for _ in 0..2 {
-        for y in 0..lh {
-            let base = y * lw;
-            for x in 0..lw {
-                let a = x.saturating_sub(radius);
-                let b = (x + radius + 1).min(lw);
-                let mut s = 0.0_f32;
-                for ix in a..b {
-                    s += env[base + ix];
-                }
-                tmp[base + x] = s / (b - a) as f32;
-            }
-        }
-        for y in 0..lh {
-            let a = y.saturating_sub(radius);
-            let b = (y + radius + 1).min(lh);
-            let inv = 1.0 / (b - a) as f32;
-            for x in 0..lw {
-                let mut s = 0.0_f32;
-                for iy in a..b {
-                    s += tmp[iy * lw + x];
-                }
-                env[y * lw + x] = s * inv;
-            }
-        }
-    }
+    // O(N) Guided Filter (He, Sun, Tang) on the local illumination grid -> follows crisp
+    // silhouette boundaries (buildings/mountains/sky) with ZERO bright/dark halos.
+    let radius = ((lw.max(lh) / 22).max(1)).min(8);
+    let env = guided_filter_plane(&env, lw, lh, radius, 0.032);
 
     let inv_w = 2.0 / width as f32;
     let inv_h = 2.0 / height as f32;
     let scale_x = (lw as f32 - 1.0) / (width.saturating_sub(1).max(1) as f32);
     let scale_y = (lh as f32 - 1.0) / (height.saturating_sub(1).max(1) as f32);
 
-    let balance_row = |(y, row): (usize, &mut [u8])| {
+    let balance_row = |(y, row): (usize, &mut [T])| {
         let ny = (y as f32 + 0.5) * inv_h - 1.0;
         let fy = (y as f32 * scale_y).clamp(0.0, (lh - 1) as f32);
         let y0 = fy.floor() as usize;
@@ -993,9 +1264,9 @@ fn apply_light_balance(
                 strength
             };
 
-            let r = f32::from(px[0]) * (1.0 / 255.0);
-            let g = f32::from(px[1]) * (1.0 / 255.0);
-            let b = f32::from(px[2]) * (1.0 / 255.0);
+            let r = T::value(px[0]) * (1.0 / 255.0);
+            let g = T::value(px[1]) * (1.0 / 255.0);
+            let b = T::value(px[2]) * (1.0 / 255.0);
             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
 
             // Bilinear sample of the smooth local luminance envelope
@@ -1007,8 +1278,8 @@ fn apply_light_balance(
             let e10 = env[e_row0 + x1];
             let e01 = env[e_row1 + x0];
             let e11 = env[e_row1 + x1];
-            let env_l = (e00 * (1.0 - wx) + e10 * wx) * (1.0 - wy)
-                + (e01 * (1.0 - wx) + e11 * wx) * wy;
+            let env_l =
+                (e00 * (1.0 - wx) + e10 * wx) * (1.0 - wy) + (e01 * (1.0 - wx) + e11 * wx) * wy;
 
             // Blend local envelope with pixel luma so small bright speculars/shadows also respond
             // cleanly while strictly keeping midtones (0.38..=0.62) untouched.
@@ -1062,9 +1333,9 @@ fn apply_light_balance(
                 (r + d, g + d, b + d)
             };
 
-            px[0] = (nr.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            px[1] = (ng.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            px[2] = (nb.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            px[0] = T::encode(nr.clamp(0.0, 1.0) * 255.0);
+            px[1] = T::encode(ng.clamp(0.0, 1.0) * 255.0);
+            px[2] = T::encode(nb.clamp(0.0, 1.0) * 255.0);
         }
     };
 
@@ -1081,14 +1352,231 @@ fn apply_light_balance(
     }
 }
 
+/// Exact $O(N)$ separable sliding-window box filter (constant time per pixel regardless of radius).
+fn box_blur_plane(src: &[f32], w: usize, h: usize, radius: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0_f32; w * h];
+    let mut out = vec![0.0_f32; w * h];
+    let r = radius.max(1);
+
+    // Horizontal pass with running prefix sum
+    for y in 0..h {
+        let base = y * w;
+        let mut sum = 0.0_f32;
+        let init_end = (r + 1).min(w);
+        for x in 0..init_end {
+            sum += src[base + x];
+        }
+        for x in 0..w {
+            let left = x.saturating_sub(r);
+            let right = (x + r).min(w - 1);
+            tmp[base + x] = sum / (right - left + 1) as f32;
+            let next_add = x + r + 1;
+            if next_add < w {
+                sum += src[base + next_add];
+            }
+            if x >= r {
+                sum -= src[base + (x - r)];
+            }
+        }
+    }
+
+    // Vertical pass with running column sums
+    let mut col_sum = vec![0.0_f32; w];
+    let init_rows = (r + 1).min(h);
+    for y in 0..init_rows {
+        let base = y * w;
+        for x in 0..w {
+            col_sum[x] += tmp[base + x];
+        }
+    }
+    for y in 0..h {
+        let top = y.saturating_sub(r);
+        let bot = (y + r).min(h - 1);
+        let inv = 1.0 / (bot - top + 1) as f32;
+        let base = y * w;
+        for x in 0..w {
+            out[base + x] = col_sum[x] * inv;
+        }
+        let next_add = y + r + 1;
+        if next_add < h {
+            let add_base = next_add * w;
+            for x in 0..w {
+                col_sum[x] += tmp[add_base + x];
+            }
+        }
+        if y >= r {
+            let sub_base = (y - r) * w;
+            for x in 0..w {
+                col_sum[x] -= tmp[sub_base + x];
+            }
+        }
+    }
+    out
+}
+
+/// Exact $O(N)$ self-guided edge-preserving filter (He, Sun, Tang): smooths flat regions while
+/// hugging sharp structural edges without gradient reversals or bright/dark halos.
+fn guided_filter_plane(guide: &[f32], w: usize, h: usize, radius: usize, eps: f32) -> Vec<f32> {
+    let mean_i = box_blur_plane(guide, w, h, radius);
+    let ii: Vec<f32> = guide.iter().map(|&v| v * v).collect();
+    let mean_ii = box_blur_plane(&ii, w, h, radius);
+    let mut a = vec![0.0_f32; w * h];
+    let mut b = vec![0.0_f32; w * h];
+    for idx in 0..(w * h) {
+        let mi = mean_i[idx];
+        let var_i = (mean_ii[idx] - mi * mi).max(0.0);
+        let ai = var_i / (var_i + eps);
+        a[idx] = ai;
+        b[idx] = (1.0 - ai) * mi;
+    }
+    let mean_a = box_blur_plane(&a, w, h, radius);
+    let mean_b = box_blur_plane(&b, w, h, radius);
+    let mut q = vec![0.0_f32; w * h];
+    for idx in 0..(w * h) {
+        q[idx] = mean_a[idx] * guide[idx] + mean_b[idx];
+    }
+    q
+}
+
+/// Lightroom/darktable-style multi-scale local contrast (`Claridad` midtone structure +
+/// `Textura` fine micro-detail) powered by $O(N)$ Guided Filter for halo-free edge fidelity.
+#[allow(clippy::too_many_arguments)]
+fn apply_clarity_and_texture<T: Channel>(
+    slice: &mut [T],
+    width: usize,
+    height: usize,
+    channels: usize,
+    clarity: f32,
+    texture: f32,
+    color_mask: Option<ImageMask>,
+    cos_r: f32,
+    sin_r: f32,
+) {
+    let row_bytes = width * channels;
+    let n = width * height;
+    let mut luma = vec![0.0_f32; n];
+    for y in 0..height {
+        let row_off = y * row_bytes;
+        let l_off = y * width;
+        for x in 0..width {
+            let o = row_off + x * channels;
+            luma[l_off + x] = (0.2126 * T::value(slice[o])
+                + 0.7152 * T::value(slice[o + 1])
+                + 0.0722 * T::value(slice[o + 2]))
+                * (1.0 / 255.0);
+        }
+    }
+
+    // Fine-scale base (Textura: small radius, tight edge threshold)
+    let fine_base = if texture.abs() > 1e-4 {
+        let r_fine = ((width.max(height) / 360).max(2)).min(5);
+        Some(guided_filter_plane(&luma, width, height, r_fine, 0.008))
+    } else {
+        None
+    };
+    // Mid-scale base (Claridad: larger radius on half-res grid for speed + crisp midtone pop)
+    let mid_base = if clarity.abs() > 1e-4 {
+        let ds = if width.max(height) > 640 { 2 } else { 1 };
+        let mw = width.div_ceil(ds).max(2);
+        let mh = height.div_ceil(ds).max(2);
+        let mut small = vec![0.0_f32; mw * mh];
+        for sy in 0..mh {
+            let y0 = (sy * ds).min(height - 1);
+            for sx in 0..mw {
+                let x0 = (sx * ds).min(width - 1);
+                small[sy * mw + sx] = luma[y0 * width + x0];
+            }
+        }
+        let r_mid = ((mw.max(mh) / 48).max(4)).min(18);
+        let q = guided_filter_plane(&small, mw, mh, r_mid, 0.035);
+        Some((mw, mh, q))
+    } else {
+        None
+    };
+
+    let inv_w = 2.0 / width as f32;
+    let inv_h = 2.0 / height as f32;
+    let apply_row = |(y, row): (usize, &mut [T])| {
+        let ny = (y as f32 + 0.5) * inv_h - 1.0;
+        let l_off = y * width;
+        for (x, px) in row.chunks_exact_mut(channels).enumerate() {
+            let mask_w = if let Some(mask) = color_mask {
+                let nx = (x as f32 + 0.5) * inv_w - 1.0;
+                let m = mask.eval_at(nx, ny, cos_r, sin_r);
+                if m <= 1e-4 {
+                    continue;
+                }
+                m
+            } else {
+                1.0
+            };
+            let cur_l = luma[l_off + x];
+            let mut delta_l = 0.0_f32;
+
+            if let Some(ref fb) = fine_base {
+                let detail = cur_l - fb[l_off + x];
+                delta_l += detail * texture * 1.15;
+            }
+            if let Some((mw, mh, ref mb)) = mid_base {
+                let fx = (x as f32 * (mw as f32 - 1.0) / (width.saturating_sub(1).max(1) as f32))
+                    .clamp(0.0, (mw - 1) as f32);
+                let fy = (y as f32 * (mh as f32 - 1.0) / (height.saturating_sub(1).max(1) as f32))
+                    .clamp(0.0, (mh - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(mw - 1);
+                let y1 = (y0 + 1).min(mh - 1);
+                let wx = fx - x0 as f32;
+                let wy = fy - y0 as f32;
+                let base_m = (mb[y0 * mw + x0] * (1.0 - wx) + mb[y0 * mw + x1] * wx) * (1.0 - wy)
+                    + (mb[y1 * mw + x0] * (1.0 - wx) + mb[y1 * mw + x1] * wx) * wy;
+                // Midtone bell (4 * L * (1 - L)) protects pure blacks & bright highlights
+                let mid_bell = (4.0 * cur_l * (1.0 - cur_l)).clamp(0.0, 1.0);
+                let mid_detail = cur_l - base_m;
+                delta_l += mid_detail * clarity * 0.90 * (0.25 + 0.75 * mid_bell);
+            }
+
+            delta_l = (delta_l * mask_w).clamp(-0.28, 0.28);
+            if delta_l.abs() <= 1e-5 {
+                continue;
+            }
+            let target_l = (cur_l + delta_l).clamp(0.0, 1.0);
+            let r = T::value(px[0]) * (1.0 / 255.0);
+            let g = T::value(px[1]) * (1.0 / 255.0);
+            let b = T::value(px[2]) * (1.0 / 255.0);
+            let (nr, ng, nb) = if cur_l > 1e-4 {
+                let ratio = (target_l / cur_l).clamp(0.35, 2.5);
+                (r * ratio, g * ratio, b * ratio)
+            } else {
+                (r + delta_l, g + delta_l, b + delta_l)
+            };
+            px[0] = T::encode((nr.clamp(0.0, 1.0) * 255.0).clamp(0.0, 255.0));
+            px[1] = T::encode((ng.clamp(0.0, 1.0) * 255.0).clamp(0.0, 255.0));
+            px[2] = T::encode((nb.clamp(0.0, 1.0) * 255.0).clamp(0.0, 255.0));
+        }
+    };
+
+    if slice.len() >= 128 * 1024 {
+        slice
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(apply_row);
+    } else {
+        slice
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(apply_row);
+    }
+}
+
 /// Alpha-composites `src` (`src_w x src_h`) onto `dst` (`dst_w x dst_h`) for RGB (`3`) or RGBA (`4`) buffers,
 /// optionally cutting `src` by an `ImageMask` in `OpacityCut` mode.
 #[allow(clippy::too_many_arguments)]
-pub fn composite_layer_over(
-    dst: &mut [u8],
+pub fn composite_layer_over<T: Channel>(
+    dst: &mut [T],
     dst_w: usize,
     dst_h: usize,
-    src: &[u8],
+    src: &[T],
     src_w: usize,
     src_h: usize,
     pos_x: f32,
@@ -1112,7 +1600,9 @@ pub fn composite_layer_over(
     if alpha == 0 {
         return;
     }
-    let cut_mask = opacity_mask.filter(|m| m.is_opacity_cut()).map(ImageMask::clamped);
+    let cut_mask = opacity_mask
+        .filter(|m| m.is_opacity_cut())
+        .map(ImageMask::clamped);
 
     if cut_mask.is_none()
         && src_w == dst_w
@@ -1125,12 +1615,17 @@ pub fn composite_layer_over(
             return;
         }
         let inv = 256 - alpha;
-        for (d, s) in dst.chunks_exact_mut(channels).zip(src.chunks_exact(channels)) {
+        for (d, s) in dst
+            .chunks_exact_mut(channels)
+            .zip(src.chunks_exact(channels))
+        {
             for c in 0..3 {
-                d[c] = ((u16::from(d[c]) * inv + u16::from(s[c]) * alpha + 128) >> 8) as u8;
+                d[c] = T::encode(
+                    (T::value(d[c]) * inv as f32 + T::value(s[c]) * alpha as f32) / 256.0,
+                );
             }
             if channels == 4 {
-                d[3] = 255;
+                d[3] = T::encode(255.0);
             }
         }
         return;
@@ -1182,11 +1677,13 @@ pub fn composite_layer_over(
                 } else {
                     let inv = 256 - a;
                     for c in 0..3 {
-                        d[c] = ((u16::from(d[c]) * inv + u16::from(s[c]) * a + 128) >> 8) as u8;
+                        d[c] = T::encode(
+                            (T::value(d[c]) * inv as f32 + T::value(s[c]) * a as f32) / 256.0,
+                        );
                     }
                 }
                 if channels == 4 {
-                    d[3] = 255;
+                    d[3] = T::encode(255.0);
                 }
             }
         }
@@ -1204,12 +1701,17 @@ pub fn composite_layer_over(
         } else {
             let d_row = &mut dst[d_off..d_off + copy_w * channels];
             let s_row = &src[s_off..s_off + copy_w * channels];
-            for (d, s) in d_row.chunks_exact_mut(channels).zip(s_row.chunks_exact(channels)) {
+            for (d, s) in d_row
+                .chunks_exact_mut(channels)
+                .zip(s_row.chunks_exact(channels))
+            {
                 for c in 0..3 {
-                    d[c] = ((u16::from(d[c]) * inv + u16::from(s[c]) * alpha + 128) >> 8) as u8;
+                    d[c] = T::encode(
+                        (T::value(d[c]) * inv as f32 + T::value(s[c]) * alpha as f32) / 256.0,
+                    );
                 }
                 if channels == 4 {
-                    d[3] = 255;
+                    d[3] = T::encode(255.0);
                 }
             }
         }
@@ -1234,7 +1736,11 @@ pub fn benchmark_clip(
 ) -> Vec<BenchmarkRow> {
     let mut rows = Vec::new();
     let count = iterations.max(1);
-    for mode in [ComputeBackend::Cpu, ComputeBackend::Wgpu, ComputeBackend::Cuda] {
+    for mode in [
+        ComputeBackend::Cpu,
+        ComputeBackend::Wgpu,
+        ComputeBackend::Cuda,
+    ] {
         let mut engine = BackendEngine::new(mode);
         let available = match mode {
             ComputeBackend::Cpu => true,
@@ -1270,15 +1776,7 @@ pub fn benchmark_clip(
                 pitch: ((i % 7) as f32 - 3.0) * 4.0,
                 ..Camera::default()
             };
-            let _ = engine.render_rgba(
-                clip,
-                1,
-                cam,
-                Rotation::IDENTITY,
-                stitch,
-                size[0],
-                size[1],
-            );
+            let _ = engine.render_rgba(clip, 1, cam, Rotation::IDENTITY, stitch, size[0], size[1]);
         }
         let camera_ms = t0.elapsed().as_secs_f64() * 1000.0 / count as f64;
 
@@ -1313,6 +1811,18 @@ pub fn benchmark_clip(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grading_preserves_sub_byte_steps() {
+        let mut ramp: Vec<u16> = (0..1024).flat_map(|i| [i * 64_u16; 3]).collect();
+        let adj = ImageAdjustments {
+            exposure: -0.5,
+            ..Default::default()
+        };
+        apply_image_adjustments(&mut ramp, 1024, 1, 3, &adj);
+        ramp.dedup();
+        assert!(ramp.len() > 900);
+    }
 
     #[test]
     fn composites_opacity_and_pip_placement_in_rgb_and_rgba() {
@@ -1473,7 +1983,17 @@ mod tests {
         let corner = &img[0..3];
         let center = &img[(8 * 16 + 8) * 3..(8 * 16 + 8) * 3 + 3];
         assert_eq!(corner, &[120, 120, 120]);
-        assert!(center[0] > 180);
+        let mut reference = [120_u8; 3];
+        let mut unmasked = adj_mask.clone();
+        unmasked.mask = ImageMask::default();
+        apply_image_adjustments(&mut reference, 1, 1, 3, &unmasked);
+        assert!(reference[0] > 120);
+        assert!(
+            center
+                .iter()
+                .zip(reference)
+                .all(|(c, r)| c.abs_diff(r) <= 1)
+        );
 
         // 5. OpacityCut mask: composites center from overlay while preserving corner of base
         let mut base = vec![30_u8; 16 * 16 * 3];

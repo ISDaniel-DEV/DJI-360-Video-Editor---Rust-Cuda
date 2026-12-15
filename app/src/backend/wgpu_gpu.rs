@@ -141,6 +141,23 @@ fn read_u8(byte_idx: u32) -> f32 {
     return f32((src_pixels[byte_idx >> 2u] >> ((byte_idx & 3u) * 8u)) & 0xFFu);
 }
 
+fn read_p010(elem_idx: u32) -> f32 {
+    let word = src_pixels[elem_idx >> 1u];
+    let raw = (word >> ((elem_idx & 1u) * 16u)) & 0xFFFFu;
+    return f32(raw >> 6u) * 0.25;
+}
+
+fn catmull_rom_weights(t: f32) -> vec4<f32> {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return vec4<f32>(
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    );
+}
+
 fn sample_bilinear(u: f32, v: f32, lens_idx: u32) -> vec3<f32> {
     let lw = params.dims.z;
     let lh = params.dims.w;
@@ -153,6 +170,76 @@ fn sample_bilinear(u: f32, v: f32, lens_idx: u32) -> vec3<f32> {
     let right = min(x + 1u, lw - 1u) + offset;
     let below = min(y + 1u, lh - 1u);
     let x0 = x + offset;
+    if (params.basis_forward.w > 1.5) {
+        // P010 10-bit: 4x4 Catmull-Rom Bicubic Y + Luma-Guided Chroma (KrigBilateral-lite)
+        let max_x = lw - 1u;
+        let max_y = lh - 1u;
+        let xm1 = select(0u, x - 1u, x > 0u) + offset;
+        let x1 = min(x + 1u, max_x) + offset;
+        let x2 = min(x + 2u, max_x) + offset;
+        let ym1 = select(0u, y - 1u, y > 0u) * stride;
+        let y0r = y * stride;
+        let y1r = min(y + 1u, max_y) * stride;
+        let y2r = min(y + 2u, max_y) * stride;
+        let wx = catmull_rom_weights(dx);
+        let wy = catmull_rom_weights(dy);
+
+        let rv0 = read_p010(ym1 + xm1) * wx.x + read_p010(ym1 + x0) * wx.y + read_p010(ym1 + x1) * wx.z + read_p010(ym1 + x2) * wx.w;
+        let rv1 = read_p010(y0r + xm1) * wx.x + read_p010(y0r + x0) * wx.y + read_p010(y0r + x1) * wx.z + read_p010(y0r + x2) * wx.w;
+        let rv2 = read_p010(y1r + xm1) * wx.x + read_p010(y1r + x0) * wx.y + read_p010(y1r + x1) * wx.z + read_p010(y1r + x2) * wx.w;
+        let rv3 = read_p010(y2r + xm1) * wx.x + read_p010(y2r + x0) * wx.y + read_p010(y2r + x1) * wx.z + read_p010(y2r + x2) * wx.w;
+        let yf = clamp(rv0 * wy.x + rv1 * wy.y + rv2 * wy.z + rv3 * wy.w, 0.0, 255.75);
+
+        let cw = max(lw / 2u, 1u);
+        let ch = max(lh / 2u, 1u);
+        let lens_uv_x = lens_idx * cw;
+        let cu = clamp(u * 0.5, 0.0, f32(cw - 1u));
+        let cv = clamp(v * 0.5, 0.0, f32(ch - 1u));
+        let cx0 = u32(cu);
+        let cy0 = u32(cv);
+        let cdx = cu - f32(cx0);
+        let cdy = cv - f32(cy0);
+        let cx1 = min(cx0 + 1u, cw - 1u);
+        let cy1 = min(cy0 + 1u, ch - 1u);
+
+        let uv_base = stride * lh;
+        let r0 = uv_base + cy0 * stride;
+        let r1 = uv_base + cy1 * stride;
+        let px0 = (lens_uv_x + cx0) * 2u;
+        let px1 = (lens_uv_x + cx1) * 2u;
+
+        let ly0 = min(cy0 * 2u, max_y) * stride;
+        let ly1 = min(cy1 * 2u, max_y) * stride;
+        let lx0 = min(cx0 * 2u, max_x) + offset;
+        let lx1 = min(cx1 * 2u, max_x) + offset;
+        let d00 = read_p010(ly0 + lx0) - yf;
+        let d10 = read_p010(ly0 + lx1) - yf;
+        let d01 = read_p010(ly1 + lx0) - yf;
+        let d11 = read_p010(ly1 + lx1) - yf;
+
+        let inv_s2 = 0.00390625;
+        let w00 = (1.0 - cdx) * (1.0 - cdy) / (1.0 + d00 * d00 * inv_s2);
+        let w10 = cdx * (1.0 - cdy) / (1.0 + d10 * d10 * inv_s2);
+        let w01 = (1.0 - cdx) * cdy / (1.0 + d01 * d01 * inv_s2);
+        let w11 = cdx * cdy / (1.0 + d11 * d11 * inv_s2);
+        let inv_wsum = 1.0 / max(w00 + w10 + w01 + w11, 0.0000009536743);
+
+        let uf = (read_p010(r0 + px0) * w00 + read_p010(r0 + px1) * w10 + read_p010(r1 + px0) * w01 + read_p010(r1 + px1) * w11) * inv_wsum;
+        let vf = (read_p010(r0 + px0 + 1u) * w00 + read_p010(r0 + px1 + 1u) * w10 + read_p010(r1 + px0 + 1u) * w01 + read_p010(r1 + px1 + 1u) * w11) * inv_wsum;
+
+        let ys = (yf - 16.0) * 1.1643836;
+        let cb = uf - 128.0;
+        let cr = vf - 128.0;
+        return clamp(
+            vec3<f32>(
+                ys + 1.7927411 * cr,
+                ys - 0.2132486 * cb - 0.5329093 * cr,
+                ys + 2.1124018 * cb,
+            ),
+            vec3<f32>(0.0),
+            vec3<f32>(255.0),
+        );
+    }
     if (params.basis_forward.w > 0.5) {
         let y00 = read_u8(y * stride + x0);
         let y10 = read_u8(y * stride + right);
@@ -256,9 +343,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let s0 = project_lens(params.lenses[0], ray, params.stitch_flags.z);
     let s1 = project_lens(params.lenses[1], ray, params.stitch_flags.w);
 
-    var r = 13u;
-    var g = 17u;
-    var b = 22u;
+    var color = vec3<f32>(13.0, 17.0, 22.0);
     if (s0.w > 0.0 && s1.w > 0.0) {
         let d = s1.z - s0.z;
         let low_feather = max(params.stitch.z, LOW_FEATHER_RAD);
@@ -288,22 +373,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let high = h0 * w_high_eff + h1 * (1.0 - w_high_eff);
             out_c = low + high;
         }
-        let rounded = round(out_c);
-        r = u32(clamp(rounded.x, 0.0, 255.0));
-        g = u32(clamp(rounded.y, 0.0, 255.0));
-        b = u32(clamp(rounded.z, 0.0, 255.0));
+        color = out_c;
     } else if (s0.w > 0.0) {
-        let out_c = round(sample_bilinear(s0.x, s0.y, 0u));
-        r = u32(clamp(out_c.x, 0.0, 255.0));
-        g = u32(clamp(out_c.y, 0.0, 255.0));
-        b = u32(clamp(out_c.z, 0.0, 255.0));
+        color = sample_bilinear(s0.x, s0.y, 0u);
     } else if (s1.w > 0.0) {
-        let out_c = round(sample_bilinear(s1.x, s1.y, 1u));
-        r = u32(clamp(out_c.x, 0.0, 255.0));
-        g = u32(clamp(out_c.y, 0.0, 255.0));
-        b = u32(clamp(out_c.z, 0.0, 255.0));
+        color = sample_bilinear(s1.x, s1.y, 1u);
     }
-    dst_pixels[gid.y * out_w + gid.x] = r | (g << 8u) | (b << 16u) | 0xFF000000u;
+    let wide = params.basis_right.w > 0.5;
+    let scale = select(1.0, 1023.0 / 255.0, wide);
+    let rgb = vec3<u32>(round(clamp(color, vec3<f32>(0.0), vec3<f32>(255.0)) * scale));
+    dst_pixels[gid.y * out_w + gid.x] = select(
+        rgb.x | (rgb.y << 8u) | (rgb.z << 16u) | 0xFF000000u,
+        rgb.x | (rgb.y << 10u) | (rgb.z << 20u), wide);
 }
 "#;
 
@@ -318,7 +399,7 @@ pub struct WgpuRenderer {
     dst_buf: Option<(u64, wgpu::Buffer)>,
     readback_buf: Option<(u64, wgpu::Buffer)>,
     bind_group: Option<wgpu::BindGroup>,
-    uploaded_token: Option<(u64, bool)>,
+    uploaded_token: Option<(u64, u8)>,
 }
 
 impl WgpuRenderer {
@@ -456,6 +537,7 @@ impl WgpuRenderer {
         let src_bytes = match frame {
             VideoFrame::Rgb24(img) => u64::from(img.width()) * u64::from(img.height()) * 4,
             VideoFrame::Nv12(nv12) => ((nv12.as_bytes().len() as u64 + 3) / 4) * 4,
+            VideoFrame::P010(p010) => ((p010.as_bytes().len() as u64 + 3) / 4) * 4,
         };
         let out_bytes = u64::from(params.dims[0]) * u64::from(params.dims[1]) * 4;
 
@@ -521,12 +603,13 @@ impl WgpuRenderer {
         self.queue
             .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
 
-        if self.uploaded_token != Some((frame_token, frame.is_nv12())) {
+        if self.uploaded_token != Some((frame_token, frame.format_code())) {
             let src = &self.src_buf.as_ref().unwrap().1;
             match frame {
                 VideoFrame::Rgb24(img) => {
                     let packed = rgb_to_packed_u32(img);
-                    self.queue.write_buffer(src, 0, bytemuck::cast_slice(&packed));
+                    self.queue
+                        .write_buffer(src, 0, bytemuck::cast_slice(&packed));
                 }
                 VideoFrame::Nv12(nv12) => {
                     let bytes = nv12.as_bytes();
@@ -540,8 +623,20 @@ impl WgpuRenderer {
                         self.queue.write_buffer(src, 0, &padded);
                     }
                 }
+                VideoFrame::P010(p010) => {
+                    let bytes = p010.as_bytes();
+                    if bytes.len() % 4 == 0 {
+                        self.queue.write_buffer(src, 0, bytes);
+                    } else {
+                        let padded_len = (bytes.len() + 3) & !3;
+                        let mut padded = Vec::with_capacity(padded_len);
+                        padded.extend_from_slice(bytes);
+                        padded.resize(padded_len, 0);
+                        self.queue.write_buffer(src, 0, &padded);
+                    }
+                }
             }
-            self.uploaded_token = Some((frame_token, frame.is_nv12()));
+            self.uploaded_token = Some((frame_token, frame.format_code()));
         }
 
         let mut encoder = self
@@ -590,7 +685,8 @@ mod tests {
 
     #[test]
     fn wgpu_renderer_uses_dx12_on_windows() {
-        let renderer = WgpuRenderer::new().expect("WgpuRenderer::new() debe inicializar en Windows DX12");
+        let renderer =
+            WgpuRenderer::new().expect("WgpuRenderer::new() debe inicializar en Windows DX12");
         let name = renderer.adapter_name();
         #[cfg(target_os = "windows")]
         assert!(

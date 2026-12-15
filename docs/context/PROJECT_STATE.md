@@ -1,6 +1,6 @@
 # Estado del Proyecto (`PROJECT_STATE`)
 
-> **Última actualización**: 2026-12-14
+> **Última actualización**: 2026-12-15
 > **Fase actual**: `Fase 2 — Aceleración GPU dual (CUDA / wgpu), costura y exportación 360°`
 
 ## Objetivo general
@@ -24,6 +24,7 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
 
 ## Progreso reciente
 - **2026-12-15**:
+  - **Color y exportación Main 10**. [Guía del editor](../../app/README.md) y [validación](../reverse/export-pipeline/postprocessing-and-color-science-research.md). P010, proyección RGB10 en CPU/CUDA/wgpu, mezcla RGB48, LUT 3D, filtro guiado, ajustes perceptuales y deband opcional. 52 pruebas automáticas y tres de exportación superadas con la muestra 0043 reutilizada en dos pistas (H.264, HEVC Main 10 y MP3/WAV). Compilación en `app/target/release/reversedji.exe`.
   - **Reducción de ruido en 2 niveles (`Reducción de ruido`, `0–100%`) en vista previa y exportación MP4** en [timeline.rs](../../app/src/timeline.rs), [backend.rs](../../app/src/backend.rs), [export.rs](../../app/src/export.rs), [project.rs](../../app/src/project.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
     - **Vista previa en tiempo real (`apply_denoise` bilateral YCbCr + chroma con preservación de bordes)**: se ejecuta **primero** en `apply_image_adjustments` (antes de `Balanceo de luces`, sombras y `Nitidez` para no amplificar el grano), limpia intensamente manchas de color ISO y grano fino con refuerzo suave en sombras y protección estricta de bordes nítidos, respetando máscaras de color y paralelizado con Rayon.
     - **Exportación MP4 con limpieza temporal + espacial (`atadenoise` + `hqdn3d`)**: `build_temporal_denoise_filter` añade filtrado temporal adaptativo sobre ventana de `7` fotogramas + `hqdn3d` por intervalos exactos de cada clip (`enable='between(t,...)'`) tras la conversión `BT.709`, eliminando el grano parpadeante entre fotogramas sin emborronar detalle real. Deslizador disponible en `Inspector → Imagen → Básico → Luz` (debajo de `Balanceo de luces`, guardado retrocompatible en `.rdji`). Verificado con `49 passed; 0 failed; 19 ignored` (`0` warnings) + verificación directa de filtros `atadenoise` + `hqdn3d` con `enable` en `ffmpeg.exe`.
@@ -220,9 +221,9 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
   - Añadida detección automática en tiempo de ejecución (`nvenc_h264_supported()`) en [export.rs](../../app/src/export.rs) para `ExportCodec::Auto`: en el driver NVIDIA `596.71` (NVENC API `13.0` frente a `13.1` requerido por el `ffmpeg.exe` incluido), `Auto` hace fallback transparente a `libx264` mientras mantiene el cómputo de proyección en **CUDA**.
 
 ## Próximos pasos inmediatos
-1. **Validación visual interactiva**: abrir `app\target\release\reversedji.exe` con `OSV-001` / `OSV-002` para inspeccionar `Corrección tangencial`, `Máscara de oclusión` y comparar un clip exportado con DJI Studio.
-2. **Color D-Log M / compensación de costura**: añadir LUT / transformación de color D-Log M -> Rec.709 / HDR y compensación de ganancia `YCrCb` en la banda de costura (usando los shaders extraídos de `mtmd_panorama.dll` y `stitch_with_sym.dll`).
-3. **Commit en Git local**: guardar los cambios pendientes del workspace desde tu terminal (`git add . ; git commit`), ya que el sandbox bloquea `.git/index.lock`.
+1. Comparar color y costura contra un export de DJI Studio con la misma orientación y sin estabilización.
+2. Validar D-Log M con dos grabaciones de perfil conocido y una carta de color antes de automatizar la recuperación.
+3. Medir tiempos y memoria en 4K/8K, acelerar los ajustes en GPU y probar HEVC Main 10 en NVENC con un controlador compatible.
 
 ## Bloqueos / Dependencias actuales
 - El `ffmpeg.exe` incluido requiere driver NVIDIA `>= 610.00` (NVENC API `13.1`) para `h264_nvenc`; el modo `Auto` lo detecta y usa `libx264` sin fallar.

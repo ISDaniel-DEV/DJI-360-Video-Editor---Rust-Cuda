@@ -58,10 +58,43 @@ impl Nv12Frame {
 }
 
 #[derive(Clone, PartialEq)]
+pub struct P010Frame {
+    width: u32,
+    height: u32,
+    buf: Arc<Nv12Buffer>,
+}
+
+impl P010Frame {
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf.data
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub enum VideoFrame {
     #[cfg_attr(not(test), allow(dead_code))]
     Rgb24(RgbImage),
     Nv12(Nv12Frame),
+    P010(P010Frame),
+}
+
+#[inline]
+fn catmull_rom_weights(t: f32) -> [f32; 4] {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    [
+        -0.5 * t3 + t2 - 0.5 * t,
+        1.5 * t3 - 2.5 * t2 + 1.0,
+        -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+        0.5 * t3 - 0.5 * t2,
+    ]
+}
+
+#[inline]
+fn read_p010_sample(data: &[u8], elem_idx: usize) -> f32 {
+    let off = elem_idx * 2;
+    let raw = u16::from_le_bytes([data[off], data[off + 1]]);
+    f32::from(raw >> 6) * 0.25
 }
 
 impl VideoFrame {
@@ -77,10 +110,23 @@ impl VideoFrame {
         }))
     }
 
+    #[cfg(test)]
+    pub fn from_p010(width: u32, height: u32, data: Vec<u8>) -> Result<Self> {
+        ensure!(width >= 4 && width % 4 == 0 && height >= 2 && height % 2 == 0);
+        let expected = width as usize * height as usize * 3;
+        ensure!(data.len() == expected, "Tamaño P010 inválido");
+        Ok(Self::P010(P010Frame {
+            width,
+            height,
+            buf: Arc::new(Nv12Buffer { data, pool: None }),
+        }))
+    }
+
     pub fn width(&self) -> u32 {
         match self {
             Self::Rgb24(img) => img.width(),
             Self::Nv12(f) => f.width,
+            Self::P010(f) => f.width,
         }
     }
 
@@ -88,6 +134,7 @@ impl VideoFrame {
         match self {
             Self::Rgb24(img) => img.height(),
             Self::Nv12(f) => f.height,
+            Self::P010(f) => f.height,
         }
     }
 
@@ -96,14 +143,21 @@ impl VideoFrame {
         (self.width(), self.height())
     }
 
-    pub fn is_nv12(&self) -> bool {
-        matches!(self, Self::Nv12(_))
+    /// Format code uploaded to GPU shaders (`basis_forward.w`):
+    /// `0` = Rgb24, `1` = Nv12 (8-bit bilinear), `2` = P010 (10-bit Catmull-Rom + luma-guided chroma).
+    pub fn format_code(&self) -> u8 {
+        match self {
+            Self::Rgb24(_) => 0,
+            Self::Nv12(_) => 1,
+            Self::P010(_) => 2,
+        }
     }
 
     pub fn byte_size(&self) -> usize {
         match self {
             Self::Rgb24(img) => img.as_raw().len(),
             Self::Nv12(f) => f.buf.data.len(),
+            Self::P010(f) => f.buf.data.len(),
         }
     }
 
@@ -111,7 +165,7 @@ impl VideoFrame {
     pub fn as_rgb(&self) -> Option<&RgbImage> {
         match self {
             Self::Rgb24(img) => Some(img),
-            Self::Nv12(_) => None,
+            Self::Nv12(_) | Self::P010(_) => None,
         }
     }
 
@@ -178,10 +232,10 @@ impl VideoFrame {
                 let px0 = (lens_uv_x + cx0 as usize) * 2;
                 let px1 = (lens_uv_x + cx1 as usize) * 2;
 
-                let u_top = f32::from(data[r0 + px0]) * (1.0 - cdx)
-                    + f32::from(data[r0 + px1]) * cdx;
-                let u_bot = f32::from(data[r1 + px0]) * (1.0 - cdx)
-                    + f32::from(data[r1 + px1]) * cdx;
+                let u_top =
+                    f32::from(data[r0 + px0]) * (1.0 - cdx) + f32::from(data[r0 + px1]) * cdx;
+                let u_bot =
+                    f32::from(data[r1 + px0]) * (1.0 - cdx) + f32::from(data[r1 + px1]) * cdx;
                 let uf = u_top * (1.0 - cdy) + u_bot * cdy;
 
                 let v_top = f32::from(data[r0 + px0 + 1]) * (1.0 - cdx)
@@ -189,6 +243,107 @@ impl VideoFrame {
                 let v_bot = f32::from(data[r1 + px0 + 1]) * (1.0 - cdx)
                     + f32::from(data[r1 + px1 + 1]) * cdx;
                 let vf = v_top * (1.0 - cdy) + v_bot * cdy;
+
+                // BT.709 limited range (tv, bt709) -> RGB [0, 255]
+                let ys = (yf - 16.0) * 1.164_383_6;
+                let cb = uf - 128.0;
+                let cr = vf - 128.0;
+                [
+                    (ys + 1.792_741_1 * cr).clamp(0.0, 255.0),
+                    (ys - 0.213_248_6 * cb - 0.532_909_3 * cr).clamp(0.0, 255.0),
+                    (ys + 2.112_401_8 * cb).clamp(0.0, 255.0),
+                ]
+            }
+            Self::P010(f) => {
+                let stride = f.width as usize;
+                let data = &f.buf.data;
+                if f.width < 2 || f.height < 2 || data.len() < stride * f.height as usize * 3 {
+                    return [0.0, 0.0, 0.0];
+                }
+                let actual_lens_w = (f.width / 2).max(1);
+                let max_x = lens_width.min(actual_lens_w).max(1) - 1;
+                let max_y = f.height - 1;
+                let safe_off = offset.min(f.width.saturating_sub(actual_lens_w));
+                let x = (u.max(0.0) as u32).min(max_x);
+                let y = (v.max(0.0) as u32).min(max_y);
+                let dx = (u - x as f32).clamp(0.0, 1.0);
+                let dy = (v - y as f32).clamp(0.0, 1.0);
+
+                // 4x4 Catmull-Rom Bicubic interpolation on 10-bit Y plane
+                let xs = [
+                    (x.saturating_sub(1) + safe_off) as usize,
+                    (x + safe_off) as usize,
+                    ((x + 1).min(max_x) + safe_off) as usize,
+                    ((x + 2).min(max_x) + safe_off) as usize,
+                ];
+                let ys_row = [
+                    y.saturating_sub(1) as usize * stride,
+                    y as usize * stride,
+                    (y + 1).min(max_y) as usize * stride,
+                    (y + 2).min(max_y) as usize * stride,
+                ];
+                let wx = catmull_rom_weights(dx);
+                let wy = catmull_rom_weights(dy);
+                let mut yf = 0.0_f32;
+                for r in 0..4 {
+                    let row_off = ys_row[r];
+                    let row_val = read_p010_sample(data, row_off + xs[0]) * wx[0]
+                        + read_p010_sample(data, row_off + xs[1]) * wx[1]
+                        + read_p010_sample(data, row_off + xs[2]) * wx[2]
+                        + read_p010_sample(data, row_off + xs[3]) * wx[3];
+                    yf += row_val * wy[r];
+                }
+                let yf = yf.clamp(0.0, 255.75);
+
+                // Luma-Guided Chroma (KrigBilateral-lite) on 10-bit 4:2:0 UV plane
+                let cw = (actual_lens_w / 2).max(1);
+                let ch = (f.height / 2).max(1);
+                let lens_uv_x = (safe_off / 2) as usize;
+                let cu = (u * 0.5).clamp(0.0, (cw - 1) as f32);
+                let cv = (v * 0.5).clamp(0.0, (ch - 1) as f32);
+                let cx0 = cu as u32;
+                let cy0 = cv as u32;
+                let cdx = cu - cx0 as f32;
+                let cdy = cv - cy0 as f32;
+                let cx1 = (cx0 + 1).min(cw - 1);
+                let cy1 = (cy0 + 1).min(ch - 1);
+
+                let uv_base = stride * f.height as usize;
+                let r0 = uv_base + cy0 as usize * stride;
+                let r1 = uv_base + cy1 as usize * stride;
+                let px0 = (lens_uv_x + cx0 as usize) * 2;
+                let px1 = (lens_uv_x + cx1 as usize) * 2;
+
+                let ly0 = (cy0 * 2).min(max_y) as usize * stride;
+                let ly1 = (cy1 * 2).min(max_y) as usize * stride;
+                let lx0 = ((cx0 * 2).min(max_x) + safe_off) as usize;
+                let lx1 = ((cx1 * 2).min(max_x) + safe_off) as usize;
+                let yl00 = read_p010_sample(data, ly0 + lx0);
+                let yl10 = read_p010_sample(data, ly0 + lx1);
+                let yl01 = read_p010_sample(data, ly1 + lx0);
+                let yl11 = read_p010_sample(data, ly1 + lx1);
+
+                const INV_SIGMA2: f32 = 1.0 / 256.0;
+                let d00 = yl00 - yf;
+                let d10 = yl10 - yf;
+                let d01 = yl01 - yf;
+                let d11 = yl11 - yf;
+                let w00 = (1.0 - cdx) * (1.0 - cdy) / (1.0 + d00 * d00 * INV_SIGMA2);
+                let w10 = cdx * (1.0 - cdy) / (1.0 + d10 * d10 * INV_SIGMA2);
+                let w01 = (1.0 - cdx) * cdy / (1.0 + d01 * d01 * INV_SIGMA2);
+                let w11 = cdx * cdy / (1.0 + d11 * d11 * INV_SIGMA2);
+                let inv_wsum = 1.0 / (w00 + w10 + w01 + w11).max(1.0 / 1_048_576.0);
+
+                let uf = (read_p010_sample(data, r0 + px0) * w00
+                    + read_p010_sample(data, r0 + px1) * w10
+                    + read_p010_sample(data, r1 + px0) * w01
+                    + read_p010_sample(data, r1 + px1) * w11)
+                    * inv_wsum;
+                let vf = (read_p010_sample(data, r0 + px0 + 1) * w00
+                    + read_p010_sample(data, r0 + px1 + 1) * w10
+                    + read_p010_sample(data, r1 + px0 + 1) * w01
+                    + read_p010_sample(data, r1 + px1 + 1) * w11)
+                    * inv_wsum;
 
                 // BT.709 limited range (tv, bt709) -> RGB [0, 255]
                 let ys = (yf - 16.0) * 1.164_383_6;
@@ -485,6 +640,16 @@ impl Source {
         Decoder::start(path, self.preview, self.timing, first, wake)
     }
 
+    /// High-precision 10-bit P010 decoder used for final MP4 exports (preserves native 10-bit HEVC tonal depth).
+    pub fn decoder_p010(
+        &self,
+        path: &Path,
+        first: u32,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Decoder> {
+        Decoder::start_p010(path, self.preview, self.timing, first, wake)
+    }
+
     fn scaled_lenses_for(&self, max_dim: u32) -> ((u32, u32), [Lens; 2]) {
         let (width, height) = self.raw_dimensions;
         let scale = (f64::from(max_dim) / f64::from(width.max(height))).min(1.0);
@@ -533,8 +698,11 @@ impl Source {
             MAX_SCRUB_FRAMES,
             &alloc_token,
             |i, n| {
-                let sampled_kfs: Vec<u32> = self.keyframes.iter().step_by(kf_stride).copied().collect();
-                if sampled_kfs.len() == n || (i < sampled_kfs.len() && sampled_kfs.len().abs_diff(n) <= 2) {
+                let sampled_kfs: Vec<u32> =
+                    self.keyframes.iter().step_by(kf_stride).copied().collect();
+                if sampled_kfs.len() == n
+                    || (i < sampled_kfs.len() && sampled_kfs.len().abs_diff(n) <= 2)
+                {
                     sampled_kfs[i]
                 } else if n <= 1 {
                     0
@@ -585,7 +753,10 @@ impl Source {
                     &alloc_token,
                     |i, _| ((i * step) as u32).min(total_frames - 1),
                     Some(&mut |f_idx: u32, vf: VideoFrame, tok: u64| {
-                        if dense_entries.last().is_some_and(|(last_f, _, _)| *last_f == f_idx) {
+                        if dense_entries
+                            .last()
+                            .is_some_and(|(last_f, _, _)| *last_f == f_idx)
+                        {
                             if let Some(last) = dense_entries.last_mut() {
                                 *last = (f_idx, vf, tok);
                             }
@@ -688,7 +859,9 @@ impl Source {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().context("No se pudo iniciar FFmpeg para scrub")?;
+        let mut child = command
+            .spawn()
+            .context("No se pudo iniciar FFmpeg para scrub")?;
         let mut stdout = child
             .stdout
             .take()
@@ -735,7 +908,10 @@ impl Source {
                 entries: Vec::new(),
             });
         }
-        ensure!(!raw_frames.is_empty(), "No se extrajeron fotogramas de scrub");
+        ensure!(
+            !raw_frames.is_empty(),
+            "No se extrajeron fotogramas de scrub"
+        );
         let total_frames = self.timing.frames.max(1);
         let n = raw_frames.len();
         let mut entries = Vec::with_capacity(n);
@@ -814,7 +990,9 @@ impl Source {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().context("No se pudo iniciar FFmpeg para scrub puntual")?;
+        let mut child = command
+            .spawn()
+            .context("No se pudo iniciar FFmpeg para scrub puntual")?;
         let mut stdout = child
             .stdout
             .take()
@@ -912,10 +1090,45 @@ impl Decoder {
         first: u32,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_format(path, preview, timing, first, false, wake)
+    }
+
+    pub fn start_p010(
+        path: &Path,
+        preview: (u32, u32),
+        timing: Timing,
+        first: u32,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_format(path, preview, timing, first, true, wake)
+    }
+
+    fn start_with_format(
+        path: &Path,
+        preview: (u32, u32),
+        timing: Timing,
+        first: u32,
+        p010: bool,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self> {
         let mut command = Command::new(find_ffmpeg());
         let (width, height) = preview;
         let use_cuda = cuda_decode_supported();
-        let filters = if use_cuda {
+        let filters = if p010 {
+            if use_cuda {
+                format!(
+                    "[0:v:1]scale_cuda={width}:{height}:format=p010,hwdownload,format=p010le[m];\
+                     [0:v:0]scale_cuda={width}:{height}:format=p010,hwdownload,format=p010le[s];\
+                     [m][s]hstack=shortest=1[out]"
+                )
+            } else {
+                format!(
+                    "[0:v:1]scale={width}:{height}:flags=bicubic,format=p010le[m];\
+                     [0:v:0]scale={width}:{height}:flags=bicubic,format=p010le[s];\
+                     [m][s]hstack=shortest=1[out]"
+                )
+            }
+        } else if use_cuda {
             format!(
                 "[0:v:1]scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[m];\
                  [0:v:0]scale_cuda={width}:{height}:format=nv12,hwdownload,format=nv12[s];\
@@ -928,6 +1141,7 @@ impl Decoder {
                  [m][s]hstack=shortest=1[out]"
             )
         };
+        let pix_fmt = if p010 { "p010le" } else { "nv12" };
         // Seek between the requested PTS and its predecessor so time-base rounding
         // cannot make FFmpeg start one frame late.
         let seek = if first == 0 {
@@ -935,26 +1149,29 @@ impl Decoder {
         } else {
             timing.seconds(first) - timing.seconds(1) * 0.5
         };
-        command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-nostdin",
-                "-xerror",
-                "-noautorotate",
-                "-filter_complex_threads",
-                "2",
-                "-threads",
-                if use_cuda { "2" } else { "0" },
-            ]);
+        command.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-nostdin",
+            "-xerror",
+            "-noautorotate",
+            "-filter_complex_threads",
+            "2",
+            "-threads",
+            if use_cuda { "2" } else { "0" },
+        ]);
         if use_cuda {
             command.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
         } else {
             command.args(["-hwaccel", "auto"]);
         }
         #[cfg(windows)]
-        let pipe_pair = large_stdout_pipe(4 * 1024 * 1024);
+        let pipe_pair = large_stdout_pipe(if p010 {
+            8 * 1024 * 1024
+        } else {
+            4 * 1024 * 1024
+        });
         #[cfg(not(windows))]
         let pipe_pair: Option<(File, Stdio)> = None;
         let (pipe_reader, stdout_cfg) = match pipe_pair {
@@ -963,11 +1180,7 @@ impl Decoder {
         };
 
         command
-            .args([
-                "-ss",
-                &format!("{seek:.6}"),
-                "-i",
-            ])
+            .args(["-ss", &format!("{seek:.6}"), "-i"])
             .arg(path)
             .args([
                 "-filter_complex",
@@ -981,7 +1194,7 @@ impl Decoder {
                 "-threads",
                 "1",
                 "-pix_fmt",
-                "nv12",
+                pix_fmt,
                 "-f",
                 "rawvideo",
                 "pipe:1",
@@ -1014,10 +1227,14 @@ impl Decoder {
                 .trim()
                 .to_owned()
         });
-        let (sender, receiver) = mpsc::sync_channel(4);
-        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(6);
+        let (sender, receiver) = mpsc::sync_channel(if p010 { 2 } else { 4 });
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(if p010 { 3 } else { 6 });
         let frame_w = width * 2;
-        let byte_len = frame_w as usize * height as usize * 3 / 2;
+        let byte_len = if p010 {
+            frame_w as usize * height as usize * 3
+        } else {
+            frame_w as usize * height as usize * 3 / 2
+        };
         thread::spawn(move || {
             for index in first..timing.frames {
                 let mut pixels = recycle_rx
@@ -1040,14 +1257,23 @@ impl Decoder {
                     wake();
                     return;
                 }
-                let frame = VideoFrame::Nv12(Nv12Frame {
-                    width: frame_w,
-                    height,
-                    buf: Arc::new(Nv12Buffer {
-                        data: pixels,
-                        pool: Some(recycle_tx.clone()),
-                    }),
+                let buf = Arc::new(Nv12Buffer {
+                    data: pixels,
+                    pool: Some(recycle_tx.clone()),
                 });
+                let frame = if p010 {
+                    VideoFrame::P010(P010Frame {
+                        width: frame_w,
+                        height,
+                        buf,
+                    })
+                } else {
+                    VideoFrame::Nv12(Nv12Frame {
+                        width: frame_w,
+                        height,
+                        buf,
+                    })
+                };
                 if sender.send(Ok(frame)).is_err() {
                     return;
                 }
@@ -1309,7 +1535,9 @@ fn read_motion(
             run += 1;
         }
         let count = runs[run].1 as usize;
-        let end_idx = index.checked_add(count).context("El mapa djmd excede el total de muestras")?;
+        let end_idx = index
+            .checked_add(count)
+            .context("El mapa djmd excede el total de muestras")?;
         let chunk_samples = samples
             .get(index..end_idx)
             .context("El mapa djmd excede el total de muestras")?;

@@ -76,3 +76,7 @@ Decisiones técnicas, de alcance y arquitectura (formato ADR ligero). Cualquier 
   - Muestrear `NV12` directamente (`Y` + `UV` bilineales con matriz `tv, bt709`) dentro de CPU ([osv.rs](../../app/src/osv.rs)), WGSL ([wgpu_gpu.rs](../../app/src/backend/wgpu_gpu.rs)) y PTX CUDA ([cuda.rs](../../app/src/backend/cuda.rs)) usando memoria *pinned* (`cuMemAllocHost_v2`).
 - **Consecuencias**: Elimina `rgb_to_packed_u32` (`0.00 ms`), multiplica por ~10× la velocidad de decodificación `Original` (`22.80 ms/frame`, `43.9 fps`) y reduce el renderizado `CUDA` de un nuevo fotograma `Original` de `39.45 ms` a **`6.22 ms`** (`1280×720`) / **`7.28 ms`** (`1920×1080`).
 
+## ADR-010 — Precisión del color al exportar la línea de tiempo
+- **Fecha** 2026-12-15. Decisión implementada en [export.rs](../../app/src/export.rs).
+- La vista previa mantiene NV12 y RGBA8. La exportación decodifica P010, proyecta RGB10 empaquetado y procesa RGB48 con operaciones en f32. De este modo se evita cuantificar a RGB24 antes de codificar HEVC Main 10.
+- Los ajustes de color se comparten en CPU con Rayon. El coste aumenta en memoria y transferencia. Se mantiene la entrega de 8 bits por defecto y el cambio a HEVC es explícito al seleccionar 10 bits. Ver [pruebas y límites](../reverse/export-pipeline/postprocessing-and-color-science-research.md).

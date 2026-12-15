@@ -1773,7 +1773,7 @@ impl Viewer {
 
     fn export_modal(&mut self, ctx: &egui::Context) {
         use crate::export::{
-            AudioBitrate, AudioFormat, AudioSampleRate, ExportCodec, ExportFps, ExportMode,
+            AudioBitrate, AudioFormat, AudioSampleRate, ExportBitDepth, ExportCodec, ExportFps, ExportMode,
             ExportResolution, VideoQuality,
         };
 
@@ -1984,10 +1984,11 @@ impl Viewer {
                                     None => format!("{src_fps:.2} fps"),
                                 };
                                 let video_badge = format!(
-                                    "{}×{} · {fps_short} · {}",
+                                    "{}×{} · {fps_short} · {} · {}",
                                     dims[0],
                                     dims[1],
-                                    self.export_dialog.video_quality.label()
+                                    self.export_dialog.video_quality.label(),
+                                    self.export_dialog.bit_depth.label()
                                 );
                                 collapsible_export_section(
                                     ui,
@@ -2120,6 +2121,28 @@ impl Viewer {
                                                     });
                                                 ui.end_row();
 
+                                                ui.label(RichText::new("Profundidad").size(12.0).color(MUTED));
+                                                egui::ComboBox::from_id_salt("export-bit-depth")
+                                                    .width(combo_w)
+                                                    .selected_text(self.export_dialog.bit_depth.label())
+                                                    .show_ui(ui, |ui| {
+                                                        for depth in ExportBitDepth::ALL {
+                                                            ui.selectable_value(&mut self.export_dialog.bit_depth, depth, depth.label());
+                                                        }
+                                                    });
+                                                ui.end_row();
+                                                let main10 = self.export_dialog.bit_depth == ExportBitDepth::Bit10;
+                                                if main10 {
+                                                    self.export_codec = match self.export_codec {
+                                                        ExportCodec::H264Cpu => ExportCodec::HevcCpu,
+                                                        ExportCodec::H264Nvenc => ExportCodec::HevcNvenc,
+                                                        c => c,
+                                                    };
+                                                }
+                                                ui.label(RichText::new("Degradados").size(12.0).color(MUTED));
+                                                ui.checkbox(&mut self.export_dialog.deband, "Reducir bandas de color")
+                                                    .on_hover_text("Suaviza escalones de color. Puede reducir el detalle fino.");
+                                                ui.end_row();
                                                 // Codec
                                                 ui.label(RichText::new("Códec").size(12.0).color(MUTED));
                                                 egui::ComboBox::from_id_salt("export-modal-codec")
@@ -2127,6 +2150,7 @@ impl Viewer {
                                                     .selected_text(self.export_codec.label())
                                                     .show_ui(ui, |ui| {
                                                         for c in ExportCodec::ALL {
+                                                            if main10 && matches!(c, ExportCodec::H264Cpu | ExportCodec::H264Nvenc) { continue; }
                                                             ui.selectable_value(
                                                                 &mut self.export_codec,
                                                                 c,
@@ -3697,6 +3721,38 @@ impl Viewer {
                         1.0,
                         "Levanta o profundiza las zonas oscuras",
                     );
+                    pct_slider(ui, "Blancos", &mut img.whites, 1.0, "Ajusta el extremo luminoso");
+                    pct_slider(ui, "Negros", &mut img.blacks, 1.0, "Ajusta el extremo oscuro");
+                    pct_slider(ui, "Intensidad", &mut img.vibrance, 1.0, "Refuerza los colores poco saturados");
+                    pct_slider(ui, "Claridad", &mut img.clarity, 1.0, "Contraste local en tonos medios");
+                    pct_slider(ui, "Textura", &mut img.texture, 1.0, "Detalle fino");
+                    ui.checkbox(&mut img.dlog_m_recovery, "Recuperar D-Log M")
+                        .on_hover_text("Conversión aproximada a Rec.709. Actívala solo si grabaste en D-Log M.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cargar LUT 3D…").clicked()
+                            && let Some(path) = rfd::FileDialog::new().add_filter("LUT 3D", &["cube"]).pick_file()
+                        {
+                            match crate::lut3d::Lut3D::from_cube_file(&path) {
+                                Ok(_) => { img.lut_path = Some(path); img.lut_intensity = 1.0; }
+                                Err(e) => self.error = Some(format!("LUT no válida · {e:#}")),
+                            }
+                        }
+                        if img.lut_path.is_some() && ui.button("Quitar").clicked() {
+                            img.lut_path = None;
+                            img.lut_intensity = 1.0;
+                        }
+                    });
+                    if let Some(path) = &img.lut_path {
+                        ui.label(RichText::new(name(path)).size(11.5).color(MUTED)).on_hover_text(path.display().to_string());
+                        if crate::lut3d::load_cached_lut(path).is_none() {
+                            ui.colored_label(ALERT, "LUT no disponible. Vuelve a cargarla.");
+                        }
+                        let mut pct = (img.lut_intensity * 100.0).round() as i32;
+                        if thin_glow_slider_i32(ui, "lut-strength", &mut pct, 0..=100, "%", Some(100), true, "Mezcla de la LUT") {
+                            img.lut_intensity = pct as f32 / 100.0;
+                        }
+                    }
+                    ui.add_space(5.0);
                     ui.label(RichText::new("Nitidez").size(11.5).color(MUTED));
                     let mut sharp_pct = (img.sharpness * 100.0).round() as i32;
                     if thin_glow_slider_i32(
@@ -3741,8 +3797,8 @@ impl Viewer {
                     }
                 });
 
-                let basic_mod = !img.basic_is_identity() || (opacity - 1.0).abs() > 1e-3;
-                let any_mod = !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
+                let basic_mod = img.lut_path.is_some() || img.dlog_m_recovery || !img.basic_is_identity() || (opacity - 1.0).abs() > 1e-3;
+                let any_mod = basic_mod || !img.is_identity() || (opacity - 1.0).abs() > 1e-3;
                 let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -3765,6 +3821,14 @@ impl Viewer {
                         img.shadows = 0.0;
                         img.light_balance = 0.0;
                         img.denoise = 0.0;
+                        img.vibrance = 0.0;
+                        img.whites = 0.0;
+                        img.blacks = 0.0;
+                        img.clarity = 0.0;
+                        img.texture = 0.0;
+                        img.dlog_m_recovery = false;
+                        img.lut_path = None;
+                        img.lut_intensity = 1.0;
                         img.sharpness = 0.0;
                     }
                     if ui

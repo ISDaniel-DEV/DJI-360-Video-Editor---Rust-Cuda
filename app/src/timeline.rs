@@ -393,14 +393,22 @@ pub struct ImageAdjustments {
     pub brightness: f32,
     pub contrast: f32,
     pub saturation: f32,
+    pub vibrance: f32,
     pub exposure: f32,
     pub temperature: f32,
     pub tint: f32,
     pub highlights: f32,
     pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
     pub light_balance: f32,
+    pub clarity: f32,
+    pub texture: f32,
     pub denoise: f32,
     pub sharpness: f32,
+    pub dlog_m_recovery: bool,
+    pub lut_path: Option<PathBuf>,
+    pub lut_intensity: f32,
     pub hsl: [HslBand; 8],
     pub curves: ColorCurves,
     pub wheels: ColorWheels,
@@ -413,14 +421,22 @@ impl Default for ImageAdjustments {
             brightness: 0.0,
             contrast: 0.0,
             saturation: 0.0,
+            vibrance: 0.0,
             exposure: 0.0,
             temperature: 0.0,
             tint: 0.0,
             highlights: 0.0,
             shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
             light_balance: 0.0,
+            clarity: 0.0,
+            texture: 0.0,
             denoise: 0.0,
             sharpness: 0.0,
+            dlog_m_recovery: false,
+            lut_path: None,
+            lut_intensity: 1.0,
             hsl: [HslBand::default(); 8],
             curves: ColorCurves::default(),
             wheels: ColorWheels::default(),
@@ -434,14 +450,23 @@ impl ImageAdjustments {
         self.brightness.abs() < 1e-4
             && self.contrast.abs() < 1e-4
             && self.saturation.abs() < 1e-4
+            && self.vibrance.abs() < 1e-4
             && self.exposure.abs() < 1e-4
             && self.temperature.abs() < 1e-4
             && self.tint.abs() < 1e-4
             && self.highlights.abs() < 1e-4
             && self.shadows.abs() < 1e-4
+            && self.whites.abs() < 1e-4
+            && self.blacks.abs() < 1e-4
             && self.light_balance.abs() < 1e-4
+            && self.clarity.abs() < 1e-4
+            && self.texture.abs() < 1e-4
             && self.denoise.abs() < 1e-4
             && self.sharpness.abs() < 1e-4
+    }
+
+    pub fn lut_is_identity(&self) -> bool {
+        !self.dlog_m_recovery && (self.lut_path.is_none() || self.lut_intensity.abs() < 1e-4)
     }
 
     pub fn hsl_is_identity(&self) -> bool {
@@ -450,6 +475,7 @@ impl ImageAdjustments {
 
     pub fn color_grading_is_identity(&self) -> bool {
         self.basic_is_identity()
+            && self.lut_is_identity()
             && self.hsl_is_identity()
             && self.curves.is_identity()
             && self.wheels.is_identity()
@@ -464,14 +490,22 @@ impl ImageAdjustments {
             brightness: self.brightness.clamp(-1.0, 1.0),
             contrast: self.contrast.clamp(-1.0, 1.0),
             saturation: self.saturation.clamp(-1.0, 1.0),
+            vibrance: self.vibrance.clamp(-1.0, 1.0),
             exposure: self.exposure.clamp(-2.0, 2.0),
             temperature: self.temperature.clamp(-1.0, 1.0),
             tint: self.tint.clamp(-1.0, 1.0),
             highlights: self.highlights.clamp(-1.0, 1.0),
             shadows: self.shadows.clamp(-1.0, 1.0),
+            whites: self.whites.clamp(-1.0, 1.0),
+            blacks: self.blacks.clamp(-1.0, 1.0),
             light_balance: self.light_balance.clamp(0.0, 1.0),
+            clarity: self.clarity.clamp(-1.0, 1.0),
+            texture: self.texture.clamp(-1.0, 1.0),
             denoise: self.denoise.clamp(0.0, 1.0),
             sharpness: self.sharpness.clamp(0.0, 1.0),
+            dlog_m_recovery: self.dlog_m_recovery,
+            lut_path: self.lut_path.clone(),
+            lut_intensity: self.lut_intensity.clamp(0.0, 1.0),
             hsl: self.hsl.map(HslBand::clamped),
             curves: self.curves.clamped(),
             wheels: self.wheels.clamped(),
@@ -577,8 +611,8 @@ impl TimelineClip {
         let max_end = self.timeline_start + (self.source_duration - self.in_time);
         let min_end = self.timeline_start + MIN_CLIP_DURATION;
         let clamped_end = new_timeline_end.clamp(min_end, max_end.max(min_end));
-        self.out_time =
-            (self.in_time + (clamped_end - self.timeline_start)).clamp(self.in_time + MIN_CLIP_DURATION, self.source_duration);
+        self.out_time = (self.in_time + (clamped_end - self.timeline_start))
+            .clamp(self.in_time + MIN_CLIP_DURATION, self.source_duration);
     }
 
     pub fn split_at(&self, timeline_time: f64, next_id: u64) -> Option<(Self, Self)> {
@@ -900,7 +934,8 @@ impl TimelineProject {
             .unwrap_or(0);
         let safe_track_delta = track_delta.clamp(min_track_shift, max_track_shift);
 
-        let group_ids: std::collections::HashSet<u64> = items.iter().map(|(id, _, _)| *id).collect();
+        let group_ids: std::collections::HashSet<u64> =
+            items.iter().map(|(id, _, _)| *id).collect();
         let mut extracted: Vec<(usize, f64, TimelineClip)> = Vec::with_capacity(items.len());
         let mut touched_main = false;
 
@@ -910,7 +945,8 @@ impl TimelineProject {
                     touched_main = true;
                 }
                 let mut clip = self.tracks[cur_track].clips.remove(cur_idx);
-                let dst_track = ((orig_track as isize + safe_track_delta).clamp(0, max_track)) as usize;
+                let dst_track =
+                    ((orig_track as isize + safe_track_delta).clamp(0, max_track)) as usize;
                 if Self::is_main_track(dst_track) {
                     touched_main = true;
                 }

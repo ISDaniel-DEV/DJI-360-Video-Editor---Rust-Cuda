@@ -7,6 +7,9 @@ Análisis de cómo la app original codifica y empaqueta los videos exportados (t
 - Cajas espaciales exactas en MP4 (`sv3d`, `st3d`, `proj`, `equi`) y/o metadatos XMP (`GSpherical`).
 - Compatibilidad verificada con reproductores (YouTube, VLC, PotPlayer, QuickTime, Meta Quest).
 
+## Documentos de referencia
+- [Investigación profunda: Postprocesado, Ciencia del Color y Mejora de Calidad](postprocessing-and-color-science-research.md) — Comparativa con referentes mundiales (DaVinci DWG, ACEScct, AgX/OpenDRT, darktable/Guided Filter, OKLab/OKLCH, Lightroom Local Laplacian, `libplacebo`/CAS, Neat Video/MVDegrain/TensorRT) y hoja de ruta aplicada a `.OSV` `10-bit`.
+
 ## Hallazgos registrados
 
 ### [VERIFICADO] Auditoría de postprocesado y codificación en `APP-001` (`DJI Studio 1.0.0.25947`)
@@ -21,6 +24,6 @@ Análisis de cómo la app original codifica y empaqueta los videos exportados (t
   - **Recuperación de color D-Log / D-Log M**: LUTs `colorrecovery_lut_series` solo para material grabado en `D-LOG` / `D-LOG M`.
   - **Compensación radiométrica `YCrCb` + flujo óptico en la banda de costura**: exclusiva de la zona de unión entre ambas lentes (`stitch_with_sym.dll`).
 
-### [VERIFICADO] Cuellos de botella detectados en nuestro `app/src/export.rs`
+### [VERIFICADO] Diagnóstico histórico previo a P010 y la decodificación nativa en nuestro `app/src/export.rs`
 1. **`Source::open(&clip.path)` en `write_timeline_mp4` y `write_mp4`**: usa `PreviewQuality::High` (`864×864` por lente) en lugar de `PreviewQuality::Original` (`3840×3840`), descartando **~95% de los píxeles originales** antes de proyectar/escalar al vídeo final.
 2. **Codificación**: `H264Cpu` usa `-preset veryfast`, `H264Nvenc`/`HevcNvenc` pasan `-cq` sin `-rc vbr -b:v 0`, y `rgb24 → yuv420p` no fuerza ni etiqueta matriz `BT.709` (`bt709` / `tv`), cayendo en `BT.601`.
