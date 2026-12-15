@@ -80,3 +80,8 @@ Decisiones técnicas, de alcance y arquitectura (formato ADR ligero). Cualquier 
 - **Fecha** 2026-12-15. Decisión implementada en [export.rs](../../app/src/export.rs).
 - La vista previa mantiene NV12 y RGBA8. La exportación decodifica P010, proyecta RGB10 empaquetado y procesa RGB48 con operaciones en f32. De este modo se evita cuantificar a RGB24 antes de codificar HEVC Main 10.
 - Los ajustes de color se comparten en CPU con Rayon. El coste aumenta en memoria y transferencia. Se mantiene la entrega de 8 bits por defecto y el cambio a HEVC es explícito al seleccionar 10 bits. Ver [pruebas y límites](../reverse/export-pipeline/postprocessing-and-color-science-research.md).
+
+## ADR-011 — Ajustes de imagen compartidos con WGSL y selección de codificador
+- **2026-12-15**. [grading.rs](../../app/src/backend/grading.rs) y [grading.wgsl](../../app/src/backend/grading.wgsl) comparten el cálculo de color en las dos opciones GPU. Se mantiene la proyección CUDA cuando se elige CUDA. Se usa Rayon para CPU, fotogramas pequeños o cuando la GPU no admite el trabajo. La memoria intermedia del host sigue siendo necesaria.
+- El FFmpeg principal sigue decodificando. Para NVENC se prueba el códec y el perfil real con una entrada válida de 320×180. Si falla se permite un segundo ejecutable local. El modo automático conserva la alternativa CPU.
+- No se almacenan binarios ni LUT de DJI en Git. La selección provisional de perfil se aplica solo al crear clips y queda editable en el proyecto.

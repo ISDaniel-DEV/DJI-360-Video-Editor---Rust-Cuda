@@ -1236,6 +1236,8 @@ impl Viewer {
                     self.timeline
                         .add_clip(0, item.path.clone(), item.seconds, item.frames, item.fps, None)
                 {
+                    let mode = self.source_cache.get(&path_key(&item.path)).and_then(|src| src.color_mode);
+                    self.init_clip_profile(cid, mode);
                     self.selected_clip_id = Some(cid);
                     if let Some((_, _, clip)) = self.timeline.find_clip(cid) {
                         let start = clip.timeline_start;
@@ -3543,6 +3545,7 @@ impl Viewer {
         let Some((_, _, clip)) = self.timeline.find_clip(cid) else {
             return;
         };
+        let profile = self.source_cache.get(&path_key(&clip.path)).and_then(|src| src.color_mode);
         let mut opacity = clip.edits.opacity;
         let mut img = clip.edits.image.clone();
         let orig_opacity = opacity;
@@ -3726,14 +3729,34 @@ impl Viewer {
                     pct_slider(ui, "Intensidad", &mut img.vibrance, 1.0, "Refuerza los colores poco saturados");
                     pct_slider(ui, "Claridad", &mut img.clarity, 1.0, "Contraste local en tonos medios");
                     pct_slider(ui, "Textura", &mut img.texture, 1.0, "Detalle fino");
-                    ui.checkbox(&mut img.dlog_m_recovery, "Recuperar D-Log M")
+                    if profile == Some(19) {
+                        ui.label(RichText::new("Perfil 19 · posible D-Log M").size(11.5).color(MUTED));
+                    }
+                    if let Some(path) = crate::lut3d::osmo_profile() {
+                        let linked = img.lut_path.as_deref() == Some(path);
+                        if linked {
+                            ui.label(RichText::new("DJI Osmo 360 · D-Log M → Rec.709").size(11.5).color(SIGNAL));
+                        } else if img.lut_path.is_none() && ui.button("Usar LUT DJI Osmo 360").clicked() {
+                            img.lut_path = Some(path.to_owned());
+                            img.lut_intensity = 1.0;
+                            img.dlog_m_recovery = false;
+                        }
+                    }
+                    let native_lut = img.lut_path.is_some() && img.lut_path.as_deref() == crate::lut3d::osmo_profile();
+                    ui.add_enabled(!native_lut, egui::Checkbox::new(&mut img.dlog_m_recovery, "D-Log M aproximado"))
                         .on_hover_text("Conversión aproximada a Rec.709. Actívala solo si grabaste en D-Log M.");
                     ui.horizontal(|ui| {
                         if ui.button("Cargar LUT 3D…").clicked()
                             && let Some(path) = rfd::FileDialog::new().add_filter("LUT 3D", &["cube"]).pick_file()
                         {
                             match crate::lut3d::Lut3D::from_cube_file(&path) {
-                                Ok(_) => { img.lut_path = Some(path); img.lut_intensity = 1.0; }
+                                Ok(_) => {
+                                    if Some(path.as_path()) == crate::lut3d::osmo_profile() {
+                                        img.dlog_m_recovery = false;
+                                    }
+                                    img.lut_path = Some(path);
+                                    img.lut_intensity = 1.0;
+                                }
                                 Err(e) => self.error = Some(format!("LUT no válida · {e:#}")),
                             }
                         }
@@ -7339,6 +7362,8 @@ impl Viewer {
                     item.fps,
                     Some(drop_t),
                 ) {
+                    let mode = self.source_cache.get(&path_key(&item.path)).and_then(|src| src.color_mode);
+                    self.init_clip_profile(cid, mode);
                     self.set_single_selected_clip(Some(cid));
                     self.seek_timeline(drop_t, ui.ctx());
                 }

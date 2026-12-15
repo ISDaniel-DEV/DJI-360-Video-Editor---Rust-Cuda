@@ -4,9 +4,20 @@ Reproduce las dos pistas HEVC de una grabación DJI Osmo 360 en un mismo reloj. 
 
 ## Color y exportación
 
-1. Selecciona un clip y abre **Imagen → Básico → Luz**. Ajusta blancos, negros, intensidad, claridad y textura. Activa la recuperación aproximada de D-Log M solo para material grabado con ese perfil.
+1. Selecciona un clip y abre **Imagen → Básico → Luz**. Ajusta blancos, negros, intensidad, claridad y textura. Los clips nuevos con perfil 19 se interpretan provisionalmente como D-Log M. El editor intenta usar la LUT local de DJI Studio para Osmo 360 y, si falta, activa una conversión aproximada. Verifica el perfil de grabación. Puedes quitar la LUT o desmarcar la conversión. Para cargar la tabla manualmente pulsa **Usar LUT DJI Osmo 360** o define `REVERSE_DJI_OSMO_LUT` con la ruta del archivo antes de abrir el editor.
 2. **Cargar LUT 3D** acepta archivos `.cube`. Ajusta su mezcla entre 0 y 100 %. Conserva el archivo en la misma ubicación al volver a abrir el proyecto. Si ya incluye la conversión de D-Log M, evita aplicarla dos veces.
 3. En **Exportar → Vídeo → Profundidad** elige 8 bits (predeterminado) o 10 bits (HEVC Main 10 SDR). **Reducir bandas de color** suaviza degradados y puede atenuar el detalle fino. La vista previa es de 8 bits.
+
+### Aceleración de color y NVENC
+
+Con CUDA o wgpu, los ajustes de imagen usan un shader compartido de wgpu. **CPU** usa Rayon. Si falla el procesamiento en GPU, el indicador del motor muestra **color CPU**. La composición de pistas y las transferencias siguen usando memoria del sistema.
+
+El editor prueba el FFmpeg principal antes de usar NVENC. Si su versión exige un controlador más reciente, busca `ffmpeg-nvenc.exe` junto a `reversedji.exe` o usa `REVERSE_DJI_NVENC_FFMPEG`. Automático puede recurrir a x264 o x265. En esta máquina ya está preparado. Para reproducir la configuración desde la raíz de un clon nuevo en Windows x64, después de compilar y colocar el FFmpeg principal, se puede instalar la versión compatible con estos comandos.
+
+```powershell
+python -m pip install --no-deps --only-binary=:all: --target research/dumps/ffmpeg-compat imageio-ffmpeg==0.6.0
+Get-ChildItem research/dumps/ffmpeg-compat/imageio_ffmpeg/binaries -Filter 'ffmpeg*.exe' | Copy-Item -Destination app/target/release/ffmpeg-nvenc.exe
+```
 
 ## Abrir en Windows
 

@@ -390,8 +390,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 pub struct WgpuRenderer {
     adapter_name: String,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    pub(super) device: wgpu::Device,
+    pub(super) queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     params_buf: wgpu::Buffer,

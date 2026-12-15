@@ -285,6 +285,52 @@ pub fn load_cached_lut(path: &Path) -> Option<Arc<Lut3D>> {
     loaded
 }
 
+/// Resolve an installed Osmo 360 input LUT locally. Never substitute another
+/// camera's transform or distribute DJI assets with the editor.
+pub fn osmo_profile() -> Option<&'static Path> {
+    use std::path::PathBuf;
+    static PROFILE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PROFILE
+        .get_or_init(|| {
+            if let Some(path) = std::env::var_os("REVERSE_DJI_OSMO_LUT").map(PathBuf::from) {
+                return load_cached_lut(&path).map(|_| path);
+            }
+            let roots = std::env::var_os("ProgramFiles")
+                .map(|root| PathBuf::from(root).join("DJI Studio"))
+                .into_iter()
+                .chain(["C:/DJI Studio", "D:/DJI Studio", "E:/DJI Studio"].map(PathBuf::from));
+            for root in roots {
+                let Ok(entries) = fs::read_dir(root) else {
+                    continue;
+                };
+                let mut versions: Vec<_> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let version = entry
+                            .file_name()
+                            .to_str()?
+                            .split('.')
+                            .map(str::parse::<u32>)
+                            .collect::<Result<Vec<_>, _>>()
+                            .ok()?;
+                        Some((version, entry.path()))
+                    })
+                    .collect();
+                versions.sort_unstable();
+                for (_, dir) in versions.into_iter().rev() {
+                    let path = dir.join(
+                        "filter/LUT/LOG_Osmo360_DLogM/DJI Osmo 360 D-Log M to Rec.709 V1.cube",
+                    );
+                    if path.is_file() && load_cached_lut(&path).is_some() {
+                        return Some(path);
+                    }
+                }
+            }
+            None
+        })
+        .as_deref()
+}
+
 /// Analytical DJI D-Log M -> linear Rec.709 scene-referred recovery transform.
 /// Restores rich shadow toe, midtone contrast, highlight rolloff, and balanced saturation
 /// for flat 10-bit DJI D-Log M recordings (Osmo 360 / Osmo Action / Mini / Air / Mavic).

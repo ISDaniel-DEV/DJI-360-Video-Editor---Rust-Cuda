@@ -17,7 +17,7 @@ use eframe::egui::{
 use crate::{
     audio::Audio,
     backend::{
-        BackendEngine, ComputeBackend, apply_image_adjustments, composite_layer_over,
+        BackendEngine, ComputeBackend, composite_layer_over,
         overlay_dimensions,
     },
     discover::{
@@ -1402,7 +1402,7 @@ impl Viewer {
                     let mut rgba = self
                         .engine
                         .render_rgba(&top.1, top.2, top.3, top.4, self.stitch, w, h);
-                    apply_image_adjustments(&mut rgba, w, h, 4, &top.0.edits.image);
+                    self.engine.grade(&mut rgba, w, h, 4, &top.0.edits.image);
                     rgba
                 } else {
                     let mut canvas = vec![0_u8; w * h * 4];
@@ -1414,7 +1414,7 @@ impl Viewer {
                         let mut layer_rgba = self
                             .engine
                             .render_rgba(clip, *tok, *cam, *rot, self.stitch, ow, oh);
-                        apply_image_adjustments(&mut layer_rgba, ow, oh, 4, &layer_clip.edits.image);
+                        self.engine.grade(&mut layer_rgba, ow, oh, 4, &layer_clip.edits.image);
                         composite_layer_over(
                             &mut canvas,
                             w,
@@ -1441,7 +1441,7 @@ impl Viewer {
                 self.engine
                     .render_rgba(&doc.clip, doc.frame_token, self.camera, rot, self.stitch, w, h);
             let img_adj = self.current_edits().image.clone();
-            apply_image_adjustments(&mut rgba, w, h, 4, &img_adj);
+            self.engine.grade(&mut rgba, w, h, 4, &img_adj);
             return Some((w as u32, h as u32, rgba));
         }
         None
@@ -2442,6 +2442,18 @@ impl Viewer {
         }
     }
 
+    // Only initialize new clips. Never override a user edit or a saved project.
+    fn init_clip_profile(&mut self, id: u64, mode: Option<i32>) {
+        if mode == Some(19) && let Some((_, _, clip)) = self.timeline.find_clip_mut(id) {
+            let image = &mut clip.edits.image;
+            if let Some(path) = crate::lut3d::osmo_profile() {
+                image.lut_path = Some(path.to_owned());
+            } else {
+                image.dlog_m_recovery = true;
+            }
+        }
+    }
+
     fn poll_load(&mut self, ctx: &egui::Context) {
         let Some((_, receive)) = &self.loading else {
             return;
@@ -2549,6 +2561,9 @@ impl Viewer {
                             fps,
                             None,
                         );
+                        if let Some(id) = cid {
+                            self.init_clip_profile(id, document.source.color_mode);
+                        }
                         if self.selected_clip_id.is_none() {
                             self.selected_clip_id = cid;
                         }
@@ -4179,7 +4194,7 @@ impl Viewer {
                                 size[0],
                                 size[1],
                             );
-                            apply_image_adjustments(
+                            self.engine.grade(
                                 &mut rgba,
                                 size[0],
                                 size[1],
@@ -4205,7 +4220,7 @@ impl Viewer {
                                     ow,
                                     oh,
                                 );
-                                apply_image_adjustments(
+                                self.engine.grade(
                                     &mut layer_rgba,
                                     ow,
                                     oh,
@@ -4361,7 +4376,7 @@ impl Viewer {
                     size[0],
                     size[1],
                 );
-                apply_image_adjustments(&mut rgba, size[0], size[1], 4, &top_img_adj);
+                self.engine.grade(&mut rgba, size[0], size[1], 4, &top_img_adj);
                 rgba
             } else {
                 let mut canvas = vec![0_u8; size[0] * size[1] * 4];
@@ -4381,7 +4396,7 @@ impl Viewer {
                                 ow,
                                 oh,
                             );
-                            apply_image_adjustments(&mut layer_rgba, ow, oh, 4, img_adj);
+                            self.engine.grade(&mut layer_rgba, ow, oh, 4, img_adj);
                             composite_layer_over(
                                 &mut canvas,
                                 size[0],
@@ -4412,7 +4427,7 @@ impl Viewer {
                         ow,
                         oh,
                     );
-                    apply_image_adjustments(&mut top_rgba, ow, oh, 4, &top_img_adj);
+                    self.engine.grade(&mut top_rgba, ow, oh, 4, &top_img_adj);
                     composite_layer_over(
                         &mut canvas,
                         size[0],
@@ -5484,6 +5499,19 @@ fn draw_axis(ui: &Ui, center: egui::Pos2, radius: f32, ink: Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_profile_19_enables_a_single_input_transform() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        for mode in [None, Some(0), Some(9), Some(19), Some(22)] {
+            let id = viewer.timeline.add_clip(0, PathBuf::from("color.osv"), 1.0, 30, 30.0, None).unwrap();
+            viewer.init_clip_profile(id, mode);
+            let image = &viewer.timeline.find_clip(id).unwrap().2.edits.image;
+            assert_eq!(image.dlog_m_recovery || image.lut_path.is_some(), mode == Some(19));
+            assert!(!(image.dlog_m_recovery && image.lut_path.is_some()));
+        }
+    }
 
     #[test]
     fn undo_redo_and_q_w_b_trim_split_workflow() {

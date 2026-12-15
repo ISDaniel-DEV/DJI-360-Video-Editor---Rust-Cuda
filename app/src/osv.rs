@@ -485,6 +485,7 @@ pub fn cuda_decode_supported() -> bool {
 
 #[derive(Clone)]
 pub struct Source {
+    pub color_mode: Option<i32>,
     pub lenses: [Lens; 2],
     raw_lenses: [Lens; 2],
     raw_dimensions: (u32, u32),
@@ -557,6 +558,7 @@ impl Source {
                 ticks: 1,
             },
             has_audio: false,
+            color_mode: None,
             motion,
             keyframes: Arc::new((0..frames).step_by(30).collect()),
             preview: dims,
@@ -568,7 +570,8 @@ impl Source {
     }
 
     pub fn open_with_quality(path: &Path, quality: PreviewQuality) -> Result<Self> {
-        let (calibration, tracks, has_audio, motion, digital_focal) = read_calibration(path)?;
+        let (calibration, tracks, has_audio, motion, digital_focal, color_mode) =
+            read_calibration(path)?;
         let mut raw_lenses = [
             Lens::from_calibration(calibration.master.context("Falta la calibración maestra")?)?,
             Lens::from_calibration(
@@ -608,6 +611,7 @@ impl Source {
             raw_dimensions: master.dimensions,
             timing: master.timing,
             has_audio,
+            color_mode,
             motion: motion.map(Arc::new),
             keyframes: Arc::new(master.keyframes),
             preview: master.dimensions,
@@ -1704,7 +1708,14 @@ fn video_track(file: &mut File, track: Atom, mdia: Atom, tables: Atom) -> Result
 
 fn read_calibration(
     path: &Path,
-) -> Result<(Pano, [VideoTrack; 2], bool, Option<Motion>, Option<f32>)> {
+) -> Result<(
+    Pano,
+    [VideoTrack; 2],
+    bool,
+    Option<Motion>,
+    Option<f32>,
+    Option<i32>,
+)> {
     let path = path.canonicalize().context("No se pudo abrir el archivo")?;
     let mut file = File::open(path)?;
     let root = Atom {
@@ -1757,6 +1768,11 @@ fn read_calibration(
         }
         let bytes = first_djmd(&mut file, tables, &media)?;
         let product = Product::decode(bytes.as_slice()).context("Metadatos djmd incompatibles")?;
+        let color_mode = product
+            .stream
+            .as_ref()
+            .and_then(|s| s.color.as_ref())
+            .map(|c| c.mode);
         let Some(pano) = product.stream.and_then(|stream| stream.pano) else {
             continue;
         };
@@ -1773,9 +1789,9 @@ fn read_calibration(
             .clip
             .and_then(|clip| clip.digital_focal)
             .map(|value| value.focal_length);
-        calibration = Some((pano, tables, focal));
+        calibration = Some((pano, tables, focal, color_mode));
     }
-    let (calibration, motion_tables, digital_focal) =
+    let (calibration, motion_tables, digital_focal, color_mode) =
         calibration.context("El archivo no contiene calibración compatible en la pista djmd")?;
     let tracks: [VideoTrack; 2] = tracks
         .try_into()
@@ -1783,7 +1799,14 @@ fn read_calibration(
     let motion = read_motion(&mut file, motion_tables, &media, tracks[0].timing)
         .ok()
         .flatten();
-    Ok((calibration, tracks, has_audio, motion, digital_focal))
+    Ok((
+        calibration,
+        tracks,
+        has_audio,
+        motion,
+        digital_focal,
+        color_mode,
+    ))
 }
 
 // Subconjunto validado de oqb101.ProductMeta y dvtm_library.proto.
@@ -1838,7 +1861,14 @@ struct ClipHeader {
 }
 
 #[derive(Message)]
+struct ColorMode {
+    #[prost(int32, tag = "1")]
+    mode: i32,
+}
+#[derive(Message)]
 struct Stream {
+    #[prost(message, optional, tag = "4")]
+    color: Option<ColorMode>,
     #[prost(message, optional, tag = "6")]
     pano: Option<Pano>,
 }
@@ -1904,6 +1934,20 @@ pub struct Quaternion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn djmd_stream_profile_is_optional_and_distinct_from_hlg() {
+        for mode in [0_u8, 9, 19, 22] {
+            let packet = [0x12, 4, 0x22, 2, 0x08, mode];
+            let metadata = Product::decode(packet.as_slice()).unwrap();
+            assert_eq!(
+                metadata.stream.unwrap().color.unwrap().mode,
+                i32::from(mode)
+            );
+        }
+        let empty = Product::decode([0x12_u8, 0].as_slice()).unwrap();
+        assert!(empty.stream.unwrap().color.is_none());
+    }
 
     #[test]
     #[ignore = "requiere la muestra OSV-002 y FFmpeg"]

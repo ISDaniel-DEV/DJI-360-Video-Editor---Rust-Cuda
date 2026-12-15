@@ -24,6 +24,7 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
 
 ## Progreso reciente
 - **2026-12-15**:
+  - **Color en GPU y NVENC**. 55 pruebas automáticas y 4 adicionales superadas. [Evidencia y límites](../reverse/export-pipeline/postprocessing-and-color-science-research.md). Shader WGSL tras proyección CUDA o wgpu, ajuste de color en 4K sintético en 76 ms frente a 644 ms en CPU. HEVC Main 10 1080p y H.264 con NVENC verificados sobre 0043. Perfil 19 provisional con LUT local de DJI Studio. Ver ADR-011.
   - **Color y exportación Main 10**. [Guía del editor](../../app/README.md) y [validación](../reverse/export-pipeline/postprocessing-and-color-science-research.md). P010, proyección RGB10 en CPU/CUDA/wgpu, mezcla RGB48, LUT 3D, filtro guiado, ajustes perceptuales y deband opcional. 52 pruebas automáticas y tres de exportación superadas con la muestra 0043 reutilizada en dos pistas (H.264, HEVC Main 10 y MP3/WAV). Compilación en `app/target/release/reversedji.exe`.
   - **Reducción de ruido en 2 niveles (`Reducción de ruido`, `0–100%`) en vista previa y exportación MP4** en [timeline.rs](../../app/src/timeline.rs), [backend.rs](../../app/src/backend.rs), [export.rs](../../app/src/export.rs), [project.rs](../../app/src/project.rs) y [workspace.rs](../../app/src/viewer/workspace.rs):
     - **Vista previa en tiempo real (`apply_denoise` bilateral YCbCr + chroma con preservación de bordes)**: se ejecuta **primero** en `apply_image_adjustments` (antes de `Balanceo de luces`, sombras y `Nitidez` para no amplificar el grano), limpia intensamente manchas de color ISO y grano fino con refuerzo suave en sombras y protección estricta de bordes nítidos, respetando máscaras de color y paralelizado con Rayon.
@@ -222,9 +223,9 @@ Realizar ingeniería inversa del formato de video 360° **`.osv`** de DJI y de l
 
 ## Próximos pasos inmediatos
 1. Comparar color y costura contra un export de DJI Studio con la misma orientación y sin estabilización.
-2. Validar D-Log M con dos grabaciones de perfil conocido y una carta de color antes de automatizar la recuperación.
-3. Medir tiempos y memoria en 4K/8K, acelerar los ajustes en GPU y probar HEVC Main 10 en NVENC con un controlador compatible.
+2. Validar D-Log M con dos grabaciones de perfil conocido y una carta de color para confirmar o revisar la selección provisional del perfil 19.
+3. Medir la exportación completa a 4K/8K y reducir las transferencias entre proyección, color y codificación.
 
 ## Bloqueos / Dependencias actuales
-- El `ffmpeg.exe` incluido requiere driver NVIDIA `>= 610.00` (NVENC API `13.1`) para `h264_nvenc`; el modo `Auto` lo detecta y usa `libx264` sin fallar.
+- El `ffmpeg.exe` incluido requiere driver NVIDIA `>= 610.00` (NVENC API `13.1`) para `h264_nvenc`; en este equipo se usa el auxiliar local `ffmpeg-nvenc.exe` 7.1 sin actualizar el controlador. Ver [instalación](../../app/README.md).
 - Los exports de malla de `dual_fisheye_video_eis_win.dll` apuntan a RVAs en sección `.text` de tamaño en disco cero (ofuscación/VMP). Sigue pendiente una referencia geométrica exportada por DJI Studio.

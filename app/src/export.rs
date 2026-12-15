@@ -20,8 +20,7 @@ use anyhow::{Context, Result, ensure};
 use crate::motion::Stabilization;
 use crate::{
     backend::{
-        ActiveBackendKind, BackendEngine, ComputeBackend, apply_image_adjustments,
-        composite_layer_over, overlay_dimensions,
+        ActiveBackendKind, BackendEngine, ComputeBackend, composite_layer_over, overlay_dimensions,
     },
     motion::Rotation,
     osv::{Clip, Decoder, PreviewQuality, Source, VideoFrame, find_ffmpeg},
@@ -314,7 +313,7 @@ impl ExportCodec {
     ) -> (Vec<String>, &'static str) {
         let resolved = match (self, bit_depth) {
             (Self::Auto, ExportBitDepth::Bit10) => {
-                if active_backend == ActiveBackendKind::Cuda && nvenc_supported(true) {
+                if active_backend == ActiveBackendKind::Cuda && nvenc_encoder(true).is_some() {
                     Self::HevcNvenc
                 } else {
                     Self::HevcCpu
@@ -323,7 +322,7 @@ impl ExportCodec {
             (Self::H264Nvenc, ExportBitDepth::Bit10) => Self::HevcNvenc,
             (Self::H264Cpu, ExportBitDepth::Bit10) => Self::HevcCpu,
             (Self::Auto, ExportBitDepth::Bit8) => {
-                if active_backend == ActiveBackendKind::Cuda && nvenc_supported(false) {
+                if active_backend == ActiveBackendKind::Cuda && nvenc_encoder(false).is_some() {
                     Self::H264Nvenc
                 } else {
                     Self::H264Cpu
@@ -499,54 +498,78 @@ impl ExportCodec {
     }
 }
 
-fn nvenc_supported(main10: bool) -> bool {
-    static H264: OnceLock<bool> = OnceLock::new();
-    static MAIN10: OnceLock<bool> = OnceLock::new();
+fn nvenc_encoder(main10: bool) -> Option<&'static Path> {
+    static H264: OnceLock<Option<PathBuf>> = OnceLock::new();
+    static MAIN10: OnceLock<Option<PathBuf>> = OnceLock::new();
     let supported = if main10 { &MAIN10 } else { &H264 };
-    *supported.get_or_init(|| {
-        let mut command = Command::new(find_ffmpeg());
-        command
-            .args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                if main10 { "p010le" } else { "yuv420p" },
-                "-s",
-                "128x128",
-                "-r",
-                "30",
-                "-i",
-                "pipe:0",
-                "-frames:v",
-                "1",
-                "-c:v",
-                if main10 { "hevc_nvenc" } else { "h264_nvenc" },
-                "-profile:v",
-                if main10 { "main10" } else { "high" },
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        let Ok(mut child) = command.spawn() else {
-            return false;
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            let frame = vec![0_u8; 128 * 128 * 3 / if main10 { 1 } else { 2 }];
-            let _ = stdin.write_all(&frame);
-        }
-        child.wait().is_ok_and(|status| status.success())
-    })
+    supported
+        .get_or_init(|| {
+            let alternative = std::env::var_os("REVERSE_DJI_NVENC_FFMPEG")
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::current_exe()
+                        .ok()
+                        .map(|p| p.with_file_name("ffmpeg-nvenc.exe"))
+                });
+            std::iter::once(PathBuf::from(find_ffmpeg()))
+                .chain(alternative.filter(|p| p.is_file()))
+                .find(|path| probe_nvenc(path, main10))
+        })
+        .as_deref()
+}
+
+fn video_encoder(args: &[String]) -> Command {
+    if args.iter().any(|arg| arg.ends_with("_nvenc"))
+        && let Some(path) = nvenc_encoder(args.iter().any(|arg| arg == "main10"))
+    {
+        return Command::new(path);
+    }
+    Command::new(find_ffmpeg())
+}
+
+fn probe_nvenc(path: &Path, main10: bool) -> bool {
+    let mut command = Command::new(path);
+    command
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            if main10 { "p010le" } else { "yuv420p" },
+            "-s",
+            "320x180",
+            "-r",
+            "30",
+            "-i",
+            "pipe:0",
+            "-frames:v",
+            "1",
+            "-c:v",
+            if main10 { "hevc_nvenc" } else { "h264_nvenc" },
+            "-profile:v",
+            if main10 { "main10" } else { "high" },
+            "-f",
+            "null",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let frame = vec![0_u8; 320 * 180 * 3 / if main10 { 1 } else { 2 }];
+        let _ = stdin.write_all(&frame);
+    }
+    child.wait().is_ok_and(|status| status.success())
 }
 
 #[cfg(test)]
@@ -954,12 +977,18 @@ pub fn write_timeline_mp4(
         options.video_quality,
         options.bit_depth,
     );
+    #[cfg(test)]
+    eprintln!(
+        "Video encoder: {} {:?}",
+        codec_args[1],
+        video_encoder(&codec_args).get_program()
+    );
     let staged = StagedFile::create(output)?;
 
     let total_dur_sec = f64::from(total_frames) / fps;
     let sr = options.audio_sample_rate.hz();
 
-    let mut command = Command::new(find_ffmpeg());
+    let mut command = video_encoder(&codec_args);
     command.args([
         "-hide_banner",
         "-loglevel",
@@ -1139,7 +1168,7 @@ pub fn write_timeline_mp4(
                         width,
                         height,
                     );
-                    apply_image_adjustments(&mut rgb, width, height, 3, &clip_info.edits.image);
+                    engine.grade(&mut rgb, width, height, 3, &clip_info.edits.image);
                     frame_token += 1;
                     rgb
                 } else {
@@ -1171,7 +1200,7 @@ pub fn write_timeline_mp4(
                             ow,
                             oh,
                         );
-                        apply_image_adjustments(&mut layer_rgb, ow, oh, 3, &clip_info.edits.image);
+                        engine.grade(&mut layer_rgb, ow, oh, 3, &clip_info.edits.image);
                         frame_token += 1;
                         composite_layer_over(
                             &mut canvas,
@@ -1264,7 +1293,7 @@ pub fn write_mp4(
         ExportBitDepth::Bit8,
     );
     let staged = StagedFile::create(output)?;
-    let mut command = Command::new(find_ffmpeg());
+    let mut command = video_encoder(&codec_args);
     command.args([
         "-hide_banner",
         "-loglevel",
@@ -1817,6 +1846,7 @@ mod tests {
     #[test]
     #[ignore = "requiere OSV y FFmpeg con x265"]
     fn exports_main10_with_grading_and_deband() -> Result<()> {
+        eprintln!("Main 10 NVENC: {:?}", nvenc_encoder(true));
         test_timeline_depth(ExportBitDepth::Bit10)
     }
 
@@ -1826,6 +1856,7 @@ mod tests {
             PathBuf::from(std::env::var_os("REVERSE_DJI_TEST_OSV_6K").context("Falta OSV-002")?);
         let s1 = Source::open(&p1)?;
         let s2 = Source::open(&p2)?;
+        eprintln!("djmd color_mode: {:?}", s1.color_mode);
 
         let mut tl = TimelineProject::new();
         let dur1 = s1.timing.seconds(s1.timing.frames);
@@ -1860,7 +1891,11 @@ mod tests {
             &tl,
             &output.0,
             TimelineExportOptions {
-                size: [320, 180],
+                size: if depth == ExportBitDepth::Bit10 {
+                    [1920, 1080]
+                } else {
+                    [320, 180]
+                },
                 fps: ExportFps::Original,
                 stitch: StitchOptions::default(),
                 backend: ComputeBackend::Auto,

@@ -1,4 +1,5 @@
 pub mod cuda;
+mod grading;
 pub mod wgpu_gpu;
 
 use image::RgbImage;
@@ -41,6 +42,7 @@ pub enum ActiveBackendKind {
 }
 
 pub struct BackendEngine {
+    grader: Option<Result<grading::Grader,String>>,
     requested: ComputeBackend,
     cuda: Option<Result<cuda::CudaRenderer, String>>,
     wgpu: Option<Result<wgpu_gpu::WgpuRenderer, String>>,
@@ -63,6 +65,7 @@ impl BackendEngine {
     pub fn new(requested: ComputeBackend) -> Self {
         let mut engine = Self {
             requested,
+            grader: None,
             cuda: None,
             wgpu: None,
             active_kind: ActiveBackendKind::Cpu,
