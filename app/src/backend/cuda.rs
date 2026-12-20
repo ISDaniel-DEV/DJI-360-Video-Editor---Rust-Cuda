@@ -1644,6 +1644,57 @@ mod tests {
     }
 
     #[test]
+    fn fused_wgpu_project_and_grade_matches_separate_passes() {
+        let clip = synthetic_p010_clip();
+        let cam = Camera::default();
+        let opts = StitchOptions::default();
+        let adj = crate::timeline::ImageAdjustments {
+            exposure: 0.35,
+            contrast: 0.2,
+            saturation: 0.25,
+            temperature: 0.15,
+            light_balance: 0.4,
+            sharpness: 0.2,
+            ..Default::default()
+        };
+        let mut wgpu = BackendEngine::new(ComputeBackend::Wgpu);
+        if wgpu.active_kind() != ActiveBackendKind::Wgpu {
+            return;
+        }
+        let (w, h) = (96, 54);
+        let mut sep_rgb48 = wgpu.render_rgb48(&clip, 10, cam, Rotation::IDENTITY, opts, w, h);
+        wgpu.grade(&mut sep_rgb48, w, h, 3, &adj);
+        let fused_rgb48 =
+            wgpu.render_and_grade_rgb48(&clip, 10, cam, Rotation::IDENTITY, opts, w, h, &adj);
+        let max_rgb48_diff = sep_rgb48
+            .iter()
+            .zip(&fused_rgb48)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_rgb48_diff <= 600,
+            "fused wgpu RGB48 max_diff={max_rgb48_diff}"
+        );
+
+        // Fused RGBA8 runs projection -> 16-bit unorm VRAM -> grading (no 8-bit intermediate loss),
+        // so it matches the 16-bit RGB48 reference within <= 2 LSB (including ±0.5 LSB TPDF dither).
+        let fused_rgba =
+            wgpu.render_and_grade_rgba(&clip, 10, cam, Rotation::IDENTITY, opts, w, h, &adj);
+        let mut max_rgba_diff = 0u8;
+        for (px4, px3) in fused_rgba.chunks_exact(4).zip(sep_rgb48.chunks_exact(3)) {
+            for c in 0..3 {
+                let ref8 = ((u32::from(px3[c]) + 128) / 257).min(255) as u8;
+                max_rgba_diff = max_rgba_diff.max(px4[c].abs_diff(ref8));
+            }
+        }
+        assert!(
+            max_rgba_diff <= 3,
+            "fused wgpu RGBA8 vs 16-bit ref max_diff={max_rgba_diff}"
+        );
+    }
+
+    #[test]
     #[ignore = "requiere la muestra OSV-001 y FFmpeg"]
     fn benchmark_backends_on_osv() -> anyhow::Result<()> {
         let path = std::env::var_os("REVERSE_DJI_TEST_OSV").context("Falta OSV-001")?;

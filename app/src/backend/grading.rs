@@ -192,23 +192,7 @@ impl Grader {
         })
     }
 
-    fn run<T: Channel>(
-        &mut self,
-        device: &Device,
-        queue: &Queue,
-        buf: &mut [T],
-        w: usize,
-        h: usize,
-        ch: usize,
-        a: &ImageAdjustments,
-    ) -> Result<()> {
-        let bytes = (w * h * 8) as u64;
-        let steps = stages(w, h, a);
-        let scratch = if steps.iter().any(|s| s[0] == 2) {
-            bytes
-        } else {
-            8
-        };
+    fn ensure_buffers(&mut self, device: &Device, bytes: u64, scratch: u64) -> Result<()> {
         ensure!(
             bytes <= device.limits().max_storage_buffer_binding_size as u64,
             "Frame too large"
@@ -242,16 +226,23 @@ impl Grader {
             self.capacity = bytes;
             self.scratch = scratch;
         }
+        Ok(())
+    }
+
+    fn finish_passes<T: Channel>(
+        &self,
+        device: &Device,
+        queue: &Queue,
+        mut encoder: wgpu::CommandEncoder,
+        steps: Vec<[u32; 4]>,
+        bytes: u64,
+        buf: &mut [T],
+        w: usize,
+        h: usize,
+        ch: usize,
+        a: &ImageAdjustments,
+    ) -> Result<()> {
         let b = &self.buffers;
-        let packed: Vec<[u16; 4]> = buf
-            .par_chunks_exact(ch)
-            .map(|px| {
-                let [r, g, b] = [0, 1, 2].map(|i| (px[i].value() * 257.).round() as u16);
-                [r, g, b, u16::MAX]
-            })
-            .collect();
-        queue.write_buffer(&b[0], 0, bytemuck::cast_slice(&packed));
-        drop(packed);
         let init = |contents: &[u8], usage| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Grade parameters"),
@@ -261,7 +252,6 @@ impl Grader {
         };
         let params = init(bytemuck::cast_slice(&parameters(w, h, a)), Usage::STORAGE);
         let layout = self.pipeline.get_bind_group_layout(0);
-        let mut encoder = device.create_command_encoder(&Default::default());
         let mut current = 0;
         for step in steps {
             let op = init(bytemuck::bytes_of(&step), Usage::UNIFORM);
@@ -323,6 +313,83 @@ impl Grader {
         b[5].unmap();
         Ok(())
     }
+
+    fn run<T: Channel>(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        buf: &mut [T],
+        w: usize,
+        h: usize,
+        ch: usize,
+        a: &ImageAdjustments,
+    ) -> Result<()> {
+        let bytes = (w * h * 8) as u64;
+        let steps = stages(w, h, a);
+        let scratch = if steps.iter().any(|s| s[0] == 2) {
+            bytes
+        } else {
+            8
+        };
+        self.ensure_buffers(device, bytes, scratch)?;
+        let packed: Vec<[u16; 4]> = buf
+            .par_chunks_exact(ch)
+            .map(|px| {
+                let [r, g, b] = [0, 1, 2].map(|i| (px[i].value() * 257.).round() as u16);
+                [r, g, b, u16::MAX]
+            })
+            .collect();
+        queue.write_buffer(&self.buffers[0], 0, bytemuck::cast_slice(&packed));
+        drop(packed);
+        let encoder = device.create_command_encoder(&Default::default());
+        self.finish_passes(device, queue, encoder, steps, bytes, buf, w, h, ch, a)
+    }
+
+    /// Runs dual-fisheye projection AND color grading in a single VRAM GPU submission
+    /// with zero intermediate CPU readback or re-upload (16-bit unorm directly in VRAM).
+    pub(super) fn run_fused<T: Channel>(
+        &mut self,
+        renderer: &mut super::wgpu_gpu::WgpuRenderer,
+        frame: &crate::osv::VideoFrame,
+        frame_token: u64,
+        params: &crate::projection::GpuParams,
+        buf: &mut [T],
+        w: usize,
+        h: usize,
+        ch: usize,
+        a: &ImageAdjustments,
+    ) -> Result<()> {
+        let bytes = (w * h * 8) as u64;
+        let steps = stages(w, h, a);
+        let scratch = if steps.iter().any(|s| s[0] == 2) {
+            bytes
+        } else {
+            8
+        };
+        self.ensure_buffers(&renderer.device, bytes, scratch)?;
+        let mut wide16_params = *params;
+        wide16_params.basis_up[3] = 1.0;
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        renderer.encode_into_buffer(
+            &mut encoder,
+            frame,
+            frame_token,
+            &wide16_params,
+            &self.buffers[0],
+        );
+        self.finish_passes(
+            &renderer.device,
+            &renderer.queue,
+            encoder,
+            steps,
+            bytes,
+            buf,
+            w,
+            h,
+            ch,
+            a,
+        )
+    }
 }
 impl BackendEngine {
     pub fn grade<T: Channel>(
@@ -375,6 +442,32 @@ impl BackendEngine {
             .get_or_insert_with(|| Grader::new(device).map_err(|e| e.to_string()));
         let g = grader.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
         g.run(device, &renderer.queue, buf, w, h, ch, &a.clamped())
+    }
+
+    pub(super) fn gpu_project_and_grade<T: Channel>(
+        &mut self,
+        frame: &crate::osv::VideoFrame,
+        frame_token: u64,
+        params: &crate::projection::GpuParams,
+        buf: &mut [T],
+        w: usize,
+        h: usize,
+        ch: usize,
+        a: &ImageAdjustments,
+    ) -> Result<()> {
+        if self.wgpu.is_none() {
+            self.ensure_wgpu();
+        }
+        let renderer = self
+            .wgpu
+            .as_mut()
+            .and_then(|r| r.as_mut().ok())
+            .context("wgpu unavailable")?;
+        let grader = self
+            .grader
+            .get_or_insert_with(|| Grader::new(&renderer.device).map_err(|e| e.to_string()));
+        let g = grader.as_mut().map_err(|e| anyhow::anyhow!("{e}"))?;
+        g.run_fused(renderer, frame, frame_token, params, buf, w, h, ch, &a.clamped())
     }
 }
 

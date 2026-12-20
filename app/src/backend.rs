@@ -26,7 +26,11 @@ impl ComputeBackend {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Automático (CUDA -> wgpu -> CPU)",
+            Self::Auto => if cfg!(target_os = "windows") {
+                "Automático (wgpu DX12 -> CUDA -> CPU)"
+            } else {
+                "Automático (CUDA -> wgpu -> CPU)"
+            },
             Self::Cuda => "CUDA (NVIDIA)",
             Self::Wgpu => "GPU Portátil (wgpu)",
             Self::Cpu => "CPU (Rayon)",
@@ -117,7 +121,20 @@ impl BackendEngine {
                 }
             }
             ComputeBackend::Auto => {
-                if let Some(name) = self.ensure_cuda() {
+                // On Windows, prefer unified wgpu (DirectX 12) so projection + color grading share
+                // a single GPU device in VRAM without colliding with FFmpeg CUDA contexts (WDDM TDR 141).
+                if cfg!(target_os = "windows") {
+                    if let Some(name) = self.ensure_wgpu() {
+                        self.active_kind = ActiveBackendKind::Wgpu;
+                        self.active_label = format!("wgpu · {name}");
+                    } else if let Some(name) = self.ensure_cuda() {
+                        self.active_kind = ActiveBackendKind::Cuda;
+                        self.active_label = format!("CUDA · {name}");
+                    } else {
+                        self.active_kind = ActiveBackendKind::Cpu;
+                        self.active_label = "CPU (Rayon)".to_owned();
+                    }
+                } else if let Some(name) = self.ensure_cuda() {
                     self.active_kind = ActiveBackendKind::Cuda;
                     self.active_label = format!("CUDA · {name}");
                 } else if let Some(name) = self.ensure_wgpu() {
@@ -173,6 +190,114 @@ impl BackendEngine {
         let gain = compute_seam_gain(clip, options);
         self.seam_cache = Some(((frame_token, options), gain));
         gain
+    }
+
+    /// Render a dual-fisheye frame to packed RGBA8 `[width * height * 4]` AND apply color grading.
+    /// On `wgpu`, executes projection + grading in a single VRAM submission with zero intermediate CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_and_grade_rgba(
+        &mut self,
+        clip: &Clip,
+        frame_token: u64,
+        camera: Camera,
+        rotation: Rotation,
+        options: StitchOptions,
+        width: usize,
+        height: usize,
+        adjustments: &ImageAdjustments,
+    ) -> Vec<u8> {
+        if self.active_kind == ActiveBackendKind::Wgpu
+            && !adjustments.color_grading_is_identity()
+            && width * height >= 4096
+        {
+            let frame_dims = ((clip.frame.width() / 2).max(1), clip.frame.height().max(1));
+            let resized_storage: Option<Clip> = (clip.lenses[0].dimensions != frame_dims).then(|| {
+                let mut lenses = clip.lenses;
+                for lens in &mut lenses {
+                    lens.resize(frame_dims);
+                }
+                Clip {
+                    lenses,
+                    frame: clip.frame.clone(),
+                }
+            });
+            let c = resized_storage.as_ref().unwrap_or(clip);
+            let seam_gain = self.seam_gain(c, frame_token, options);
+            let params = GpuParams::build_with_seam(
+                &c.lenses,
+                camera,
+                rotation,
+                options,
+                seam_gain,
+                width,
+                height,
+                c.frame.format_code(),
+            );
+            let mut rgba = vec![255_u8; width * height * 4];
+            if self
+                .gpu_project_and_grade(&c.frame, frame_token, &params, &mut rgba, width, height, 4, adjustments)
+                .is_ok()
+            {
+                return rgba;
+            }
+        }
+        let mut rgba = self.render_rgba(clip, frame_token, camera, rotation, options, width, height);
+        self.grade(&mut rgba, width, height, 4, adjustments);
+        rgba
+    }
+
+    /// Render a dual-fisheye frame to RGB48 `[width * height * 3]` AND apply color grading.
+    /// On `wgpu`, executes projection + grading in a single 16-bit VRAM submission with zero intermediate CPU readback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_and_grade_rgb48(
+        &mut self,
+        clip: &Clip,
+        frame_token: u64,
+        camera: Camera,
+        rotation: Rotation,
+        options: StitchOptions,
+        width: usize,
+        height: usize,
+        adjustments: &ImageAdjustments,
+    ) -> Vec<u16> {
+        if self.active_kind == ActiveBackendKind::Wgpu
+            && !adjustments.color_grading_is_identity()
+            && width * height >= 4096
+        {
+            let frame_dims = ((clip.frame.width() / 2).max(1), clip.frame.height().max(1));
+            let resized_storage: Option<Clip> = (clip.lenses[0].dimensions != frame_dims).then(|| {
+                let mut lenses = clip.lenses;
+                for lens in &mut lenses {
+                    lens.resize(frame_dims);
+                }
+                Clip {
+                    lenses,
+                    frame: clip.frame.clone(),
+                }
+            });
+            let c = resized_storage.as_ref().unwrap_or(clip);
+            let seam_gain = self.seam_gain(c, frame_token, options);
+            let params = GpuParams::build_with_seam(
+                &c.lenses,
+                camera,
+                rotation,
+                options,
+                seam_gain,
+                width,
+                height,
+                c.frame.format_code(),
+            );
+            let mut rgb48 = vec![0_u16; width * height * 3];
+            if self
+                .gpu_project_and_grade(&c.frame, frame_token, &params, &mut rgb48, width, height, 3, adjustments)
+                .is_ok()
+            {
+                return rgb48;
+            }
+        }
+        let mut rgb48 = self.render_rgb48(clip, frame_token, camera, rotation, options, width, height);
+        self.grade(&mut rgb48, width, height, 3, adjustments);
+        rgb48
     }
 
     /// Render a dual-fisheye frame to packed RGBA8 `[width * height * 4]`.

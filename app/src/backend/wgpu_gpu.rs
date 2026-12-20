@@ -379,6 +379,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (s1.w > 0.0) {
         color = sample_bilinear(s1.x, s1.y, 1u);
     }
+    if (params.basis_up.w > 0.5) {
+        let c = clamp(color / 255.0, vec3<f32>(0.0), vec3<f32>(1.0));
+        let idx2 = (gid.y * out_w + gid.x) * 2u;
+        dst_pixels[idx2] = pack2x16unorm(c.xy);
+        dst_pixels[idx2 + 1u] = pack2x16unorm(vec2<f32>(c.z, 1.0));
+        return;
+    }
     let wide = params.basis_right.w > 0.5;
     let scale = select(1.0, 1023.0 / 255.0, wide);
     let rgb = vec3<u32>(round(clamp(color, vec3<f32>(0.0), vec3<f32>(255.0)) * scale));
@@ -528,20 +535,13 @@ impl WgpuRenderer {
         &self.adapter_name
     }
 
-    pub fn render_rgba(
-        &mut self,
-        frame: &VideoFrame,
-        frame_token: u64,
-        params: &GpuParams,
-    ) -> Result<Vec<u8>> {
+    fn upload_src(&mut self, frame: &VideoFrame, frame_token: u64, params: &GpuParams) -> bool {
         let src_bytes = match frame {
             VideoFrame::Rgb24(img) => u64::from(img.width()) * u64::from(img.height()) * 4,
             VideoFrame::Nv12(nv12) => ((nv12.as_bytes().len() as u64 + 3) / 4) * 4,
             VideoFrame::P010(p010) => ((p010.as_bytes().len() as u64 + 3) / 4) * 4,
         };
-        let out_bytes = u64::from(params.dims[0]) * u64::from(params.dims[1]) * 4;
-
-        let mut recreate_bg = false;
+        let mut recreated = false;
         if self.src_buf.as_ref().is_none_or(|(sz, _)| *sz < src_bytes) {
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("osv_src"),
@@ -551,8 +551,96 @@ impl WgpuRenderer {
             });
             self.src_buf = Some((src_bytes, buf));
             self.uploaded_token = None;
-            recreate_bg = true;
+            recreated = true;
         }
+        self.queue
+            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
+
+        if self.uploaded_token != Some((frame_token, frame.format_code())) {
+            let src = &self.src_buf.as_ref().unwrap().1;
+            match frame {
+                VideoFrame::Rgb24(img) => {
+                    let packed = rgb_to_packed_u32(img);
+                    self.queue
+                        .write_buffer(src, 0, bytemuck::cast_slice(&packed));
+                }
+                VideoFrame::Nv12(nv12) => {
+                    let bytes = nv12.as_bytes();
+                    if bytes.len() % 4 == 0 {
+                        self.queue.write_buffer(src, 0, bytes);
+                    } else {
+                        let padded_len = (bytes.len() + 3) & !3;
+                        let mut padded = Vec::with_capacity(padded_len);
+                        padded.extend_from_slice(bytes);
+                        padded.resize(padded_len, 0);
+                        self.queue.write_buffer(src, 0, &padded);
+                    }
+                }
+                VideoFrame::P010(p010) => {
+                    let bytes = p010.as_bytes();
+                    if bytes.len() % 4 == 0 {
+                        self.queue.write_buffer(src, 0, bytes);
+                    } else {
+                        let padded_len = (bytes.len() + 3) & !3;
+                        let mut padded = Vec::with_capacity(padded_len);
+                        padded.extend_from_slice(bytes);
+                        padded.resize(padded_len, 0);
+                        self.queue.write_buffer(src, 0, &padded);
+                    }
+                }
+            }
+            self.uploaded_token = Some((frame_token, frame.format_code()));
+        }
+        recreated
+    }
+
+    /// Encodes the projection compute pass directly into an external VRAM storage buffer
+    /// (e.g. `Grader`'s 16-bit unorm input plane) with zero intermediate CPU readback.
+    pub(super) fn encode_into_buffer(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &VideoFrame,
+        frame_token: u64,
+        params: &GpuParams,
+        dst_buf: &wgpu::Buffer,
+    ) {
+        self.upload_src(frame, frame_token, params);
+        let src = &self.src_buf.as_ref().unwrap().1;
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("osv_fused_bg"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: dst_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("osv_project_fused"),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.dispatch_workgroups(params.dims[0].div_ceil(16), params.dims[1].div_ceil(16), 1);
+    }
+
+    pub fn render_rgba(
+        &mut self,
+        frame: &VideoFrame,
+        frame_token: u64,
+        params: &GpuParams,
+    ) -> Result<Vec<u8>> {
+        let out_bytes = u64::from(params.dims[0]) * u64::from(params.dims[1]) * 4;
+        let mut recreate_bg = self.upload_src(frame, frame_token, params);
         if self.dst_buf.as_ref().is_none_or(|(sz, _)| *sz < out_bytes) {
             let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("osv_dst"),
@@ -598,45 +686,6 @@ impl WgpuRenderer {
                     },
                 ],
             }));
-        }
-
-        self.queue
-            .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(params));
-
-        if self.uploaded_token != Some((frame_token, frame.format_code())) {
-            let src = &self.src_buf.as_ref().unwrap().1;
-            match frame {
-                VideoFrame::Rgb24(img) => {
-                    let packed = rgb_to_packed_u32(img);
-                    self.queue
-                        .write_buffer(src, 0, bytemuck::cast_slice(&packed));
-                }
-                VideoFrame::Nv12(nv12) => {
-                    let bytes = nv12.as_bytes();
-                    if bytes.len() % 4 == 0 {
-                        self.queue.write_buffer(src, 0, bytes);
-                    } else {
-                        let padded_len = (bytes.len() + 3) & !3;
-                        let mut padded = Vec::with_capacity(padded_len);
-                        padded.extend_from_slice(bytes);
-                        padded.resize(padded_len, 0);
-                        self.queue.write_buffer(src, 0, &padded);
-                    }
-                }
-                VideoFrame::P010(p010) => {
-                    let bytes = p010.as_bytes();
-                    if bytes.len() % 4 == 0 {
-                        self.queue.write_buffer(src, 0, bytes);
-                    } else {
-                        let padded_len = (bytes.len() + 3) & !3;
-                        let mut padded = Vec::with_capacity(padded_len);
-                        padded.extend_from_slice(bytes);
-                        padded.resize(padded_len, 0);
-                        self.queue.write_buffer(src, 0, &padded);
-                    }
-                }
-            }
-            self.uploaded_token = Some((frame_token, frame.format_code()));
         }
 
         let mut encoder = self

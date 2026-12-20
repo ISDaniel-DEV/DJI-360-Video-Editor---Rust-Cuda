@@ -313,7 +313,7 @@ impl ExportCodec {
     ) -> (Vec<String>, &'static str) {
         let resolved = match (self, bit_depth) {
             (Self::Auto, ExportBitDepth::Bit10) => {
-                if active_backend == ActiveBackendKind::Cuda && nvenc_encoder(true).is_some() {
+                if active_backend != ActiveBackendKind::Cpu && nvenc_encoder(true).is_some() {
                     Self::HevcNvenc
                 } else {
                     Self::HevcCpu
@@ -322,7 +322,7 @@ impl ExportCodec {
             (Self::H264Nvenc, ExportBitDepth::Bit10) => Self::HevcNvenc,
             (Self::H264Cpu, ExportBitDepth::Bit10) => Self::HevcCpu,
             (Self::Auto, ExportBitDepth::Bit8) => {
-                if active_backend == ActiveBackendKind::Cuda && nvenc_encoder(false).is_some() {
+                if active_backend != ActiveBackendKind::Cpu && nvenc_encoder(false).is_some() {
                     Self::H264Nvenc
                 } else {
                     Self::H264Cpu
@@ -1163,7 +1163,7 @@ pub fn write_timeline_mp4(
                     let rotation = source.motion.as_ref().map_or(Rotation::IDENTITY, |motion| {
                         motion.correction(target_src_frame, clip_info.edits.stabilization)
                     });
-                    let mut rgb = engine.render_rgb48(
+                    let rgb = engine.render_and_grade_rgb48(
                         &clip,
                         frame_token,
                         camera,
@@ -1171,8 +1171,8 @@ pub fn write_timeline_mp4(
                         options.stitch,
                         width,
                         height,
+                        &clip_info.edits.image,
                     );
-                    engine.grade(&mut rgb, width, height, 3, &clip_info.edits.image);
                     frame_token += 1;
                     rgb
                 } else {
@@ -1195,7 +1195,7 @@ pub fn write_timeline_mp4(
                                 motion.correction(target_src_frame, clip_info.edits.stabilization)
                             });
                         let (ow, oh) = overlay_dimensions(width, height, clip_info.edits.scale);
-                        let mut layer_rgb = engine.render_rgb48(
+                        let layer_rgb = engine.render_and_grade_rgb48(
                             &clip,
                             frame_token,
                             camera,
@@ -1203,8 +1203,8 @@ pub fn write_timeline_mp4(
                             options.stitch,
                             ow,
                             oh,
+                            &clip_info.edits.image,
                         );
-                        engine.grade(&mut layer_rgb, ow, oh, 3, &clip_info.edits.image);
                         frame_token += 1;
                         composite_layer_over(
                             &mut canvas,

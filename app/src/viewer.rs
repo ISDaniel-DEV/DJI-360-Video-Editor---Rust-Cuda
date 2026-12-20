@@ -4307,7 +4307,7 @@ impl Viewer {
                         let pixels = if resolved_layers.len() == 1
                             && top_layer.1.is_opaque_fullscreen()
                         {
-                            let mut rgba = self.engine.render_rgba(
+                            self.engine.render_and_grade_rgba(
                                 &top_layer.2,
                                 top_layer.3,
                                 top_layer.4,
@@ -4315,15 +4315,8 @@ impl Viewer {
                                 self.stitch,
                                 size[0],
                                 size[1],
-                            );
-                            self.engine.grade(
-                                &mut rgba,
-                                size[0],
-                                size[1],
-                                4,
                                 &top_layer.1.edits.image,
-                            );
-                            rgba
+                            )
                         } else {
                             let mut canvas = vec![0_u8; size[0] * size[1] * 4];
                             for px in canvas.chunks_exact_mut(4) {
@@ -4333,7 +4326,7 @@ impl Viewer {
                             {
                                 let (ow, oh) =
                                     overlay_dimensions(size[0], size[1], layer_clip.edits.scale);
-                                let mut layer_rgba = self.engine.render_rgba(
+                                let layer_rgba = self.engine.render_and_grade_rgba(
                                     scrub_clip,
                                     *scrub_tok,
                                     *cam,
@@ -4341,12 +4334,6 @@ impl Viewer {
                                     self.stitch,
                                     ow,
                                     oh,
-                                );
-                                self.engine.grade(
-                                    &mut layer_rgba,
-                                    ow,
-                                    oh,
-                                    4,
                                     &layer_clip.edits.image,
                                 );
                                 composite_layer_over(
@@ -4489,7 +4476,7 @@ impl Viewer {
                 top_clip.map_or_else(ImageAdjustments::default, |c| c.edits.image.clone());
             let pixels = if bg_meta.is_empty() && top_full_opaque {
                 let doc = self.document.as_ref().unwrap();
-                let mut rgba = self.engine.render_rgba(
+                self.engine.render_and_grade_rgba(
                     &doc.clip,
                     doc.frame_token,
                     self.camera,
@@ -4497,9 +4484,8 @@ impl Viewer {
                     self.stitch,
                     size[0],
                     size[1],
-                );
-                self.engine.grade(&mut rgba, size[0], size[1], 4, &top_img_adj);
-                rgba
+                    &top_img_adj,
+                )
             } else {
                 let mut canvas = vec![0_u8; size[0] * size[1] * 4];
                 for px in canvas.chunks_exact_mut(4) {
@@ -4509,7 +4495,7 @@ impl Viewer {
                     if let Some(bg) = self.bg_layers.get(id) {
                         if let Some(clip) = &bg.clip {
                             let (ow, oh) = overlay_dimensions(size[0], size[1], *scale);
-                            let mut layer_rgba = self.engine.render_rgba(
+                            let layer_rgba = self.engine.render_and_grade_rgba(
                                 clip,
                                 *tok,
                                 *bg_cam,
@@ -4517,8 +4503,8 @@ impl Viewer {
                                 self.stitch,
                                 ow,
                                 oh,
+                                img_adj,
                             );
-                            self.engine.grade(&mut layer_rgba, ow, oh, 4, img_adj);
                             composite_layer_over(
                                 &mut canvas,
                                 size[0],
@@ -4540,7 +4526,7 @@ impl Viewer {
                         (c.edits.opacity, c.edits.scale, c.edits.pos_x, c.edits.pos_y)
                     });
                     let (ow, oh) = overlay_dimensions(size[0], size[1], sc);
-                    let mut top_rgba = self.engine.render_rgba(
+                    let top_rgba = self.engine.render_and_grade_rgba(
                         &doc.clip,
                         doc.frame_token,
                         self.camera,
@@ -4548,8 +4534,8 @@ impl Viewer {
                         self.stitch,
                         ow,
                         oh,
+                        &top_img_adj,
                     );
-                    self.engine.grade(&mut top_rgba, ow, oh, 4, &top_img_adj);
                     composite_layer_over(
                         &mut canvas,
                         size[0],
