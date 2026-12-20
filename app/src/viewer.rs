@@ -681,6 +681,7 @@ pub struct Viewer {
     timeline: TimelineProject,
     selected_clip_id: Option<u64>,
     selected_clip_ids: HashSet<u64>,
+    clip_clipboard: Vec<TimelineClip>,
     timeline_marquee: Option<TimelineMarquee>,
     selected_keyframe: Option<(u64, u32)>,
     undo_stack: Vec<UndoState>,
@@ -837,6 +838,7 @@ impl Viewer {
             timeline: TimelineProject::new(),
             selected_clip_id: None,
             selected_clip_ids: HashSet::new(),
+            clip_clipboard: Vec::new(),
             timeline_marquee: None,
             selected_keyframe: None,
             undo_stack: Vec::new(),
@@ -3971,6 +3973,57 @@ impl Viewer {
         true
     }
 
+    pub(super) fn copy_selected_clips(&mut self) {
+        let mut ids = self.all_selected_clip_ids();
+        if ids.is_empty() {
+            if let Some(c) = self.current_clip() {
+                ids.push(c.id);
+            }
+        }
+        let mut copied: Vec<TimelineClip> = ids
+            .into_iter()
+            .filter_map(|id| self.timeline.find_clip(id).map(|(_, _, c)| c.clone()))
+            .collect();
+        copied.sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
+        if !copied.is_empty() {
+            let n = copied.len();
+            self.clip_clipboard = copied;
+            self.export_message = Some(if n == 1 {
+                "Clip copiado (Ctrl+V para pegar)".to_owned()
+            } else {
+                format!("{n} clips copiados (Ctrl+V para pegar)")
+            });
+        }
+    }
+
+    pub(super) fn paste_clipboard_clips(&mut self) {
+        if self.clip_clipboard.is_empty() {
+            return;
+        }
+        let before = self.snapshot_undo_state();
+        let pasted_ids = self
+            .timeline
+            .paste_clips_at(&self.clip_clipboard, self.playhead_sec);
+        if pasted_ids.is_empty() {
+            return;
+        }
+        self.push_undo_state(before);
+        self.history_acted = true;
+        self.selected_clip_ids.clear();
+        for &id in &pasted_ids {
+            self.selected_clip_ids.insert(id);
+        }
+        self.selected_clip_id = pasted_ids.first().copied();
+        let any_video = pasted_ids.iter().any(|&id| {
+            self.timeline
+                .find_clip(id)
+                .is_some_and(|(_, _, c)| !c.is_audio_only())
+        });
+        if any_video {
+            self.rendered = None;
+        }
+    }
+
     fn delete_selected_clip(&mut self, ctx: &egui::Context) {
         let ids = self.all_selected_clip_ids();
         if ids.is_empty() {
@@ -4999,6 +5052,27 @@ impl Viewer {
                 self.redo(ctx);
             } else if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::Z)) {
                 self.undo(ctx);
+            }
+            let (do_copy, do_paste) = ctx.input_mut(|input| {
+                let mut cp = input.consume_key(egui::Modifiers::COMMAND, Key::C);
+                let mut ps = input.consume_key(egui::Modifiers::COMMAND, Key::V);
+                input.events.retain(|ev| match ev {
+                    egui::Event::Copy => {
+                        cp = true;
+                        false
+                    }
+                    egui::Event::Paste(_) => {
+                        ps = true;
+                        false
+                    }
+                    _ => true,
+                });
+                (cp, ps)
+            });
+            if do_copy {
+                self.copy_selected_clips();
+            } else if do_paste {
+                self.paste_clipboard_clips();
             }
             if ctx.input_mut(|input| {
                 input.consume_key(egui::Modifiers::COMMAND, Key::Plus)

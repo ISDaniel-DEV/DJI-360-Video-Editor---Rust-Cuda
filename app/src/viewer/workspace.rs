@@ -5757,6 +5757,9 @@ impl Viewer {
         let mut toggle_clip_sel: Option<u64> = None;
         let mut select_keyframe: Option<(u64, u32)> = None;
         let mut deselect_clip = false;
+        let mut copy_clip_req: Option<u64> = None;
+        let mut paste_clip_req = false;
+        let mut delete_clip_req: Option<u64> = None;
 
         // Pinned sticky time ruler row (ALWAYS visible above the scrollable tracks)
         let saved_spacing_y = ui.spacing().item_spacing.y;
@@ -6561,6 +6564,25 @@ impl Viewer {
                     egui::Id::new(("clip-body", clip.id)),
                     Sense::click_and_drag(),
                 );
+                let has_clipboard = !self.clip_clipboard.is_empty();
+                b_resp.context_menu(|ui| {
+                    if ui.button("Copiar (Ctrl+C)").clicked() {
+                        copy_clip_req = Some(clip.id);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_clipboard, egui::Button::new("Pegar en cabezal (Ctrl+V)"))
+                        .clicked()
+                    {
+                        paste_clip_req = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(RichText::new("Eliminar (Supr)").color(ALERT)).clicked() {
+                        delete_clip_req = Some(clip.id);
+                        ui.close_menu();
+                    }
+                });
                 let v_resp = ui.interact(
                     vol_band,
                     egui::Id::new(("clip-vol", clip.id)),
@@ -7577,6 +7599,21 @@ impl Viewer {
             p.rect_filled(thumb_rect, 3.0, thumb_color);
         }
 
+        if let Some(cid) = copy_clip_req {
+            if !self.is_clip_selected(cid) {
+                self.set_single_selected_clip(Some(cid));
+            }
+            self.copy_selected_clips();
+        }
+        if paste_clip_req {
+            self.paste_clipboard_clips();
+        }
+        if let Some(cid) = delete_clip_req {
+            if !self.is_clip_selected(cid) {
+                self.set_single_selected_clip(Some(cid));
+            }
+            self.delete_selected_clip(ui.ctx());
+        }
         if let Some(ti) = toggle_hide {
             if let Some(t) = self.timeline.tracks.get_mut(ti) {
                 t.hidden = !t.hidden;

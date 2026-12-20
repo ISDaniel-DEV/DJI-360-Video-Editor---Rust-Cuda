@@ -985,6 +985,91 @@ impl TimelineProject {
         Some(id)
     }
 
+    fn track_has_overlap(&self, track_idx: usize, start: f64, end: f64) -> bool {
+        self.tracks.get(track_idx).is_some_and(|tr| {
+            tr.clips
+                .iter()
+                .any(|c| c.timeline_start < end - 1e-4 && c.timeline_end() > start + 1e-4)
+        })
+    }
+
+    /// Smart non-destructive paste at `target_time`:
+    /// - Video clips: if `V1` is free at `target_time` or `target_time` is within `0.15 s` of an
+    ///   existing cut on `V1`, inserts cleanly on `V1` at that cut; otherwise places on the lowest
+    ///   non-overlapping upper video track (`V2`, `V3`, …), creating one if needed.
+    /// - Audio clips: places on the first non-overlapping audio track (`A1`, `A2`, …), creating a
+    ///   new audio track below if all existing audio tracks overlap `target_time`.
+    pub fn paste_clips_at(&mut self, templates: &[TimelineClip], target_time: f64) -> Vec<u64> {
+        if templates.is_empty() {
+            return Vec::new();
+        }
+        let base_t = target_time.max(0.0);
+        let min_start = templates
+            .iter()
+            .map(|c| c.timeline_start)
+            .fold(f64::INFINITY, f64::min);
+        let min_start = if min_start.is_finite() { min_start } else { 0.0 };
+
+        let mut pasted_ids = Vec::with_capacity(templates.len());
+        for tpl in templates {
+            let offset = (tpl.timeline_start - min_start).max(0.0);
+            let want_start = (base_t + offset).max(0.0);
+            let dur = tpl.duration().max(MIN_CLIP_DURATION);
+            let want_end = want_start + dur;
+            let new_id = self.alloc_id();
+
+            let mut clip = tpl.clone();
+            clip.id = new_id;
+            clip.timeline_start = want_start;
+
+            if clip.is_audio_only() {
+                let v_count = self.video_track_count();
+                let free_audio = (v_count..self.tracks.len())
+                    .find(|&ti| !self.track_has_overlap(ti, want_start, want_end));
+                let dst_track = free_audio.unwrap_or_else(|| self.add_audio_track());
+                self.tracks[dst_track].clips.push(clip);
+                self.resolve_track_overlaps(dst_track, new_id);
+            } else {
+                let v1_end = self
+                    .tracks
+                    .get(Self::MAIN_TRACK)
+                    .map_or(0.0, |tr| {
+                        tr.clips
+                            .iter()
+                            .map(TimelineClip::timeline_end)
+                            .fold(0.0_f64, f64::max)
+                    });
+                let near_v1_cut = self.tracks.get(Self::MAIN_TRACK).is_some_and(|tr| {
+                    tr.clips.is_empty()
+                        || want_start >= v1_end - 1e-4
+                        || (want_start - 0.0).abs() <= 0.15
+                        || tr.clips.iter().any(|c| {
+                            (c.timeline_start - want_start).abs() <= 0.15
+                                || (c.timeline_end() - want_start).abs() <= 0.15
+                        })
+                });
+                if near_v1_cut {
+                    let insert_at = if want_start >= v1_end - 1e-4 {
+                        self.tracks[Self::MAIN_TRACK].clips.len()
+                    } else {
+                        self.main_track_insert_index(want_start, None)
+                    };
+                    self.tracks[Self::MAIN_TRACK].clips.insert(insert_at, clip);
+                    self.compact_main_track();
+                } else {
+                    let v_count = self.video_track_count();
+                    let free_upper = (1..v_count)
+                        .find(|&ti| !self.track_has_overlap(ti, want_start, want_end));
+                    let dst_track = free_upper.unwrap_or_else(|| self.add_track());
+                    self.tracks[dst_track].clips.push(clip);
+                    self.resolve_track_overlaps(dst_track, new_id);
+                }
+            }
+            pasted_ids.push(new_id);
+        }
+        pasted_ids
+    }
+
     pub fn find_clip(&self, clip_id: u64) -> Option<(usize, usize, &TimelineClip)> {
         for (ti, track) in self.tracks.iter().enumerate() {
             if let Some(ci) = track.clips.iter().position(|c| c.id == clip_id) {
@@ -1654,5 +1739,44 @@ mod tests {
         assert!(tl.active_clip_at(7.0).is_none());
         assert_eq!(tl.audible_clips_at(7.0).len(), 1);
         assert!((tl.total_duration() - 9.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn paste_clips_places_video_on_cut_or_upper_track_and_audio_on_new_audio_track() {
+        let mut tl = TimelineProject::new();
+        let v1_clip_id = tl
+            .add_clip(0, PathBuf::from("clip.osv"), 6.0, 180, 30.0, Some(0.0))
+            .unwrap();
+        let v1_clip = tl.find_clip(v1_clip_id).unwrap().2.clone();
+
+        // Pasting video in the middle of an existing V1 clip (t=2.5s) lands on upper track V2 without corrupting V1
+        let pasted_mid = tl.paste_clips_at(&[v1_clip.clone()], 2.5);
+        assert_eq!(pasted_mid.len(), 1);
+        let (ti_mid, _, c_mid) = tl.find_clip(pasted_mid[0]).unwrap();
+        assert_eq!(ti_mid, 1); // V2
+        assert!((c_mid.timeline_start - 2.5).abs() < 1e-4);
+
+        // Pasting again at t=2.5s when V1 & V2 are both occupied creates V3
+        let pasted_v3 = tl.paste_clips_at(&[v1_clip.clone()], 2.5);
+        let (ti_v3, _, _) = tl.find_clip(pasted_v3[0]).unwrap();
+        assert_eq!(ti_v3, 2); // V3
+        assert_eq!(tl.video_track_count(), 3);
+
+        // Pasting right at a V1 cut (t=6.0s) appends cleanly on V1
+        let pasted_cut = tl.paste_clips_at(&[v1_clip], 6.0);
+        let (ti_cut, _, _) = tl.find_clip(pasted_cut[0]).unwrap();
+        assert_eq!(ti_cut, 0); // V1
+
+        // Pasting audio overlapping A1 automatically creates a new audio track A2
+        let a1 = tl.first_audio_track().unwrap();
+        let a1_id = tl
+            .add_clip(a1, PathBuf::from("bgm.mp3"), 5.0, 150, 30.0, Some(0.0))
+            .unwrap();
+        let a1_clip = tl.find_clip(a1_id).unwrap().2.clone();
+        let pasted_a2 = tl.paste_clips_at(&[a1_clip], 1.5);
+        let (ti_a2, _, c_a2) = tl.find_clip(pasted_a2[0]).unwrap();
+        assert!(tl.tracks[ti_a2].is_audio_track());
+        assert_eq!(tl.tracks[ti_a2].name, "A2");
+        assert!((c_a2.timeline_start - 1.5).abs() < 1e-4);
     }
 }
