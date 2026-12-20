@@ -6659,7 +6659,15 @@ impl Viewer {
                     let gx = ui
                         .ctx()
                         .pointer_hover_pos()
-                        .map(|p| p.x.clamp(clip_rect.left() + 26.0, clip_rect.right() - 26.0))
+                        .map(|p| {
+                            let lo = clip_rect.left() + 26.0;
+                            let hi = clip_rect.right() - 26.0;
+                            if lo <= hi {
+                                p.x.clamp(lo, hi)
+                            } else {
+                                clip_rect.center().x
+                            }
+                        })
                         .unwrap_or(clip_rect.center().x);
                     if dragging_this_vol {
                         amber_glow_circle(&clip_painter, egui::pos2(gx, vol_y), 3.5, 1.35);
@@ -6672,13 +6680,22 @@ impl Viewer {
                     };
                     let vol_pct = (clip.edits.volume * 100.0).round() as u32;
                     let badge = format!("{} ({vol_pct}%)", crate::waveform::format_db(clip.edits.volume));
+                    let bx = {
+                        let lo = lane_rect.left() + 46.0;
+                        let hi = lane_rect.right() - 46.0;
+                        if lo <= hi {
+                            gx.clamp(lo, hi)
+                        } else {
+                            lane_rect.center().x
+                        }
+                    };
                     let badge_rect = Rect::from_center_size(
-                        egui::pos2(gx.clamp(clip_rect.left() + 46.0, clip_rect.right() - 46.0), badge_y),
+                        egui::pos2(bx, badge_y),
                         egui::vec2(84.0, 16.0),
                     );
-                    clip_painter.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(12, 15, 20, 230));
-                    clip_painter.rect_stroke(badge_rect, 4.0, Stroke::new(1.0_f32, vol_line_color), StrokeKind::Inside);
-                    clip_painter.text(
+                    painter.rect_filled(badge_rect, 4.0, Color32::from_rgba_unmultiplied(12, 15, 20, 230));
+                    painter.rect_stroke(badge_rect, 4.0, Stroke::new(1.0_f32, vol_line_color), StrokeKind::Inside);
+                    painter.text(
                         badge_rect.center(),
                         Align2::CENTER_CENTER,
                         badge,
@@ -6797,9 +6814,18 @@ impl Viewer {
                     if is_dragging_this_kf {
                         let kf_tl_t = clip.timeline_start + (kf_src_t - clip.in_time);
                         let badge = timecode_hundredths(kf_tl_t);
+                        let kbx = {
+                            let lo = lane_rect.left() + 34.0;
+                            let hi = lane_rect.right() - 34.0;
+                            if lo <= hi {
+                                kx.clamp(lo, hi)
+                            } else {
+                                lane_rect.center().x
+                            }
+                        };
                         let badge_rect = Rect::from_center_size(
                             egui::pos2(
-                                kx.clamp(clip_rect.left() + 34.0, clip_rect.right() - 34.0),
+                                kbx,
                                 (clip_rect.top() + 10.0).min(ky_mid - 14.0),
                             ),
                             egui::vec2(64.0, 15.0),
@@ -7475,9 +7501,21 @@ impl Viewer {
                         } else {
                             format!("{count} clips")
                         };
+                        let bx_lo = lane_left + 44.0;
+                        let bx_hi = lane_left + visible_w - 6.0;
+                        let by_lo = rect.top() + 18.0;
+                        let by_hi = rect.bottom() - 6.0;
                         let badge_pos = egui::pos2(
-                            (sel_rect.right() - 6.0).clamp(lane_left + 44.0, lane_left + visible_w - 6.0),
-                            (sel_rect.bottom() - 6.0).clamp(rect.top() + 18.0, rect.bottom() - 6.0),
+                            if bx_lo <= bx_hi {
+                                (sel_rect.right() - 6.0).clamp(bx_lo, bx_hi)
+                            } else {
+                                lane_left + visible_w * 0.5
+                            },
+                            if by_lo <= by_hi {
+                                (sel_rect.bottom() - 6.0).clamp(by_lo, by_hi)
+                            } else {
+                                rect.center().y
+                            },
                         );
                         let badge_rect = Rect::from_min_max(
                             badge_pos - egui::vec2(52.0, 17.0),
