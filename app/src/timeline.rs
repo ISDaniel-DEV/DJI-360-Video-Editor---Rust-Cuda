@@ -656,6 +656,12 @@ pub struct TimelineTrack {
     pub clips: Vec<TimelineClip>,
 }
 
+impl TimelineTrack {
+    pub fn is_audio_track(&self) -> bool {
+        self.name.starts_with('A')
+    }
+}
+
 #[derive(Clone)]
 pub struct TimelineSegment {
     pub start: f64,
@@ -685,17 +691,105 @@ impl TimelineProject {
         track_idx == Self::MAIN_TRACK
     }
 
-    pub fn from_parts(tracks: Vec<TimelineTrack>, next_id: u64) -> Self {
+    pub fn from_parts(mut tracks: Vec<TimelineTrack>, next_id: u64) -> Self {
+        if !tracks.iter().any(|t| !t.is_audio_track()) {
+            tracks.insert(
+                0,
+                TimelineTrack {
+                    name: "V1".to_owned(),
+                    hidden: false,
+                    muted: false,
+                    clips: Vec::new(),
+                },
+            );
+        }
+        if !tracks.iter().any(TimelineTrack::is_audio_track) {
+            tracks.push(TimelineTrack {
+                name: "A1".to_owned(),
+                hidden: true,
+                muted: false,
+                clips: Vec::new(),
+            });
+        }
+        let mut video_tracks: Vec<TimelineTrack> = tracks
+            .iter()
+            .filter(|t| !t.is_audio_track())
+            .cloned()
+            .collect();
+        let mut audio_tracks: Vec<TimelineTrack> = tracks
+            .into_iter()
+            .filter(TimelineTrack::is_audio_track)
+            .collect();
+
+        // Migrate any legacy audio-only clips from video tracks into A1
+        for vt in &mut video_tracks {
+            let mut i = 0;
+            while i < vt.clips.len() {
+                if vt.clips[i].is_audio_only() {
+                    let clip = vt.clips.remove(i);
+                    audio_tracks[0].clips.push(clip);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        let mut ordered = Vec::with_capacity(video_tracks.len() + audio_tracks.len());
+        ordered.extend(video_tracks);
+        ordered.extend(audio_tracks);
+
         let mut proj = Self {
-            tracks,
+            tracks: ordered,
             next_id: next_id.max(1),
         };
+        proj.renumber_tracks();
         if let Some(main) = proj.tracks.get_mut(Self::MAIN_TRACK) {
             main.clips
                 .sort_by(|a, b| a.timeline_start.total_cmp(&b.timeline_start));
         }
         proj.compact_main_track();
         proj
+    }
+
+    pub fn renumber_tracks(&mut self) {
+        let mut v_num = 1_usize;
+        let mut a_num = 1_usize;
+        for tr in &mut self.tracks {
+            if tr.is_audio_track() {
+                tr.name = format!("A{a_num}");
+                tr.hidden = true;
+                a_num += 1;
+            } else {
+                tr.name = format!("V{v_num}");
+                v_num += 1;
+            }
+        }
+    }
+
+    pub fn video_track_count(&self) -> usize {
+        self.tracks.iter().filter(|t| !t.is_audio_track()).count()
+    }
+
+    pub fn audio_track_count(&self) -> usize {
+        self.tracks.iter().filter(|t| t.is_audio_track()).count()
+    }
+
+    pub fn first_audio_track(&self) -> Option<usize> {
+        self.tracks.iter().position(TimelineTrack::is_audio_track)
+    }
+
+    pub fn ensure_audio_track(&mut self) -> usize {
+        if let Some(idx) = self.first_audio_track() {
+            idx
+        } else {
+            self.add_audio_track()
+        }
+    }
+
+    pub fn track_accepts_path(&self, track_idx: usize, path: &Path) -> bool {
+        self.tracks
+            .get(track_idx)
+            .is_some_and(|tr| tr.is_audio_track() == is_audio_path(path))
     }
 
     /// Packs every clip on the main track (`V1`) contiguously from `0.0` with zero gaps.
@@ -765,6 +859,12 @@ impl TimelineProject {
                     muted: false,
                     clips: Vec::new(),
                 },
+                TimelineTrack {
+                    name: "A1".to_owned(),
+                    hidden: true,
+                    muted: false,
+                    clips: Vec::new(),
+                },
             ],
             next_id: 1,
         }
@@ -777,16 +877,34 @@ impl TimelineProject {
     }
 
     pub fn add_track(&mut self) -> usize {
-        let num = self.tracks.len() + 1;
+        let insert_at = self.video_track_count();
+        let num = insert_at + 1;
+        self.tracks.insert(
+            insert_at,
+            TimelineTrack {
+                name: format!("V{num}"),
+                hidden: false,
+                muted: false,
+                clips: Vec::new(),
+            },
+        );
+        self.renumber_tracks();
+        insert_at
+    }
+
+    pub fn add_audio_track(&mut self) -> usize {
+        let num = self.audio_track_count() + 1;
         self.tracks.push(TimelineTrack {
-            name: format!("V{num}"),
-            hidden: false,
+            name: format!("A{num}"),
+            hidden: true,
             muted: false,
             clips: Vec::new(),
         });
+        self.renumber_tracks();
         self.tracks.len() - 1
     }
 
+    #[cfg(test)]
     pub fn insert_bottom_track(&mut self) -> usize {
         self.tracks.insert(
             0,
@@ -797,9 +915,7 @@ impl TimelineProject {
                 clips: Vec::new(),
             },
         );
-        for (idx, tr) in self.tracks.iter_mut().enumerate() {
-            tr.name = format!("V{}", idx + 1);
-        }
+        self.renumber_tracks();
         0
     }
 
@@ -810,13 +926,14 @@ impl TimelineProject {
         {
             return false;
         }
+        if self.tracks[track_idx].is_audio_track() && self.audio_track_count() <= 1 {
+            return false;
+        }
         if !self.tracks[track_idx].clips.is_empty() {
             return false;
         }
         self.tracks.remove(track_idx);
-        for (idx, tr) in self.tracks.iter_mut().enumerate() {
-            tr.name = format!("V{}", idx + 1);
-        }
+        self.renumber_tracks();
         true
     }
 
@@ -829,7 +946,7 @@ impl TimelineProject {
         fps: f64,
         desired_start: Option<f64>,
     ) -> Option<u64> {
-        if track_idx >= self.tracks.len() {
+        if track_idx >= self.tracks.len() || !self.track_accepts_path(track_idx, &path) {
             return None;
         }
         let start = desired_start
@@ -887,10 +1004,10 @@ impl TimelineProject {
     }
 
     pub fn move_clip(&mut self, clip_id: u64, target_track: usize, new_start: f64) -> bool {
-        let Some((src_track, src_idx, _)) = self.find_clip(clip_id) else {
+        let Some((src_track, src_idx, clip_ref)) = self.find_clip(clip_id) else {
             return false;
         };
-        if target_track >= self.tracks.len() {
+        if target_track >= self.tracks.len() || !self.track_accepts_path(target_track, &clip_ref.path) {
             return false;
         }
         let target_t = new_start.max(0.0);
@@ -937,17 +1054,35 @@ impl TimelineProject {
             delta_sec
         };
 
+        let v_count = self.video_track_count();
+        let a_count = self.audio_track_count();
         let min_track_shift = items
             .iter()
-            .map(|(_, tr, _)| -(*tr as isize))
+            .map(|(cid, tr, _)| {
+                let is_aud = self.find_clip(*cid).is_some_and(|(_, _, c)| c.is_audio_only());
+                let lo = if is_aud && a_count > 0 { v_count as isize } else { 0 };
+                lo - (*tr as isize)
+            })
             .max()
             .unwrap_or(0);
         let max_track_shift = items
             .iter()
-            .map(|(_, tr, _)| max_track - (*tr as isize))
+            .map(|(cid, tr, _)| {
+                let is_aud = self.find_clip(*cid).is_some_and(|(_, _, c)| c.is_audio_only());
+                let hi = if !is_aud && v_count > 0 {
+                    (v_count - 1) as isize
+                } else {
+                    max_track
+                };
+                hi - (*tr as isize)
+            })
             .min()
             .unwrap_or(0);
-        let safe_track_delta = track_delta.clamp(min_track_shift, max_track_shift);
+        let safe_track_delta = if min_track_shift <= max_track_shift {
+            track_delta.clamp(min_track_shift, max_track_shift)
+        } else {
+            0
+        };
 
         let group_ids: std::collections::HashSet<u64> =
             items.iter().map(|(id, _, _)| *id).collect();
@@ -1170,7 +1305,7 @@ impl TimelineProject {
         }
         let mut points = vec![0.0_f64, total];
         for track in &self.tracks {
-            if track.hidden {
+            if track.hidden && !track.is_audio_track() {
                 continue;
             }
             for clip in &track.clips {
@@ -1336,7 +1471,7 @@ mod tests {
         // Insert track at bottom & move c2 there -> shifts V1/V2 up; track 0 is magnetic so c2 snaps to 0..5s
         let bottom_idx = tl.insert_bottom_track();
         assert_eq!(bottom_idx, 0);
-        assert_eq!(tl.tracks.len(), 3);
+        assert_eq!(tl.video_track_count(), 3);
         assert_eq!(tl.tracks[0].name, "V1");
         assert_eq!(tl.tracks[2].name, "V3");
         assert!(tl.move_clip(c2, bottom_idx, 5.0));
@@ -1483,17 +1618,31 @@ mod tests {
         assert!(!is_audio_path(Path::new("clip.OSV")));
 
         let mut tl = TimelineProject::new();
+        let a1 = tl.first_audio_track().unwrap();
         let vid = tl
             .add_clip(0, PathBuf::from("video.osv"), 5.0, 150, 30.0, Some(0.0))
             .unwrap();
-        let aud = tl
+        // Audio is strictly rejected from video tracks (V1/V2) and video is rejected from audio tracks (A1)
+        assert!(tl
+            .add_clip(0, PathBuf::from("music.mp3"), 8.0, 240, 30.0, Some(1.0))
+            .is_none());
+        assert!(tl
             .add_clip(1, PathBuf::from("music.mp3"), 8.0, 240, 30.0, Some(1.0))
+            .is_none());
+        assert!(tl
+            .add_clip(a1, PathBuf::from("video2.osv"), 5.0, 150, 30.0, Some(0.0))
+            .is_none());
+
+        let aud = tl
+            .add_clip(a1, PathBuf::from("music.mp3"), 8.0, 240, 30.0, Some(1.0))
             .unwrap();
+        assert!(!tl.move_clip(aud, 0, 0.0));
+        assert!(!tl.move_clip(vid, a1, 0.0));
 
         assert!(!tl.find_clip(vid).unwrap().2.is_audio_only());
         assert!(tl.find_clip(aud).unwrap().2.is_audio_only());
 
-        // At t=2.0 both video (V1) and audio (V2) overlap: video stays visible & active, both are audible
+        // At t=2.0 both video (V1) and audio (A1) overlap: video stays visible & active, both are audible
         let vis = tl.visible_clips_at(2.0);
         assert_eq!(vis.len(), 1);
         assert_eq!(vis[0].1.id, vid);

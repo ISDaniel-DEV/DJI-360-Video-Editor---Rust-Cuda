@@ -1213,7 +1213,8 @@ mod tests {
         assert!(loaded.export_codec == ExportCodec::HevcCpu);
         assert_eq!(loaded.stitch.feather_tenths_deg, 50);
         assert!(!loaded.stitch.use_seam_align);
-        assert_eq!(loaded.timeline.tracks.len(), 2);
+        assert_eq!(loaded.timeline.video_track_count(), 2);
+        assert_eq!(loaded.timeline.audio_track_count(), 1);
         let clip = &loaded.timeline.tracks[0].clips[0];
         assert_eq!(clip.path, PathBuf::from("D:\\CAM\\clip | 1.OSV"));
         assert!((clip.in_time - 1.5).abs() < 1e-4);

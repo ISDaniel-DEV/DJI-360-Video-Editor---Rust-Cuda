@@ -2560,13 +2560,14 @@ impl Viewer {
                     }
                 }
                 if self.timeline.is_empty() && !self.suppress_auto_clip {
+                    let audio_track = self.timeline.ensure_audio_track();
                     let cid = self.timeline.add_clip(
-                        0,
+                        audio_track,
                         audio_path,
                         duration,
                         frames,
                         fps,
-                        None,
+                        Some(0.0),
                     );
                     if self.selected_clip_id.is_none() {
                         self.selected_clip_id = cid;

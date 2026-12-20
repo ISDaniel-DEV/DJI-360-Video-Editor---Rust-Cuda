@@ -1256,8 +1256,8 @@ impl Viewer {
         }
         if let Some(idx) = quick_add {
             if let Some(item) = self.media.get(idx).cloned() {
-                let (target_track, start_at) = if item.kind == MediaKind::Audio && !self.timeline.is_empty() {
-                    (1, Some(self.playhead_sec))
+                let (target_track, start_at) = if item.kind == MediaKind::Audio {
+                    (self.timeline.ensure_audio_track(), Some(self.playhead_sec))
                 } else {
                     (0, None)
                 };
@@ -5657,10 +5657,13 @@ impl Viewer {
         let lane_height = 64.0;
         let lane_gap = 6.0;
         let top_drop_gap = 12.0;
+        let audio_sep_h = 16.0;
         let bottom_drop_gap = lane_height + 14.0;
         let n_tracks = self.timeline.tracks.len().max(1);
+        let v_count = self.timeline.video_track_count();
+        let a_count = self.timeline.audio_track_count();
         let needed_h =
-            top_drop_gap + n_tracks as f32 * (lane_height + lane_gap) + bottom_drop_gap;
+            top_drop_gap + n_tracks as f32 * (lane_height + lane_gap) + audio_sep_h + bottom_drop_gap;
         let canvas_h = scroll_avail_h.max(needed_h);
 
         // Intercept Ctrl+Wheel/pinch zoom and horizontal swipe / Shift+Wheel / middle-drag
@@ -5940,13 +5943,39 @@ impl Viewer {
                 SHELL,
             );
 
-            // Render tracks top-to-bottom (higher track index on top)
+            // Render tracks top-to-bottom:
+            // 1) Video tracks in reverse order (Vn .. V2 .. V1 Principal)
+            // 2) Audio divider below V1
+            // 3) Audio tracks in ascending order (A1, A2, ...)
             let first_lane_top = rect.top() + top_drop_gap;
-            let last_lane_bottom =
-                first_lane_top + n_tracks as f32 * (lane_height + lane_gap) - lane_gap;
+            let visual_order: Vec<usize> = (0..v_count)
+                .rev()
+                .chain(v_count..n_tracks)
+                .collect();
+            let mut last_lane_bottom = first_lane_top;
             let mut lane_rects: Vec<(usize, Rect)> = Vec::with_capacity(n_tracks);
-            for (visual_row, track_idx) in (0..n_tracks).rev().enumerate() {
-                let top = first_lane_top + visual_row as f32 * (lane_height + lane_gap);
+            for (visual_row, &track_idx) in visual_order.iter().enumerate() {
+                let is_audio_tr = self.timeline.tracks[track_idx].is_audio_track();
+                let sep_offset = if is_audio_tr { audio_sep_h } else { 0.0 };
+                let top = first_lane_top + visual_row as f32 * (lane_height + lane_gap) + sep_offset;
+                last_lane_bottom = top + lane_height;
+                if is_audio_tr && track_idx == v_count {
+                    let sep_y = top - (audio_sep_h + lane_gap) * 0.5;
+                    painter.text(
+                        egui::pos2(rect.left() + 8.0, sep_y),
+                        Align2::LEFT_CENTER,
+                        "AUDIO",
+                        FontId::proportional(9.5),
+                        ACCENT_BLUE.gamma_multiply(0.75),
+                    );
+                    painter.line_segment(
+                        [
+                            egui::pos2(lane_left, sep_y),
+                            egui::pos2(lane_left + visible_w, sep_y),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgb(38, 60, 88)),
+                    );
+                }
                 let header_rect = Rect::from_min_size(
                     egui::pos2(rect.left() + 6.0, top),
                     egui::vec2(head_width - 14.0, lane_height),
@@ -5959,19 +5988,23 @@ impl Viewer {
 
                 let track = &self.timeline.tracks[track_idx];
                 let is_main = crate::timeline::TimelineProject::is_main_track(track_idx);
-                let lane_fill = if is_main {
+                let lane_fill = if is_audio_tr {
+                    Color32::from_rgb(18, 24, 34)
+                } else if is_main {
                     Color32::from_rgb(26, 30, 38)
                 } else {
                     Color32::from_rgb(24, 27, 32)
                 };
-                let lane_stroke = if is_main {
+                let lane_stroke = if is_audio_tr {
+                    Color32::from_rgb(34, 54, 82)
+                } else if is_main {
                     Color32::from_rgb(54, 68, 88)
                 } else {
                     EDGE
                 };
                 painter.rect_filled(lane_rect, 4.0, lane_fill);
                 painter.rect_stroke(lane_rect, 4.0, Stroke::new(1.0_f32, lane_stroke), StrokeKind::Inside);
-                if is_main {
+                if is_main || (is_audio_tr && track_idx == v_count) {
                     let accent = Rect::from_min_max(
                         egui::pos2(lane_rect.left() + 1.0, lane_rect.top() + 3.0),
                         egui::pos2(lane_rect.left() + 3.5, lane_rect.bottom() - 3.0),
@@ -5986,7 +6019,13 @@ impl Viewer {
                     Align2::LEFT_TOP,
                     track_label,
                     FontId::proportional(12.0),
-                    if track.hidden { MUTED } else { INK },
+                    if is_audio_tr {
+                        Color32::from_rgb(156, 206, 255)
+                    } else if track.hidden {
+                        MUTED
+                    } else {
+                        INK
+                    },
                 );
                 if is_main {
                     let badge_rect = Rect::from_min_size(
@@ -6015,76 +6054,115 @@ impl Viewer {
                     .on_hover_text(
                         "Capa principal magnética: los clips siempre se mantienen pegados sin huecos.",
                     );
+                } else if is_audio_tr && track_idx == v_count {
+                    let badge_rect = Rect::from_min_size(
+                        header_rect.left_top() + egui::vec2(22.0, 3.0),
+                        egui::vec2(46.0, 15.0),
+                    );
+                    painter.rect_filled(badge_rect, 3.5, ACCENT_BLUE.gamma_multiply(0.14));
+                    painter.rect_stroke(
+                        badge_rect,
+                        3.5,
+                        Stroke::new(0.8_f32, ACCENT_BLUE.gamma_multiply(0.35)),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        badge_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "Audio",
+                        FontId::proportional(9.5),
+                        ACCENT_BLUE,
+                    );
                 }
                 let btn_y = header_rect.bottom() - 20.0;
-                let eye_rect = Rect::from_min_size(egui::pos2(header_rect.left(), btn_y), egui::vec2(22.0, 18.0));
-                let mute_rect = Rect::from_min_size(egui::pos2(header_rect.left() + 24.0, btn_y), egui::vec2(22.0, 18.0));
-                let del_rect = Rect::from_min_size(egui::pos2(header_rect.left() + 48.0, btn_y), egui::vec2(22.0, 18.0));
+                if is_audio_tr {
+                    let mute_rect = Rect::from_min_size(egui::pos2(header_rect.left(), btn_y), egui::vec2(22.0, 18.0));
+                    let del_rect = Rect::from_min_size(egui::pos2(header_rect.left() + 24.0, btn_y), egui::vec2(22.0, 18.0));
+                    if ui.put(mute_rect, egui::SelectableLabel::new(!track.muted, "A")).on_hover_text("Silenciar / Activar pista de audio").clicked() {
+                        toggle_mute = Some(track_idx);
+                    }
+                    if a_count > 1 && track.clips.is_empty() {
+                        if ui.put(del_rect, egui::Button::new("×")).on_hover_text("Eliminar pista de audio vacía").clicked() {
+                            remove_track = Some(track_idx);
+                        }
+                    }
+                } else {
+                    let eye_rect = Rect::from_min_size(egui::pos2(header_rect.left(), btn_y), egui::vec2(22.0, 18.0));
+                    let mute_rect = Rect::from_min_size(egui::pos2(header_rect.left() + 24.0, btn_y), egui::vec2(22.0, 18.0));
+                    let del_rect = Rect::from_min_size(egui::pos2(header_rect.left() + 48.0, btn_y), egui::vec2(22.0, 18.0));
 
-                if ui.put(eye_rect, egui::SelectableLabel::new(!track.hidden, "V")).on_hover_text("Mostrar/Ocultar pista").clicked() {
-                    toggle_hide = Some(track_idx);
-                }
-                if ui.put(mute_rect, egui::SelectableLabel::new(!track.muted, "A")).on_hover_text("Audio pista").clicked() {
-                    toggle_mute = Some(track_idx);
-                }
-                if !is_main && n_tracks > 1 && track.clips.is_empty() {
-                    if ui.put(del_rect, egui::Button::new("×")).on_hover_text("Eliminar pista vacía").clicked() {
-                        remove_track = Some(track_idx);
+                    if ui.put(eye_rect, egui::SelectableLabel::new(!track.hidden, "V")).on_hover_text("Mostrar/Ocultar pista").clicked() {
+                        toggle_hide = Some(track_idx);
+                    }
+                    if ui.put(mute_rect, egui::SelectableLabel::new(!track.muted, "A")).on_hover_text("Audio pista").clicked() {
+                        toggle_mute = Some(track_idx);
+                    }
+                    if !is_main && v_count > 1 && track.clips.is_empty() {
+                        if ui.put(del_rect, egui::Button::new("×")).on_hover_text("Eliminar pista vacía").clicked() {
+                            remove_track = Some(track_idx);
+                        }
                     }
                 }
 
-                // Drag from Media Library preview & drop
+                // Drag from Media Library preview & drop (strictly matches video->video or audio->audio)
                 if let Some(media_idx) = self.dragging_media {
-                    if let Some(hover) = ui.ctx().pointer_hover_pos() {
-                        if lane_rect.contains(hover) {
-                            painter.rect_stroke(
-                                lane_rect,
-                                4.0,
-                                Stroke::new(1.5_f32, SIGNAL),
-                                StrokeKind::Inside,
-                            );
-                            if let Some(item) = self.media.get(media_idx) {
-                                let raw_t = x_to_t(hover.x);
-                                let preview_t = if is_main {
-                                    self.timeline.main_track_slot_time(raw_t, None)
-                                } else if snap_active {
-                                    let targets = self.timeline.snap_targets(None, Some(self.playhead_sec));
-                                    let (st, guide) = crate::timeline::snap_clip_range(
-                                        raw_t,
-                                        item.seconds,
-                                        &targets,
-                                        snap_thresh_sec,
-                                    );
-                                    if guide.is_some() {
-                                        active_snap_line = guide;
+                    let drag_is_audio = self
+                        .media
+                        .get(media_idx)
+                        .is_some_and(|m| m.kind == MediaKind::Audio);
+                    if drag_is_audio == is_audio_tr {
+                        if let Some(hover) = ui.ctx().pointer_hover_pos() {
+                            if lane_rect.contains(hover) {
+                                let hi_col = if is_audio_tr { ACCENT_BLUE } else { SIGNAL };
+                                painter.rect_stroke(
+                                    lane_rect,
+                                    4.0,
+                                    Stroke::new(1.5_f32, hi_col),
+                                    StrokeKind::Inside,
+                                );
+                                if let Some(item) = self.media.get(media_idx) {
+                                    let raw_t = x_to_t(hover.x);
+                                    let preview_t = if is_main {
+                                        self.timeline.main_track_slot_time(raw_t, None)
+                                    } else if snap_active {
+                                        let targets = self.timeline.snap_targets(None, Some(self.playhead_sec));
+                                        let (st, guide) = crate::timeline::snap_clip_range(
+                                            raw_t,
+                                            item.seconds,
+                                            &targets,
+                                            snap_thresh_sec,
+                                        );
+                                        if guide.is_some() {
+                                            active_snap_line = guide;
+                                        }
+                                        st
+                                    } else {
+                                        raw_t
+                                    };
+                                    let gx0 = t_to_x(preview_t).max(lane_rect.left());
+                                    let gx1 = t_to_x(preview_t + item.seconds).min(lane_rect.right());
+                                    if gx1 > gx0 + 2.0 {
+                                        let ghost = Rect::from_min_max(
+                                            egui::pos2(gx0, lane_rect.top() + 2.0),
+                                            egui::pos2(gx1, lane_rect.bottom() - 2.0),
+                                        );
+                                        painter.rect_filled(ghost, 4.0, hi_col.gamma_multiply(0.25));
+                                        painter.rect_stroke(ghost, 4.0, Stroke::new(1.5_f32, hi_col), StrokeKind::Inside);
                                     }
-                                    st
-                                } else {
-                                    raw_t
-                                };
-                                let gx0 = t_to_x(preview_t).max(lane_rect.left());
-                                let gx1 = t_to_x(preview_t + item.seconds).min(lane_rect.right());
-                                if gx1 > gx0 + 2.0 {
-                                    let ghost = Rect::from_min_max(
-                                        egui::pos2(gx0, lane_rect.top() + 2.0),
-                                        egui::pos2(gx1, lane_rect.bottom() - 2.0),
-                                    );
-                                    painter.rect_filled(ghost, 4.0, SIGNAL.gamma_multiply(0.25));
-                                    painter.rect_stroke(ghost, 4.0, Stroke::new(1.5_f32, SIGNAL), StrokeKind::Inside);
-                                }
-                                if is_main {
-                                    let sx = t_to_x(preview_t).clamp(lane_rect.left(), lane_rect.right());
-                                    painter.line_segment(
-                                        [
-                                            egui::pos2(sx, lane_rect.top() + 1.0),
-                                            egui::pos2(sx, lane_rect.bottom() - 1.0),
-                                        ],
-                                        Stroke::new(2.0_f32, SIGNAL),
-                                    );
-                                }
-                                if ui.ctx().input(|i| i.pointer.any_released()) {
-                                    let drop_t = if is_main { raw_t } else { preview_t };
-                                    drop_media_request = Some((media_idx, track_idx, drop_t));
+                                    if is_main {
+                                        let sx = t_to_x(preview_t).clamp(lane_rect.left(), lane_rect.right());
+                                        painter.line_segment(
+                                            [
+                                                egui::pos2(sx, lane_rect.top() + 1.0),
+                                                egui::pos2(sx, lane_rect.bottom() - 1.0),
+                                            ],
+                                            Stroke::new(2.0_f32, SIGNAL),
+                                        );
+                                    }
+                                    if ui.ctx().input(|i| i.pointer.any_released()) {
+                                        let drop_t = if is_main { raw_t } else { preview_t };
+                                        drop_media_request = Some((media_idx, track_idx, drop_t));
+                                    }
                                 }
                             }
                         }
@@ -6092,23 +6170,31 @@ impl Viewer {
                 }
             }
 
-            // Drop / drag above the top track creates a new overlay track (V1 stays the magnetic main track at bottom)
+            // Drop / drag above the top video track creates a new video overlay track;
+            // drop / drag below the bottom audio track creates a new audio track.
             let above_zone = Rect::from_min_max(
                 egui::pos2(lane_left, (rect.top() - 20.0).max(0.0)),
                 egui::pos2(lane_left + visible_w, first_lane_top),
             );
-            let _ = last_lane_bottom;
+            let below_zone = Rect::from_min_max(
+                egui::pos2(lane_left, last_lane_bottom),
+                egui::pos2(lane_left + visible_w, (last_lane_bottom + 36.0).min(rect.bottom())),
+            );
             let released = ui.ctx().input(|i| i.pointer.any_released());
             if let Some(media_idx) = self.dragging_media {
+                let drag_is_audio = self
+                    .media
+                    .get(media_idx)
+                    .is_some_and(|m| m.kind == MediaKind::Audio);
                 if let Some(hover) = ui.ctx().pointer_hover_pos() {
-                    if above_zone.contains(hover) {
+                    if !drag_is_audio && above_zone.contains(hover) {
                         let highlight = Rect::from_min_max(
                             egui::pos2(lane_left, first_lane_top - 22.0),
                             egui::pos2(lane_left + visible_w, first_lane_top - 2.0),
                         );
                         painter.rect_filled(highlight, 4.0, SIGNAL.gamma_multiply(0.18));
                         painter.rect_stroke(highlight, 4.0, Stroke::new(1.5_f32, SIGNAL), StrokeKind::Inside);
-                        let label = format!("+ Nueva pista superior (V{})", n_tracks + 1);
+                        let label = format!("+ Nueva pista superior (V{})", v_count + 1);
                         painter.text(
                             highlight.left_center() + egui::vec2(10.0, 0.0),
                             Align2::LEFT_CENTER,
@@ -6145,6 +6231,52 @@ impl Viewer {
                             }
                             if released {
                                 drop_media_new_track = Some((media_idx, true, drop_t));
+                            }
+                        }
+                    } else if drag_is_audio && below_zone.contains(hover) {
+                        let highlight = Rect::from_min_max(
+                            egui::pos2(lane_left, last_lane_bottom + 4.0),
+                            egui::pos2(lane_left + visible_w, last_lane_bottom + 24.0),
+                        );
+                        painter.rect_filled(highlight, 4.0, ACCENT_BLUE.gamma_multiply(0.18));
+                        painter.rect_stroke(highlight, 4.0, Stroke::new(1.5_f32, ACCENT_BLUE), StrokeKind::Inside);
+                        let label = format!("+ Nueva pista de audio (A{})", a_count + 1);
+                        painter.text(
+                            highlight.left_center() + egui::vec2(10.0, 0.0),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(11.5),
+                            ACCENT_BLUE,
+                        );
+                        if let Some(item) = self.media.get(media_idx) {
+                            let raw_t = x_to_t(hover.x);
+                            let drop_t = if snap_active {
+                                let targets = self.timeline.snap_targets(None, Some(self.playhead_sec));
+                                let (st, guide) = crate::timeline::snap_clip_range(
+                                    raw_t,
+                                    item.seconds,
+                                    &targets,
+                                    snap_thresh_sec,
+                                );
+                                if guide.is_some() {
+                                    active_snap_line = guide;
+                                }
+                                st
+                            } else {
+                                raw_t
+                            };
+                            let gx0 = t_to_x(drop_t).max(highlight.left());
+                            let gx1 = t_to_x(drop_t + item.seconds).min(highlight.right());
+                            if gx1 > gx0 + 2.0 {
+                                let ghost = Rect::from_min_max(
+                                    egui::pos2(gx0, highlight.top() + 2.0),
+                                    egui::pos2(gx1, highlight.bottom() - 2.0),
+                                );
+                                painter.rect_filled(ghost, 4.0, ACCENT_BLUE.gamma_multiply(0.28));
+                                painter.rect_stroke(ghost, 4.0, Stroke::new(1.5_f32, ACCENT_BLUE), StrokeKind::Inside);
+                            }
+                            if released {
+                                drop_media_new_track = Some((media_idx, false, drop_t));
                             }
                         }
                     }
@@ -6885,24 +7017,31 @@ impl Viewer {
                             grab_offset_sec,
                         } => {
                             let raw_start = (t - grab_offset_sec).max(0.0);
-                            let clip_dur = self
+                            let (clip_dur, clip_is_audio) = self
                                 .timeline
                                 .find_clip(clip_id)
-                                .map_or(0.0, |(_, _, c)| c.duration());
+                                .map_or((0.0, false), |(_, _, c)| (c.duration(), c.is_audio_only()));
                             let in_x = pointer.x >= lane_left - 24.0 && pointer.x <= lane_left + visible_w + 24.0;
-                            let top_hit = in_x && pointer.y < first_lane_top && pointer.y >= rect.top() - 28.0;
-                            let target_track = if top_hit {
+                            let top_hit = !clip_is_audio && in_x && pointer.y < first_lane_top && pointer.y >= rect.top() - 28.0;
+                            let bottom_audio_hit = clip_is_audio && in_x && pointer.y > last_lane_bottom && pointer.y <= last_lane_bottom + 36.0;
+                            let target_track = if top_hit || bottom_audio_hit {
                                 usize::MAX
                             } else {
                                 lane_rects
                                     .iter()
-                                    .find(|(_, lr)| pointer.y >= lr.top() && pointer.y <= lr.bottom())
+                                    .find(|(ti, lr)| {
+                                        pointer.y >= lr.top()
+                                            && pointer.y <= lr.bottom()
+                                            && self.timeline.tracks[*ti].is_audio_track() == clip_is_audio
+                                    })
                                     .map(|(ti, _)| *ti)
                                     .or_else(|| self.timeline.find_clip(clip_id).map(|(ti, _, _)| ti))
                                     .unwrap_or(0)
                             };
                             let allow_snap = snap_active
-                                && (top_hit || !crate::timeline::TimelineProject::is_main_track(target_track));
+                                && (top_hit
+                                    || bottom_audio_hit
+                                    || !crate::timeline::TimelineProject::is_main_track(target_track));
                             let new_start = if allow_snap {
                                 let targets = self
                                     .timeline
@@ -6927,7 +7066,7 @@ impl Viewer {
                                 );
                                 painter.rect_filled(highlight, 4.0, SIGNAL.gamma_multiply(0.18));
                                 painter.rect_stroke(highlight, 4.0, Stroke::new(1.5_f32, SIGNAL), StrokeKind::Inside);
-                                let label = format!("+ Soltar para crear pista superior (V{})", n_tracks + 1);
+                                let label = format!("+ Soltar para crear pista superior (V{})", v_count + 1);
                                 painter.text(
                                     highlight.left_center() + egui::vec2(10.0, 0.0),
                                     Align2::LEFT_CENTER,
@@ -6956,6 +7095,39 @@ impl Viewer {
                                         new_start
                                     };
                                     self.timeline.move_clip(clip_id, cur_track, slot_t);
+                                    self.rendered = None;
+                                }
+                            } else if bottom_audio_hit {
+                                let highlight = Rect::from_min_max(
+                                    egui::pos2(lane_left, last_lane_bottom + 4.0),
+                                    egui::pos2(lane_left + visible_w, last_lane_bottom + 24.0),
+                                );
+                                painter.rect_filled(highlight, 4.0, ACCENT_BLUE.gamma_multiply(0.18));
+                                painter.rect_stroke(highlight, 4.0, Stroke::new(1.5_f32, ACCENT_BLUE), StrokeKind::Inside);
+                                let label = format!("+ Soltar para crear pista de audio (A{})", a_count + 1);
+                                painter.text(
+                                    highlight.left_center() + egui::vec2(10.0, 0.0),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(11.5),
+                                    ACCENT_BLUE,
+                                );
+                                if clip_dur > 0.0 {
+                                    let gx0 = t_to_x(new_start).max(highlight.left());
+                                    let gx1 = t_to_x(new_start + clip_dur).min(highlight.right());
+                                    if gx1 > gx0 + 2.0 {
+                                        let ghost = Rect::from_min_max(
+                                            egui::pos2(gx0, highlight.top() + 2.0),
+                                            egui::pos2(gx1, highlight.bottom() - 2.0),
+                                        );
+                                        painter.rect_filled(ghost, 4.0, ACCENT_BLUE.gamma_multiply(0.28));
+                                        painter.rect_stroke(ghost, 4.0, Stroke::new(1.5_f32, ACCENT_BLUE), StrokeKind::Inside);
+                                    }
+                                }
+                                if released {
+                                    move_clip_new_track = Some((clip_id, false, new_start));
+                                } else if let Some((cur_track, _, _)) = self.timeline.find_clip(clip_id) {
+                                    self.timeline.move_clip(clip_id, cur_track, new_start);
                                     self.rendered = None;
                                 }
                             } else {
@@ -7397,19 +7569,19 @@ impl Viewer {
         if let Some(ti) = remove_track {
             self.timeline.remove_empty_track(ti);
         }
-        if let Some((media_idx, is_top, drop_t)) = drop_media_new_track {
-            let track_idx = if is_top {
+        if let Some((media_idx, is_top_video, drop_t)) = drop_media_new_track {
+            let track_idx = if is_top_video {
                 self.timeline.add_track()
             } else {
-                self.timeline.insert_bottom_track()
+                self.timeline.add_audio_track()
             };
             drop_media_request = Some((media_idx, track_idx, drop_t));
         }
-        if let Some((clip_id, is_top, new_start)) = move_clip_new_track {
-            let track_idx = if is_top {
+        if let Some((clip_id, is_top_video, new_start)) = move_clip_new_track {
+            let track_idx = if is_top_video {
                 self.timeline.add_track()
             } else {
-                self.timeline.insert_bottom_track()
+                self.timeline.add_audio_track()
             };
             self.timeline.move_clip(clip_id, track_idx, new_start);
             self.set_single_selected_clip(Some(clip_id));
