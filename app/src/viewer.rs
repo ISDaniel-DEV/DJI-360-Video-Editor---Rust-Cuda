@@ -3103,12 +3103,18 @@ impl Viewer {
             }
         }
 
+        let keep_selection = self
+            .selected_clip_id
+            .and_then(|id| self.timeline.find_clip(id))
+            .is_some_and(|(_, _, c)| c.contains_time(clamped));
         let active = self
             .timeline
             .active_clip_at(clamped)
             .map(|(_, c)| c.clone());
         if let Some(clip) = active {
-            self.selected_clip_id = Some(clip.id);
+            if !keep_selection {
+                self.set_single_selected_clip(Some(clip.id));
+            }
             let target_frame = clip.source_frame_at(clamped);
             self.ensure_clip_loaded(&clip, target_frame, self.timeline_playing, ctx);
         } else if let Some(doc) = &mut self.document {
@@ -7780,6 +7786,18 @@ mod tests {
         // Audio clip must still be in an audio track (never in V1/V2)
         let (ti, _, _) = viewer.timeline.find_clip(cid).unwrap();
         assert!(viewer.timeline.tracks[ti].is_audio_track());
+
+        // Selecting an audio clip under an overlapping video clip and seeking must select ONLY the audio clip
+        let vid = viewer
+            .timeline
+            .add_clip(0, PathBuf::from("video.osv"), 12.0, 360, 30.0, Some(0.0))
+            .unwrap();
+        let aud_start = viewer.timeline.find_clip(cid).unwrap().2.timeline_start;
+        viewer.set_single_selected_clip(Some(cid));
+        viewer.seek_timeline(aud_start + 0.5, &ctx);
+        assert_eq!(viewer.selected_clip_id, Some(cid));
+        assert!(viewer.is_clip_selected(cid));
+        assert!(!viewer.is_clip_selected(vid));
 
         // Simulate dragging audio media item from Medios onto timeline
         viewer.dragging_media = Some(0);
