@@ -7629,4 +7629,97 @@ mod tests {
             assert!(avg < 16.0, "Average frame time exceeded 16ms at {speed}x: {avg:.2}ms");
         }
     }
+
+    #[test]
+    fn audio_zone_drag_and_playback_do_not_panic_and_move_cleanly() {
+        let ctx = egui::Context::default();
+        let mut viewer = Viewer::new(&ctx, None);
+        let audio_path = PathBuf::from("test_bgm.mp3");
+        let poster = ctx.load_texture(
+            "audio-poster-test",
+            egui::ColorImage::new([4, 4], Color32::from_rgb(13, 46, 86)),
+            TextureOptions::LINEAR,
+        );
+        viewer.media.push(MediaItem {
+            path: audio_path.clone(),
+            kind: MediaKind::Audio,
+            poster,
+            poster_ready: true,
+            seconds: 12.0,
+            frames: 360,
+            fps: 30.0,
+        });
+        viewer.waveforms.insert(
+            path_key(&audio_path),
+            Some(Arc::new(crate::waveform::AudioWaveform {
+                bins_per_sec: 30.0,
+                peaks: vec![0.4; 360],
+            })),
+        );
+
+        let a1 = viewer.timeline.ensure_audio_track();
+        let cid = viewer
+            .timeline
+            .add_clip(a1, audio_path.clone(), 12.0, 360, 30.0, Some(1.0))
+            .unwrap();
+
+        // Render initial frame
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        ));
+        let _ = ctx.run(raw, |ctx| viewer.update_ui(ctx));
+
+        // Simulate dragging the audio clip horizontally & vertically (including up over V1 and down to A2)
+        viewer.clip_drag = Some(ClipDragMode::Move {
+            clip_id: cid,
+            grab_offset_sec: 1.0,
+        });
+        for (px, py) in [(480.0, 820.0), (560.0, 720.0), (620.0, 855.0)] {
+            let mut drag_raw = egui::RawInput::default();
+            drag_raw.screen_rect = Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            ));
+            drag_raw.events.push(egui::Event::PointerMoved(egui::pos2(px, py)));
+            drag_raw.events.push(egui::Event::PointerButton {
+                pos: egui::pos2(px, py),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = ctx.run(drag_raw, |ctx| viewer.update_ui(ctx));
+        }
+        // Release drag
+        let mut rel_raw = egui::RawInput::default();
+        rel_raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        ));
+        rel_raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(620.0, 855.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(rel_raw, |ctx| viewer.update_ui(ctx));
+
+        // Audio clip must still be in an audio track (never in V1/V2)
+        let (ti, _, _) = viewer.timeline.find_clip(cid).unwrap();
+        assert!(viewer.timeline.tracks[ti].is_audio_track());
+
+        // Simulate dragging audio media item from Medios onto timeline
+        viewer.dragging_media = Some(0);
+        let mut media_drag = egui::RawInput::default();
+        media_drag.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        ));
+        media_drag
+            .events
+            .push(egui::Event::PointerMoved(egui::pos2(500.0, 820.0)));
+        let _ = ctx.run(media_drag, |ctx| viewer.update_ui(ctx));
+        viewer.dragging_media = None;
+    }
 }

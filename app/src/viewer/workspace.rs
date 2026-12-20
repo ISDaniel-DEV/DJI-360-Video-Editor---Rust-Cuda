@@ -5654,11 +5654,11 @@ impl Viewer {
         let avail = avail_rect.size();
         let scroll_avail_h = (avail.y - ruler_height - hbar_h - 4.0).max(52.0);
         let head_width = 96.0;
-        let lane_height = 64.0;
-        let lane_gap = 6.0;
+        let lane_height = 54.0;
+        let lane_gap = 5.0;
         let top_drop_gap = 12.0;
         let audio_sep_h = 16.0;
-        let bottom_drop_gap = lane_height + 14.0;
+        let bottom_drop_gap = lane_height + 10.0;
         let n_tracks = self.timeline.tracks.len().max(1);
         let v_count = self.timeline.video_track_count();
         let a_count = self.timeline.audio_track_count();
@@ -6532,8 +6532,8 @@ impl Viewer {
                 let vol_frac = (clip.edits.volume / 2.0).clamp(0.0, 1.0);
                 let vol_y = egui::lerp(vol_bot..=vol_top, vol_frac);
                 let vol_band = Rect::from_min_max(
-                    egui::pos2(left_handle.right(), (vol_y - 5.0).max(clip_rect.top() + 2.0)),
-                    egui::pos2(right_handle.left(), (vol_y + 5.0).min(clip_rect.bottom() - 2.0)),
+                    egui::pos2(left_handle.right(), (vol_y - 3.0).max(clip_rect.top() + 2.0)),
+                    egui::pos2(right_handle.left(), (vol_y + 3.0).min(clip_rect.bottom() - 2.0)),
                 );
 
                 let l_resp = if can_trim_l {
@@ -7023,7 +7023,7 @@ impl Viewer {
                                 .map_or((0.0, false), |(_, _, c)| (c.duration(), c.is_audio_only()));
                             let in_x = pointer.x >= lane_left - 24.0 && pointer.x <= lane_left + visible_w + 24.0;
                             let top_hit = !clip_is_audio && in_x && pointer.y < first_lane_top && pointer.y >= rect.top() - 28.0;
-                            let bottom_audio_hit = clip_is_audio && in_x && pointer.y > last_lane_bottom && pointer.y <= last_lane_bottom + 36.0;
+                            let bottom_audio_hit = clip_is_audio && in_x && pointer.y > last_lane_bottom && pointer.y <= rect.bottom();
                             let target_track = if top_hit || bottom_audio_hit {
                                 usize::MAX
                             } else {
