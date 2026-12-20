@@ -1270,7 +1270,9 @@ impl Viewer {
                         self.init_clip_profile(cid, mode);
                     }
                     self.selected_clip_id = Some(cid);
-                    if let Some((_, _, clip)) = self.timeline.find_clip(cid) {
+                    if item.kind != MediaKind::Audio
+                        && let Some((_, _, clip)) = self.timeline.find_clip(cid)
+                    {
                         let start = clip.timeline_start;
                         self.seek_timeline(start, ctx);
                     }
@@ -6933,7 +6935,14 @@ impl Viewer {
                             let delta_sec = snapped_anchor_start - anchor_start_sec;
                             self.timeline
                                 .move_clip_group(&items, delta_sec, track_delta);
-                            self.rendered = None;
+                            let any_video = items.iter().any(|(id, _, _)| {
+                                self.timeline
+                                    .find_clip(*id)
+                                    .is_some_and(|(_, _, c)| !c.is_audio_only())
+                            });
+                            if any_video {
+                                self.rendered = None;
+                            }
                         }
                         ClipDragMode::TrimLeft { clip_id } => {
                             let trim_t = if snap_active {
@@ -6949,10 +6958,16 @@ impl Viewer {
                             } else {
                                 t
                             };
+                            let is_audio = self
+                                .timeline
+                                .find_clip(clip_id)
+                                .is_some_and(|(_, _, c)| c.is_audio_only());
                             if let Some((_, _, c)) = self.timeline.find_clip_mut(clip_id) {
                                 c.trim_left_to(trim_t);
                             }
-                            self.rendered = None;
+                            if !is_audio {
+                                self.rendered = None;
+                            }
                         }
                         ClipDragMode::TrimRight { clip_id } => {
                             let trim_t = if snap_active {
@@ -6968,8 +6983,14 @@ impl Viewer {
                             } else {
                                 t
                             };
+                            let is_audio = self
+                                .timeline
+                                .find_clip(clip_id)
+                                .is_some_and(|(_, _, c)| c.is_audio_only());
                             self.timeline.trim_clip_right(clip_id, trim_t);
-                            self.rendered = None;
+                            if !is_audio {
+                                self.rendered = None;
+                            }
                         }
                         ClipDragMode::Volume { clip_id, top, bot } => {
                             let frac = ((bot - pointer.y) / (bot - top).max(1.0)).clamp(0.0, 1.0);
@@ -7128,7 +7149,6 @@ impl Viewer {
                                     move_clip_new_track = Some((clip_id, false, new_start));
                                 } else if let Some((cur_track, _, _)) = self.timeline.find_clip(clip_id) {
                                     self.timeline.move_clip(clip_id, cur_track, new_start);
-                                    self.rendered = None;
                                 }
                             } else {
                                 let slot_t = if crate::timeline::TimelineProject::is_main_track(target_track) {
@@ -7137,7 +7157,9 @@ impl Viewer {
                                     new_start
                                 };
                                 self.timeline.move_clip(clip_id, target_track, slot_t);
-                                self.rendered = None;
+                                if !clip_is_audio {
+                                    self.rendered = None;
+                                }
                             }
                         }
                     }
@@ -7585,7 +7607,9 @@ impl Viewer {
             };
             self.timeline.move_clip(clip_id, track_idx, new_start);
             self.set_single_selected_clip(Some(clip_id));
-            self.rendered = None;
+            if is_top_video {
+                self.rendered = None;
+            }
         }
         if let Some((media_idx, track_idx, drop_t)) = drop_media_request {
             if let Some(item) = self.media.get(media_idx).cloned() {
@@ -7597,10 +7621,14 @@ impl Viewer {
                     item.fps,
                     Some(drop_t),
                 ) {
-                    let mode = self.source_cache.get(&path_key(&item.path)).and_then(|src| src.color_mode);
-                    self.init_clip_profile(cid, mode);
+                    if item.kind != MediaKind::Audio {
+                        let mode = self.source_cache.get(&path_key(&item.path)).and_then(|src| src.color_mode);
+                        self.init_clip_profile(cid, mode);
+                    }
                     self.set_single_selected_clip(Some(cid));
-                    self.seek_timeline(drop_t, ui.ctx());
+                    if item.kind != MediaKind::Audio {
+                        self.seek_timeline(drop_t, ui.ctx());
+                    }
                 }
             }
             self.dragging_media = None;
