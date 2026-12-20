@@ -49,6 +49,11 @@ pub struct AudioWaveform {
 
 impl AudioWaveform {
     pub fn extract(path: &Path) -> Result<Option<Self>> {
+        let (wf, _) = Self::extract_with_duration(path)?;
+        Ok(wf)
+    }
+
+    pub fn extract_with_duration(path: &Path) -> Result<(Option<Self>, f64)> {
         let mut command = Command::new(find_ffmpeg());
         command
             .args([
@@ -96,6 +101,7 @@ impl AudioWaveform {
         let mut carry_len = 0_usize;
         let mut bin_max = 0.0_f32;
         let mut bin_samples = 0_usize;
+        let mut total_samples = 0_usize;
 
         while let Ok(count @ 1..) = stdout.read(&mut buf) {
             let mut slice = &buf[..count];
@@ -110,6 +116,7 @@ impl AudioWaveform {
                         bin_max = sample;
                     }
                     bin_samples += 1;
+                    total_samples += 1;
                     carry_len = 0;
                     if bin_samples == SAMPLES_PER_BIN {
                         peaks.push(bin_max.clamp(0.0, 1.0));
@@ -124,6 +131,7 @@ impl AudioWaveform {
                     bin_max = sample;
                 }
                 bin_samples += 1;
+                total_samples += 1;
                 if bin_samples == SAMPLES_PER_BIN {
                     peaks.push(bin_max.clamp(0.0, 1.0));
                     bin_max = 0.0;
@@ -142,13 +150,17 @@ impl AudioWaveform {
 
         let status = child.wait()?;
         if !status.success() || peaks.is_empty() {
-            return Ok(None);
+            return Ok((None, 0.0));
         }
 
-        Ok(Some(Self {
-            bins_per_sec: BINS_PER_SEC,
-            peaks,
-        }))
+        let duration_secs = total_samples as f64 / SAMPLE_RATE as f64;
+        Ok((
+            Some(Self {
+                bins_per_sec: BINS_PER_SEC,
+                peaks,
+            }),
+            duration_secs,
+        ))
     }
 
     pub fn peak_range(&self, start_sec: f64, end_sec: f64) -> f32 {

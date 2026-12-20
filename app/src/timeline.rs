@@ -1,8 +1,19 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use crate::{motion::Stabilization, projection::Camera};
 
 pub const MIN_CLIP_DURATION: f64 = 0.1;
+
+pub const AUDIO_EXTENSIONS: &[&str] = &["mp3", "wav", "ogg", "m4a", "aac", "flac", "opus", "wma"];
+
+pub fn is_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| AUDIO_EXTENSIONS.iter().any(|a| ext.eq_ignore_ascii_case(a)))
+}
 
 #[derive(Clone, Copy, PartialEq, Default)]
 pub struct HslBand {
@@ -591,6 +602,10 @@ impl TimelineClip {
         ((src_t * self.fps + 1e-4).floor() as u32).min(max_frame)
     }
 
+    pub fn is_audio_only(&self) -> bool {
+        is_audio_path(&self.path)
+    }
+
     pub fn is_opaque_fullscreen(&self) -> bool {
         self.edits.opacity >= 0.995
             && self.edits.scale >= 0.995
@@ -1095,14 +1110,18 @@ impl TimelineProject {
         self.tracks.iter().all(|t| t.clips.is_empty())
     }
 
-    /// Bottom-to-top visible clips overlapping timestamp `t`, starting at the highest opaque fullscreen layer.
+    /// Bottom-to-top visible video clips overlapping timestamp `t`, starting at the highest opaque fullscreen layer.
     pub fn visible_clips_at(&self, t: f64) -> Vec<(usize, &TimelineClip)> {
         let mut stack = Vec::new();
         for (ti, track) in self.tracks.iter().enumerate() {
             if track.hidden {
                 continue;
             }
-            if let Some(clip) = track.clips.iter().find(|c| c.contains_time(t)) {
+            if let Some(clip) = track
+                .clips
+                .iter()
+                .find(|c| !c.is_audio_only() && c.contains_time(t))
+            {
                 if clip.is_opaque_fullscreen() {
                     stack.clear();
                 }
@@ -1126,13 +1145,17 @@ impl TimelineProject {
         audible
     }
 
-    /// Topmost visible track wins at any timestamp `t`.
+    /// Topmost visible video track wins at any timestamp `t`.
     pub fn active_clip_at(&self, t: f64) -> Option<(usize, &TimelineClip)> {
         for (ti, track) in self.tracks.iter().enumerate().rev() {
             if track.hidden {
                 continue;
             }
-            if let Some(clip) = track.clips.iter().find(|c| c.contains_time(t)) {
+            if let Some(clip) = track
+                .clips
+                .iter()
+                .find(|c| !c.is_audio_only() && c.contains_time(t))
+            {
                 return Some((ti, clip));
             }
         }
@@ -1451,5 +1474,36 @@ mod tests {
         // Main track V1 cannot be deleted even when empty
         assert!(tl.remove_clip(a));
         assert!(!tl.remove_empty_track(0));
+    }
+
+    #[test]
+    fn audio_only_clips_never_hide_video_and_remain_audible() {
+        assert!(is_audio_path(Path::new("bgm.mp3")));
+        assert!(is_audio_path(Path::new("SFX.WAV")));
+        assert!(!is_audio_path(Path::new("clip.OSV")));
+
+        let mut tl = TimelineProject::new();
+        let vid = tl
+            .add_clip(0, PathBuf::from("video.osv"), 5.0, 150, 30.0, Some(0.0))
+            .unwrap();
+        let aud = tl
+            .add_clip(1, PathBuf::from("music.mp3"), 8.0, 240, 30.0, Some(1.0))
+            .unwrap();
+
+        assert!(!tl.find_clip(vid).unwrap().2.is_audio_only());
+        assert!(tl.find_clip(aud).unwrap().2.is_audio_only());
+
+        // At t=2.0 both video (V1) and audio (V2) overlap: video stays visible & active, both are audible
+        let vis = tl.visible_clips_at(2.0);
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].1.id, vid);
+        assert_eq!(tl.active_clip_at(2.0).unwrap().1.id, vid);
+        assert_eq!(tl.audible_clips_at(2.0).len(), 2);
+
+        // At t=7.0 only audio exists: no video is active, audio is audible, total duration is 9.0 s
+        assert!(tl.visible_clips_at(7.0).is_empty());
+        assert!(tl.active_clip_at(7.0).is_none());
+        assert_eq!(tl.audible_clips_at(7.0).len(), 1);
+        assert!((tl.total_duration() - 9.0).abs() < 1e-5);
     }
 }

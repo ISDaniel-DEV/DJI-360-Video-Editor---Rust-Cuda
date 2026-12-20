@@ -57,17 +57,28 @@ pub(super) enum MediaKind {
 
 impl MediaKind {
     pub(super) fn from_path(path: &Path) -> Self {
+        if crate::timeline::is_audio_path(path) {
+            return Self::Audio;
+        }
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
         match ext.as_str() {
-            "mp3" | "wav" | "ogg" | "m4a" | "aac" | "flac" | "opus" | "wma" => Self::Audio,
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" => Self::Image,
             _ => Self::Video,
         }
     }
+}
+
+enum LoadedMedia {
+    Video(Document),
+    Audio {
+        path: PathBuf,
+        duration: f64,
+        waveform: Option<crate::waveform::AudioWaveform>,
+    },
 }
 
 #[derive(Clone)]
@@ -623,7 +634,7 @@ struct ProjectThumbResult {
 
 pub struct Viewer {
     document: Option<Document>,
-    loading: Option<(PathBuf, Receiver<anyhow::Result<Document>>)>,
+    loading: Option<(PathBuf, Receiver<anyhow::Result<LoadedMedia>>)>,
     import_queue: VecDeque<PathBuf>,
     project_path: Option<PathBuf>,
     recent_projects: Vec<PathBuf>,
@@ -2022,7 +2033,21 @@ impl Viewer {
 
     fn choose(&mut self, ctx: &egui::Context) -> bool {
         if let Some(files) = rfd::FileDialog::new()
-            .add_filter("Vídeo DJI 360", &["osv", "OSV"])
+            .add_filter(
+                "Medios compatibles (.osv, audio)",
+                &[
+                    "osv", "OSV", "mp3", "MP3", "wav", "WAV", "ogg", "OGG", "m4a", "M4A", "aac",
+                    "AAC", "flac", "FLAC", "opus", "OPUS", "wma", "WMA",
+                ],
+            )
+            .add_filter("Vídeo DJI 360 (.osv)", &["osv", "OSV"])
+            .add_filter(
+                "Audio (.mp3, .wav, .ogg, .m4a, .flac...)",
+                &[
+                    "mp3", "MP3", "wav", "WAV", "ogg", "OGG", "m4a", "M4A", "aac", "AAC", "flac",
+                    "FLAC", "opus", "OPUS", "wma", "WMA",
+                ],
+            )
             .pick_files()
         {
             let any = !files.is_empty();
@@ -2087,11 +2112,11 @@ impl Viewer {
                 }
             }
             self.start_scan(ctx);
-        } else if is_osv_file(&path) {
+        } else if is_osv_file(&path) || crate::timeline::is_audio_path(&path) {
             self.enqueue_import(ctx, path);
         } else {
             self.error = Some(format!(
-                "{} · Solo se admiten archivos .OSV o carpetas con .OSV",
+                "{} · Solo se admiten archivos .OSV, audio (.mp3, .wav, .m4a, .ogg, .flac…) o carpetas",
                 name(&path)
             ));
         }
@@ -2312,20 +2337,47 @@ impl Viewer {
         if let Some(doc) = &mut self.document {
             doc.pause();
         }
+        if crate::timeline::is_audio_path(&path) {
+            let (send, receive) = mpsc::channel();
+            let worker_path = path.clone();
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let res = crate::waveform::AudioWaveform::extract_with_duration(&worker_path).and_then(
+                    |(waveform, duration)| {
+                        anyhow::ensure!(
+                            duration > 0.01,
+                            "El archivo de audio está vacío o no contiene una pista de audio válida"
+                        );
+                        Ok(LoadedMedia::Audio {
+                            path: worker_path,
+                            duration,
+                            waveform,
+                        })
+                    },
+                );
+                let _ = send.send(res);
+                ctx.request_repaint();
+            });
+            self.loading = Some((path, receive));
+            return;
+        }
         let cached_source = self.source_cache.get(&path_key(&path)).cloned();
         let (send, receive) = mpsc::channel();
         let worker_path = path.clone();
         let quality = self.preview_quality;
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = send.send(Document::open_at_frame(
-                worker_path,
-                cached_source,
-                quality,
-                start_frame,
-                false,
-                &ctx,
-            ));
+            let _ = send.send(
+                Document::open_at_frame(
+                    worker_path,
+                    cached_source,
+                    quality,
+                    start_frame,
+                    false,
+                    &ctx,
+                )
+                .map(LoadedMedia::Video),
+            );
             ctx.request_repaint();
         });
         self.loading = Some((path, receive));
@@ -2465,7 +2517,64 @@ impl Viewer {
         };
         let (path, _) = self.loading.take().unwrap();
         match result {
-            Ok(mut document) => {
+            Ok(LoadedMedia::Audio {
+                path: audio_path,
+                duration,
+                waveform,
+            }) => {
+                let fps = 30.0_f64;
+                let frames = (duration * fps).round().max(1.0) as u32;
+                let pk = path_key(&audio_path);
+                self.waveforms.insert(pk.clone(), waveform.map(Arc::new));
+                let existing_idx = self
+                    .media
+                    .iter()
+                    .position(|item| same_path(&item.path, &audio_path));
+                if let Some(i) = existing_idx {
+                    let item = &mut self.media[i];
+                    item.kind = MediaKind::Audio;
+                    item.poster_ready = true;
+                    item.seconds = duration;
+                    item.frames = frames;
+                    item.fps = fps;
+                } else {
+                    let tex_name = format!("audio-poster-{pk}");
+                    let poster = ctx.load_texture(
+                        tex_name,
+                        egui::ColorImage::new([4, 4], Color32::from_rgb(13, 46, 86)),
+                        TextureOptions::LINEAR,
+                    );
+                    self.media.push(MediaItem {
+                        path: audio_path.clone(),
+                        kind: MediaKind::Audio,
+                        poster,
+                        poster_ready: true,
+                        seconds: duration,
+                        frames,
+                        fps,
+                    });
+                    if let Some(active_folder) = &self.active_media_folder {
+                        self.media_folder_map
+                            .entry(pk)
+                            .or_insert_with(|| active_folder.clone());
+                    }
+                }
+                if self.timeline.is_empty() && !self.suppress_auto_clip {
+                    let cid = self.timeline.add_clip(
+                        0,
+                        audio_path,
+                        duration,
+                        frames,
+                        fps,
+                        None,
+                    );
+                    if self.selected_clip_id.is_none() {
+                        self.selected_clip_id = cid;
+                    }
+                    self.history_acted = true;
+                }
+            }
+            Ok(LoadedMedia::Video(mut document)) => {
                 self.source_cache
                     .entry(path_key(&document.path))
                     .or_insert_with(|| document.source.clone());

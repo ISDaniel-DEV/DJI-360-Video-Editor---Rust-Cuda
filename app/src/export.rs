@@ -650,7 +650,8 @@ fn build_timeline_audio_filter(
         }
         for clip in &track.clips {
             let vol = clip.edits.volume.clamp(0.0, 2.0);
-            let has_audio = sources.get(&clip.path).is_some_and(|s| s.has_audio);
+            let has_audio =
+                clip.is_audio_only() || sources.get(&clip.path).is_some_and(|s| s.has_audio);
             if vol > 0.001 && has_audio && !path_to_input_idx.contains_key(&clip.path) {
                 let idx = first_file_input_idx + unique_audio_paths.len();
                 path_to_input_idx.insert(clip.path.clone(), idx);
@@ -754,7 +755,7 @@ pub fn write_timeline_audio(
             continue;
         }
         for clip in &track.clips {
-            if !sources.contains_key(&clip.path) {
+            if !clip.is_audio_only() && !sources.contains_key(&clip.path) {
                 let src = Source::open(&clip.path)?;
                 sources.insert(clip.path.clone(), src);
             }
@@ -928,7 +929,7 @@ pub fn write_timeline_mp4(
                     path.display()
                 );
             }
-            if !sources.contains_key(&clip.path) {
+            if !clip.is_audio_only() && !sources.contains_key(&clip.path) {
                 // Decode at full native sensor resolution (3840x3840 / 3000x3000 per lens)
                 // so exports never lose detail to preview downscaling.
                 let src = Source::open_with_quality(&clip.path, PreviewQuality::Original)?;
@@ -944,6 +945,9 @@ pub fn write_timeline_mp4(
         if let Some(src) = sources.values().next() {
             base_fps = 1.0 / src.timing.seconds(1);
             base_fps_str = Some(src.timing.fps());
+        } else {
+            base_fps = 30.0;
+            base_fps_str = Some("30/1".to_owned());
         }
     }
     let (fps, fps_str) = match options.fps.value() {

@@ -272,6 +272,7 @@ impl Viewer {
         let mut selected_open: Option<PathBuf> = None;
         let mut quick_add: Option<usize> = None;
         let mut open_modal = false;
+        let mut open_file_picker = false;
         let mut reveal_path: Option<PathBuf> = None;
         let mut relink_path: Option<PathBuf> = None;
         let mut copy_path: Option<PathBuf> = None;
@@ -330,6 +331,18 @@ impl Viewer {
                         }
                         if new_folder_icon_button(ui).clicked() {
                             start_new_folder = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new("+ Audio").size(11.0).color(ACCENT_BLUE))
+                                    .corner_radius(4.0)
+                                    .fill(Color32::from_rgb(16, 36, 62))
+                                    .stroke(Stroke::new(0.8_f32, Color32::from_rgb(42, 92, 148))),
+                            )
+                            .on_hover_text("Añadir archivos de audio (.mp3, .wav, .m4a, .ogg, .flac…) o vídeos")
+                            .clicked()
+                        {
+                            open_file_picker = true;
                         }
                     });
                 });
@@ -424,7 +437,7 @@ impl Viewer {
                                         .color(INK),
                                 );
                                 ui.label(
-                                    RichText::new("Importa desde tus discos o arrastra .OSV aquí.")
+                                    RichText::new("Importa vídeos .OSV o archivos de audio desde tus discos o arrástralos aquí.")
                                         .size(11.5)
                                         .color(MUTED),
                                 );
@@ -442,6 +455,10 @@ impl Viewer {
                         }
                         if ui.button("Importar vídeos…").clicked() {
                             open_modal = true;
+                            ui.close_menu();
+                        }
+                        if ui.button("Importar audio o archivo…").clicked() {
+                            open_file_picker = true;
                             ui.close_menu();
                         }
                     });
@@ -1167,6 +1184,10 @@ impl Viewer {
                                     open_modal = true;
                                     ui.close_menu();
                                 }
+                                if ui.button("Importar audio o archivo…").clicked() {
+                                    open_file_picker = true;
+                                    ui.close_menu();
+                                }
                             });
                         });
                 }
@@ -1227,17 +1248,27 @@ impl Viewer {
         if open_modal {
             self.open_import_modal(ctx);
         }
+        if open_file_picker {
+            self.choose(ctx);
+        }
         if let Some(path) = selected_open {
             self.load(ctx, path);
         }
         if let Some(idx) = quick_add {
             if let Some(item) = self.media.get(idx).cloned() {
+                let (target_track, start_at) = if item.kind == MediaKind::Audio && !self.timeline.is_empty() {
+                    (1, Some(self.playhead_sec))
+                } else {
+                    (0, None)
+                };
                 if let Some(cid) =
                     self.timeline
-                        .add_clip(0, item.path.clone(), item.seconds, item.frames, item.fps, None)
+                        .add_clip(target_track, item.path.clone(), item.seconds, item.frames, item.fps, start_at)
                 {
-                    let mode = self.source_cache.get(&path_key(&item.path)).and_then(|src| src.color_mode);
-                    self.init_clip_profile(cid, mode);
+                    if item.kind != MediaKind::Audio {
+                        let mode = self.source_cache.get(&path_key(&item.path)).and_then(|src| src.color_mode);
+                        self.init_clip_profile(cid, mode);
+                    }
                     self.selected_clip_id = Some(cid);
                     if let Some((_, _, clip)) = self.timeline.find_clip(cid) {
                         let start = clip.timeline_start;
@@ -1375,7 +1406,7 @@ impl Viewer {
                             }
                             if ui
                                 .add(egui::Button::new("Archivo…").corner_radius(5.0))
-                                .on_hover_text("Elegir .OSV manualmente en Windows")
+                                .on_hover_text("Elegir .OSV o archivos de audio manualmente en Windows")
                                 .clicked()
                             {
                                 trigger_files = true;
@@ -6148,8 +6179,17 @@ impl Viewer {
                     egui::pos2(vx1, lane_rect.bottom() - 2.0),
                 );
                 let selected = self.is_clip_selected(clip.id);
-                let fill = if track_idx % 2 == 0 { CLIP } else { CLIP_ALT };
-                let stripe = if track_idx % 2 == 0 {
+                let is_audio = clip.is_audio_only();
+                let fill = if is_audio {
+                    Color32::from_rgb(16, 46, 82)
+                } else if track_idx % 2 == 0 {
+                    CLIP
+                } else {
+                    CLIP_ALT
+                };
+                let stripe = if is_audio {
+                    Color32::from_rgb(56, 152, 236)
+                } else if track_idx % 2 == 0 {
                     CLIP_STRIPE
                 } else {
                     CLIP_ALT_STRIPE
@@ -6165,7 +6205,13 @@ impl Viewer {
                     5.0,
                     Stroke::new(
                         if selected { 1.8_f32 } else { 1.0_f32 },
-                        if selected { SIGNAL } else { Color32::from_rgb(66, 76, 94) },
+                        if selected {
+                            SIGNAL
+                        } else if is_audio {
+                            Color32::from_rgb(40, 106, 174)
+                        } else {
+                            Color32::from_rgb(66, 76, 94)
+                        },
                     ),
                     StrokeKind::Inside,
                 );
@@ -6175,7 +6221,7 @@ impl Viewer {
 
                 // Audio waveform across the full height of the clip bar (blue -> yellow -> red above thresholds)
                 let clip_painter = ui.painter_at(clip_rect.shrink(2.0));
-                if clip_rect.width() > 110.0 {
+                if clip_rect.width() > 110.0 && !is_audio {
                     if let Some(item) = self.media.iter().find(|m| m.path == clip.path) {
                         let thumb = Rect::from_min_size(
                             clip_rect.left_top() + egui::vec2(4.0, 5.0),
@@ -6183,6 +6229,23 @@ impl Viewer {
                         );
                         clip_painter.image(item.poster.id(), thumb, UV, Color32::WHITE);
                     }
+                } else if is_audio && clip_rect.width() > 48.0 {
+                    let badge = Rect::from_min_size(
+                        clip_rect.left_top() + egui::vec2(5.0, 6.0),
+                        egui::vec2(20.0, 15.0),
+                    );
+                    clip_painter.rect_filled(
+                        badge,
+                        3.0,
+                        Color32::from_rgba_unmultiplied(12, 24, 42, 200),
+                    );
+                    clip_painter.text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        "♪",
+                        FontId::proportional(10.5),
+                        Color32::from_rgb(130, 205, 255),
+                    );
                 }
                 let track_muted = self
                     .timeline
