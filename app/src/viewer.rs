@@ -2159,7 +2159,9 @@ impl Viewer {
     }
 
     fn pump_scrub_strip_queue(&mut self, ctx: &egui::Context) {
-        if self.scrub_strip_active.is_some() {
+        // Defer background FFmpeg NVDEC scrub-strip extraction while live playback is active
+        // so it does not compete with the live video decoder + GPU renderer for VRAM/CUDA slots.
+        if self.scrub_strip_active.is_some() || self.timeline_playing {
             return;
         }
         let Some((path, source)) = self.scrub_strip_queue.pop_front() else {
@@ -3620,10 +3622,20 @@ impl Viewer {
 
     /// Mixes audio from all additional overlapping unmuted tracks simultaneously during live playback.
     fn sync_extra_audio(&mut self) {
+        let dragging_clip_time = matches!(
+            self.clip_drag,
+            Some(
+                ClipDragMode::Move { .. }
+                    | ClipDragMode::MoveGroup { .. }
+                    | ClipDragMode::TrimLeft { .. }
+                    | ClipDragMode::TrimRight { .. }
+            )
+        );
         if !self.timeline_playing
             || self.playback_speed > 1.05
             || self.scrub_time.is_some()
             || self.loading.is_some()
+            || dragging_clip_time
         {
             self.extra_audio.clear();
             return;

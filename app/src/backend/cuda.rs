@@ -1078,9 +1078,12 @@ impl CudaRenderer {
             .trim()
             .to_owned();
 
+        // CU_CTX_SCHED_BLOCKING_SYNC (0x04): yield CPU thread instead of busy-spinning
+        // so Windows WDDM preemption / concurrent FFmpeg NVDEC never locks up the UI thread.
+        const CU_CTX_SCHED_BLOCKING_SYNC: c_uint = 0x04;
         let mut ctx: CuContext = ptr::null_mut();
         check_cu(
-            unsafe { (api.cu_ctx_create)(&mut ctx, 0, dev) },
+            unsafe { (api.cu_ctx_create)(&mut ctx, CU_CTX_SCHED_BLOCKING_SYNC, dev) },
             "cuCtxCreate",
         )?;
 

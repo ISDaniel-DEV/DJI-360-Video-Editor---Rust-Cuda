@@ -271,17 +271,46 @@ impl BackendEngine {
         params.basis_right[3] = if wide { 1.0 } else { 0.0 };
         match self.active_kind {
             ActiveBackendKind::Cuda => {
-                if let Some(Ok(cuda)) = &mut self.cuda {
-                    if let Ok(rgba) = cuda.render_rgba(&clip.frame, frame_token, &params) {
-                        return rgba;
+                let cuda_res = match &mut self.cuda {
+                    Some(Ok(cuda)) => Some(cuda.render_rgba(&clip.frame, frame_token, &params)),
+                    _ => None,
+                };
+                match cuda_res {
+                    Some(Ok(rgba)) => return rgba,
+                    Some(Err(err)) => {
+                        // Drop the faulted CUDA context (e.g. after Windows WDDM GPU TDR 141)
+                        // and seamlessly demote to wgpu (DX12) or CPU instead of re-entering CUDA.
+                        let msg = format!("{err:#}");
+                        self.cuda = Some(Err(msg));
+                        if let Some(name) = self.ensure_wgpu() {
+                            self.active_kind = ActiveBackendKind::Wgpu;
+                            self.active_label = format!("wgpu · {name} (recuperado de CUDA)");
+                            if let Some(Ok(wgpu)) = &mut self.wgpu {
+                                if let Ok(rgba) = wgpu.render_rgba(&clip.frame, frame_token, &params) {
+                                    return rgba;
+                                }
+                            }
+                        } else {
+                            self.active_kind = ActiveBackendKind::Cpu;
+                            self.active_label = "CPU (Rayon · recuperado de CUDA)".to_owned();
+                        }
                     }
+                    None => {}
                 }
             }
             ActiveBackendKind::Wgpu => {
-                if let Some(Ok(wgpu)) = &mut self.wgpu {
-                    if let Ok(rgba) = wgpu.render_rgba(&clip.frame, frame_token, &params) {
-                        return rgba;
+                let wgpu_res = match &mut self.wgpu {
+                    Some(Ok(wgpu)) => Some(wgpu.render_rgba(&clip.frame, frame_token, &params)),
+                    _ => None,
+                };
+                match wgpu_res {
+                    Some(Ok(rgba)) => return rgba,
+                    Some(Err(err)) => {
+                        self.wgpu = Some(Err(format!("{err:#}")));
+                        self.active_kind = ActiveBackendKind::Cpu;
+                        self.active_label = "CPU (Rayon · recuperado de wgpu)".to_owned();
                     }
+                    None => {}
                 }
             }
             ActiveBackendKind::Cpu => {}
