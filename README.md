@@ -166,3 +166,14 @@ Consulta más detalles de controles y atajos en [`app/README.md`](app/README.md)
 ├── samples/                    # Catálogo de muestras locales (los archivos binarios están ignorados en Git)
 └── external/                   # Referencias externas (ignoradas en Git)
 ```
+
+---
+
+## Autor y contacto
+
+**Desarrollado por Isaac Serban** · Fundador de **[SerbanTech](https://serbantech.es/)** *(Serban Tech)* — diseño web y desarrollo de software a medida en Sagunto, Valencia (España) y en remoto.
+
+- **Web:** [https://serbantech.es/](https://serbantech.es/)
+- **Sobre SerbanTech:** [https://serbantech.es/sobre-serbantech/](https://serbantech.es/sobre-serbantech/)
+- **LinkedIn:** [https://www.linkedin.com/in/isaac-serban/](https://www.linkedin.com/in/isaac-serban/)
+- **GitHub SerbanTech:** [https://github.com/serbantech](https://github.com/serbantech)
